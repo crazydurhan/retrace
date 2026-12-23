@@ -1,0 +1,477 @@
+//! Windows DXGI monitor/adapter enumeration, HDR color-space detection, DisplayConfig SDR
+//! white-level query, and high-resolution QPC clock helper.
+
+use std::mem::size_of;
+
+use retrace_core::{CaptureTarget, ClockUs, GpuAdapterInfo, GpuVendor, MonitorInfo, RetraceError};
+use windows::Win32::Devices::Display::{
+    DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+    DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
+    DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SDR_WHITE_LEVEL,
+    DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME, DisplayConfigGetDeviceInfo,
+    GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
+};
+use windows::Win32::Foundation::{ERROR_SUCCESS, LUID};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
+    DXGI_COLOR_SPACE_TYPE,
+};
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory1, DXGI_ADAPTER_DESC1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_NOT_FOUND,
+    DXGI_OUTPUT_DESC, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput, IDXGIOutput6,
+};
+use windows::Win32::Graphics::Gdi::{
+    DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW, HMONITOR, MONITORINFO,
+};
+use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+use windows::core::{Interface, PCWSTR};
+
+use crate::hdr_tonemap::{SCRGB_REFERENCE_WHITE_NITS, sdr_white_level_nits_from_raw};
+
+/// Win32 `MONITORINFOF_PRIMARY` flag value (`0x00000001`).
+const MONITORINFOF_PRIMARY_FLAG: u32 = 1;
+
+/// Converts a Win32 `LUID` into Retrace's canonical 64-bit unsigned LUID representation.
+#[inline]
+pub const fn luid_to_u64(luid: LUID) -> u64 {
+    ((luid.HighPart as u32 as u64) << 32) | (luid.LowPart as u64)
+}
+
+/// Returns `true` when `color_space` represents a Windows HDR / wide-gamut scRGB desktop output.
+#[inline]
+pub const fn is_hdr_color_space(color_space: DXGI_COLOR_SPACE_TYPE) -> bool {
+    color_space.0 == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020.0
+        || color_space.0 == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709.0
+}
+
+/// Returns a monotonic timestamp in microseconds derived from `QueryPerformanceCounter`.
+pub fn qpc_now_us() -> ClockUs {
+    let mut freq = 0i64;
+    let mut count = 0i64;
+    unsafe {
+        let _ = QueryPerformanceFrequency(&mut freq);
+        let _ = QueryPerformanceCounter(&mut count);
+    }
+    if freq <= 0 {
+        return ClockUs::ZERO;
+    }
+    let micros = (i128::from(count) * i128::from(ClockUs::MICROS_PER_SEC)) / i128::from(freq);
+    ClockUs(micros.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64)
+}
+
+/// Enumerates all hardware DXGI graphics adapters on the system (excluding software/WARP).
+pub fn enumerate_adapters() -> Result<Vec<GpuAdapterInfo>, RetraceError> {
+    let factory: IDXGIFactory1 = unsafe {
+        CreateDXGIFactory1()
+            .map_err(|e| RetraceError::Capture(format!("CreateDXGIFactory1 failed: {e}")))?
+    };
+
+    let mut adapters = Vec::new();
+    let mut index = 0u32;
+    loop {
+        let adapter = match unsafe { factory.EnumAdapters1(index) } {
+            Ok(a) => a,
+            Err(e) if e.code() == DXGI_ERROR_NOT_FOUND => break,
+            Err(e) => {
+                return Err(RetraceError::Capture(format!(
+                    "IDXGIFactory1::EnumAdapters1({index}) failed: {e}"
+                )));
+            }
+        };
+        index = index.saturating_add(1);
+
+        let desc = unsafe {
+            adapter.GetDesc1().map_err(|e| {
+                RetraceError::Capture(format!("IDXGIAdapter1::GetDesc1 failed: {e}"))
+            })?
+        };
+        if is_software_adapter(&desc) {
+            continue;
+        }
+
+        adapters.push(GpuAdapterInfo {
+            luid: luid_to_u64(desc.AdapterLuid),
+            name: utf16_z_to_string(&desc.Description),
+            vendor: GpuVendor::from_pci_vendor_id(desc.VendorId),
+            dedicated_vram_mb: (desc.DedicatedVideoMemory as u64) / (1024 * 1024),
+        });
+    }
+
+    Ok(adapters)
+}
+
+/// Enumerates all desktop-attached monitors across all hardware DXGI adapters, including
+/// owning `adapter_luid`, resolution, active refresh rate, primary flag, and HDR status.
+pub fn enumerate_monitors() -> Result<Vec<MonitorInfo>, RetraceError> {
+    let factory: IDXGIFactory1 = unsafe {
+        CreateDXGIFactory1()
+            .map_err(|e| RetraceError::Capture(format!("CreateDXGIFactory1 failed: {e}")))?
+    };
+
+    let mut monitors = Vec::new();
+    let mut adapter_idx = 0u32;
+    loop {
+        let adapter = match unsafe { factory.EnumAdapters1(adapter_idx) } {
+            Ok(a) => a,
+            Err(e) if e.code() == DXGI_ERROR_NOT_FOUND => break,
+            Err(e) => {
+                return Err(RetraceError::Capture(format!(
+                    "IDXGIFactory1::EnumAdapters1({adapter_idx}) failed: {e}"
+                )));
+            }
+        };
+        adapter_idx = adapter_idx.saturating_add(1);
+
+        let adapter_desc = unsafe {
+            adapter.GetDesc1().map_err(|e| {
+                RetraceError::Capture(format!("IDXGIAdapter1::GetDesc1 failed: {e}"))
+            })?
+        };
+        if is_software_adapter(&adapter_desc) {
+            continue;
+        }
+        let adapter_luid = luid_to_u64(adapter_desc.AdapterLuid);
+
+        let mut output_idx = 0u32;
+        loop {
+            let output = match unsafe { adapter.EnumOutputs(output_idx) } {
+                Ok(o) => o,
+                Err(e) if e.code() == DXGI_ERROR_NOT_FOUND => break,
+                Err(e) => {
+                    return Err(RetraceError::Capture(format!(
+                        "IDXGIAdapter1::EnumOutputs({output_idx}) failed: {e}"
+                    )));
+                }
+            };
+            output_idx = output_idx.saturating_add(1);
+
+            if let Some(info) = monitor_info_from_output(&output, adapter_luid)? {
+                monitors.push(info);
+            }
+        }
+    }
+
+    Ok(monitors)
+}
+
+/// Queries the Windows HDR "SDR content brightness" white level (in nits) for the monitor
+/// identified by GDI device name (e.g. `\\.\DISPLAY1`) via `DisplayConfigGetDeviceInfo`
+/// (`DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL`).
+///
+/// Falls back cleanly to [`SCRGB_REFERENCE_WHITE_NITS`] (`80.0` nits) if DisplayConfig does
+/// not report an SDR white level for the output.
+pub fn query_sdr_white_level_nits(device_name: &str) -> f32 {
+    let Some((adapter_id, target_id)) = find_displayconfig_target(device_name) else {
+        return SCRGB_REFERENCE_WHITE_NITS;
+    };
+
+    let mut white_level = DISPLAYCONFIG_SDR_WHITE_LEVEL {
+        header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+            r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL,
+            size: size_of::<DISPLAYCONFIG_SDR_WHITE_LEVEL>() as u32,
+            adapterId: adapter_id,
+            id: target_id,
+        },
+        SDRWhiteLevel: 0,
+    };
+
+    let status = unsafe { DisplayConfigGetDeviceInfo(&mut white_level.header) };
+    if status != ERROR_SUCCESS.0 as i32 {
+        return SCRGB_REFERENCE_WHITE_NITS;
+    }
+
+    sdr_white_level_nits_from_raw(white_level.SDRWhiteLevel)
+}
+
+/// Queries the current HDR color-space status of an existing `IDXGIOutput`.
+pub fn query_output_is_hdr(output: &IDXGIOutput) -> bool {
+    let Ok(output6) = output.cast::<IDXGIOutput6>() else {
+        return false;
+    };
+    let Ok(desc1) = (unsafe { output6.GetDesc1() }) else {
+        return false;
+    };
+    is_hdr_color_space(desc1.ColorSpace)
+}
+
+/// Resolved DXGI adapter + output pair for initializing a single-monitor capture backend.
+pub struct ResolvedMonitorOutput {
+    /// Canonical monitor metadata.
+    pub info: MonitorInfo,
+    /// Owning DXGI hardware adapter.
+    pub adapter: IDXGIAdapter1,
+    /// Target DXGI output interface.
+    pub output: IDXGIOutput,
+    /// Win32 `HMONITOR` handle (used by WGC fallback).
+    pub hmonitor: HMONITOR,
+}
+
+/// Resolves a [`CaptureTarget`] to its owning DXGI adapter, output, `HMONITOR`, and [`MonitorInfo`].
+pub fn resolve_dxgi_output(target: &CaptureTarget) -> Result<ResolvedMonitorOutput, RetraceError> {
+    let factory: IDXGIFactory1 = unsafe {
+        CreateDXGIFactory1()
+            .map_err(|e| RetraceError::Capture(format!("CreateDXGIFactory1 failed: {e}")))?
+    };
+
+    let mut first_attached: Option<ResolvedMonitorOutput> = None;
+    let mut adapter_idx = 0u32;
+
+    loop {
+        let adapter = match unsafe { factory.EnumAdapters1(adapter_idx) } {
+            Ok(a) => a,
+            Err(e) if e.code() == DXGI_ERROR_NOT_FOUND => break,
+            Err(e) => {
+                return Err(RetraceError::Capture(format!(
+                    "IDXGIFactory1::EnumAdapters1({adapter_idx}) failed: {e}"
+                )));
+            }
+        };
+        adapter_idx = adapter_idx.saturating_add(1);
+
+        let adapter_desc = unsafe {
+            adapter.GetDesc1().map_err(|e| {
+                RetraceError::Capture(format!("IDXGIAdapter1::GetDesc1 failed: {e}"))
+            })?
+        };
+        if is_software_adapter(&adapter_desc) {
+            continue;
+        }
+        let adapter_luid = luid_to_u64(adapter_desc.AdapterLuid);
+
+        let mut output_idx = 0u32;
+        loop {
+            let output = match unsafe { adapter.EnumOutputs(output_idx) } {
+                Ok(o) => o,
+                Err(e) if e.code() == DXGI_ERROR_NOT_FOUND => break,
+                Err(e) => {
+                    return Err(RetraceError::Capture(format!(
+                        "IDXGIAdapter1::EnumOutputs({output_idx}) failed: {e}"
+                    )));
+                }
+            };
+            output_idx = output_idx.saturating_add(1);
+
+            let desc = unsafe {
+                output.GetDesc().map_err(|e| {
+                    RetraceError::Capture(format!("IDXGIOutput::GetDesc failed: {e}"))
+                })?
+            };
+            if !desc.AttachedToDesktop.as_bool() {
+                continue;
+            }
+
+            let Some(info) = monitor_info_from_desc(&output, &desc, adapter_luid) else {
+                continue;
+            };
+
+            let matched = match target {
+                CaptureTarget::PrimaryMonitor => info.is_primary,
+                CaptureTarget::MonitorId(wanted_id) => info.id == *wanted_id,
+            };
+
+            let candidate = ResolvedMonitorOutput {
+                info,
+                adapter: adapter.clone(),
+                output,
+                hmonitor: desc.Monitor,
+            };
+
+            if matched {
+                return Ok(candidate);
+            }
+            if matches!(target, CaptureTarget::PrimaryMonitor) && first_attached.is_none() {
+                first_attached = Some(candidate);
+            }
+        }
+    }
+
+    if let Some(fallback) = first_attached {
+        return Ok(fallback);
+    }
+
+    Err(RetraceError::Capture(format!(
+        "no attached monitor matched capture target {target:?}"
+    )))
+}
+
+fn monitor_info_from_output(
+    output: &IDXGIOutput,
+    adapter_luid: u64,
+) -> Result<Option<MonitorInfo>, RetraceError> {
+    let desc = unsafe {
+        output
+            .GetDesc()
+            .map_err(|e| RetraceError::Capture(format!("IDXGIOutput::GetDesc failed: {e}")))?
+    };
+    if !desc.AttachedToDesktop.as_bool() {
+        return Ok(None);
+    }
+    Ok(monitor_info_from_desc(output, &desc, adapter_luid))
+}
+
+fn monitor_info_from_desc(
+    output: &IDXGIOutput,
+    desc: &DXGI_OUTPUT_DESC,
+    adapter_luid: u64,
+) -> Option<MonitorInfo> {
+    let device_name = utf16_z_to_string(&desc.DeviceName);
+    if device_name.is_empty() {
+        return None;
+    }
+
+    let rect = desc.DesktopCoordinates;
+    let width = rect.right.saturating_sub(rect.left).unsigned_abs();
+    let height = rect.bottom.saturating_sub(rect.top).unsigned_abs();
+    if width == 0 || height == 0 {
+        return None;
+    }
+
+    let is_primary = is_primary_monitor(desc.Monitor, rect.left, rect.top);
+    let refresh_hz = query_refresh_rate_hz(&desc.DeviceName);
+    let is_hdr = query_output_is_hdr(output);
+    let friendly_name = query_friendly_monitor_name(&device_name).unwrap_or_else(|| {
+        device_name
+            .strip_prefix(r"\\.\")
+            .unwrap_or(&device_name)
+            .to_string()
+    });
+
+    Some(MonitorInfo {
+        id: device_name,
+        name: friendly_name,
+        adapter_luid,
+        width,
+        height,
+        refresh_hz,
+        is_primary,
+        is_hdr,
+    })
+}
+
+fn is_software_adapter(desc: &DXGI_ADAPTER_DESC1) -> bool {
+    (desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0
+}
+
+fn is_primary_monitor(hmonitor: HMONITOR, left: i32, top: i32) -> bool {
+    let mut mi = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if unsafe { GetMonitorInfoW(hmonitor, &mut mi).as_bool() } {
+        return (mi.dwFlags & MONITORINFOF_PRIMARY_FLAG) != 0;
+    }
+    left == 0 && top == 0
+}
+
+fn query_refresh_rate_hz(device_name_utf16: &[u16]) -> u32 {
+    let mut dm = DEVMODEW {
+        dmSize: size_of::<DEVMODEW>() as u16,
+        ..Default::default()
+    };
+    let ok = unsafe {
+        EnumDisplaySettingsW(
+            PCWSTR(device_name_utf16.as_ptr()),
+            ENUM_CURRENT_SETTINGS,
+            &mut dm,
+        )
+        .as_bool()
+    };
+    if ok && dm.dmDisplayFrequency > 1 {
+        dm.dmDisplayFrequency
+    } else {
+        60
+    }
+}
+
+fn query_friendly_monitor_name(device_name: &str) -> Option<String> {
+    let (adapter_id, target_id) = find_displayconfig_target(device_name)?;
+    let mut target_name = DISPLAYCONFIG_TARGET_DEVICE_NAME {
+        header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+            r#type: DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+            size: size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32,
+            adapterId: adapter_id,
+            id: target_id,
+        },
+        ..Default::default()
+    };
+    let status = unsafe { DisplayConfigGetDeviceInfo(&mut target_name.header) };
+    if status != ERROR_SUCCESS.0 as i32 {
+        return None;
+    }
+    let name = utf16_z_to_string(&target_name.monitorFriendlyDeviceName);
+    if name.trim().is_empty() {
+        None
+    } else {
+        Some(name)
+    }
+}
+
+fn find_displayconfig_target(device_name: &str) -> Option<(LUID, u32)> {
+    const MAX_ATTEMPTS: usize = 3;
+    let mut paths = Vec::new();
+    let mut modes = Vec::new();
+
+    for _ in 0..MAX_ATTEMPTS {
+        let mut path_count = 0u32;
+        let mut mode_count = 0u32;
+        let size_err = unsafe {
+            GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count)
+        };
+        if size_err != ERROR_SUCCESS || path_count == 0 {
+            return None;
+        }
+
+        paths.resize(path_count as usize, DISPLAYCONFIG_PATH_INFO::default());
+        modes.resize(mode_count as usize, DISPLAYCONFIG_MODE_INFO::default());
+
+        let query_err = unsafe {
+            QueryDisplayConfig(
+                QDC_ONLY_ACTIVE_PATHS,
+                &mut path_count,
+                paths.as_mut_ptr(),
+                &mut mode_count,
+                modes.as_mut_ptr(),
+                None,
+            )
+        };
+        if query_err == ERROR_SUCCESS {
+            paths.truncate(path_count as usize);
+            break;
+        }
+        if query_err != windows::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER {
+            return None;
+        }
+        paths.clear();
+    }
+
+    if paths.is_empty() {
+        return None;
+    }
+
+    for path in &paths {
+        let mut src_name = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
+            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+                size: size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
+                adapterId: path.sourceInfo.adapterId,
+                id: path.sourceInfo.id,
+            },
+            ..Default::default()
+        };
+
+        let status = unsafe { DisplayConfigGetDeviceInfo(&mut src_name.header) };
+        if status == ERROR_SUCCESS.0 as i32 {
+            let gdi_name = utf16_z_to_string(&src_name.viewGdiDeviceName);
+            if gdi_name.eq_ignore_ascii_case(device_name) {
+                return Some((path.targetInfo.adapterId, path.targetInfo.id));
+            }
+        }
+    }
+
+    None
+}
+
+fn utf16_z_to_string(buf: &[u16]) -> String {
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..len])
+}
