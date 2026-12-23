@@ -190,10 +190,11 @@ mod imp {
 
     /// `get_format` callback installed when D3D11VA hardware acceleration is requested.
     ///
-    /// Selects `AV_PIX_FMT_D3D11` if offered by the decoder; otherwise falls back cleanly to
-    /// the first available software pixel format.
+    /// Selects `AV_PIX_FMT_D3D11` if offered by the decoder; otherwise delegates to
+    /// `avcodec_default_get_format` so FFmpeg picks a compatible software pixel format rather
+    /// than an unconfigured hardware format (such as `DXVA2_VLD` or `CUDA`).
     unsafe extern "C" fn select_d3d11va_pix_fmt(
-        _ctx: *mut ffi::AVCodecContext,
+        ctx: *mut ffi::AVCodecContext,
         pix_fmts: *const ffi::AVPixelFormat,
     ) -> ffi::AVPixelFormat {
         if pix_fmts.is_null() {
@@ -201,17 +202,13 @@ mod imp {
         }
         unsafe {
             let mut cursor = pix_fmts;
-            let mut fallback = ffi::AVPixelFormat::AV_PIX_FMT_NONE;
             while *cursor != ffi::AVPixelFormat::AV_PIX_FMT_NONE {
                 if *cursor == ffi::AVPixelFormat::AV_PIX_FMT_D3D11 {
                     return ffi::AVPixelFormat::AV_PIX_FMT_D3D11;
                 }
-                if fallback == ffi::AVPixelFormat::AV_PIX_FMT_NONE {
-                    fallback = *cursor;
-                }
                 cursor = cursor.add(1);
             }
-            fallback
+            ffi::avcodec_default_get_format(ctx, pix_fmts)
         }
     }
 

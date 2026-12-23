@@ -262,13 +262,35 @@ pub(crate) mod pipeline {
             let max_output_frames = self.max_output_frames;
 
             unsafe {
+                const MAX_EAGAIN_RETRIES: usize = 64;
                 let track = &mut self.tracks[track_pos];
-                let send_rc = ffi::avcodec_send_packet(track.decoder.as_mut_ptr(), pkt);
-                if send_rc < 0 && send_rc != ffi::AVERROR(ffi::EAGAIN) {
+                let mut eagain_retries = 0usize;
+
+                loop {
+                    let send_rc = ffi::avcodec_send_packet(track.decoder.as_mut_ptr(), pkt);
+                    if send_rc == 0 {
+                        break;
+                    }
+                    if send_rc == ffi::AVERROR(ffi::EAGAIN) {
+                        let drained = Self::drain_decoded_frames_for_track(
+                            track,
+                            &mut self.decode_frame,
+                            &mut self.resample_scratch,
+                            rebase_origin_us,
+                            max_output_frames,
+                        )?;
+                        eagain_retries += 1;
+                        if drained == 0 || eagain_retries >= MAX_EAGAIN_RETRIES {
+                            return Err(RetraceError::Media(format!(
+                                "audio decoder remained in EAGAIN without accepting packet (drained={drained}, retries={eagain_retries})"
+                            )));
+                        }
+                        continue;
+                    }
                     return Err(av_err(send_rc, "avcodec_send_packet(downmix)"));
                 }
 
-                Self::drain_decoded_frames_for_track(
+                let _ = Self::drain_decoded_frames_for_track(
                     track,
                     &mut self.decode_frame,
                     &mut self.resample_scratch,
@@ -293,7 +315,7 @@ pub(crate) mod pipeline {
                 if !track.eof {
                     unsafe {
                         let _ = ffi::avcodec_send_packet(track.decoder.as_mut_ptr(), ptr::null());
-                        Self::drain_decoded_frames_for_track(
+                        let _ = Self::drain_decoded_frames_for_track(
                             track,
                             &mut self.decode_frame,
                             &mut self.resample_scratch,
@@ -335,7 +357,8 @@ pub(crate) mod pipeline {
             resample_scratch: &mut Vec<f32>,
             rebase_origin_us: i64,
             max_output_frames: Option<i64>,
-        ) -> Result<(), RetraceError> {
+        ) -> Result<usize, RetraceError> {
+            let mut received_frames = 0usize;
             loop {
                 decode_frame.unref();
                 let rc = unsafe {
@@ -350,6 +373,7 @@ pub(crate) mod pipeline {
                 if rc < 0 {
                     return Err(av_err(rc, "avcodec_receive_frame(downmix)"));
                 }
+                received_frames += 1;
 
                 let raw_pts = unsafe {
                     let f = decode_frame.as_ptr();
@@ -379,7 +403,7 @@ pub(crate) mod pipeline {
                     );
                 }
             }
-            Ok(())
+            Ok(received_frames)
         }
 
         fn append_resampled_to_track(

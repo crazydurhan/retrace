@@ -257,6 +257,107 @@ fn write_fixture_two_track_clip(dir: &Path, name: &str) -> PathBuf {
     generate_ffmpeg_fixture_mp4(dir, name, 3, 2)
 }
 
+/// Demuxes `path` with FFmpeg and verifies Review Focus #3 container packet invariants:
+/// - every packet has valid `pts`, and when `require_dts` is true (fMP4), every packet also has
+///   valid `dts` with `pts >= dts`,
+/// - per-stream `dts` (whenever present, and unconditionally on fMP4) is strictly monotonic
+///   (`dts > prev_dts`),
+/// - leading video presentation timestamp is rebased near `0us` (`0 <= min_video_pts_us < 500_000`),
+/// - when `expect_bframe_reorder` is true, B-frame reordering is preserved on video (`dts < pts`
+///   on fMP4, or non-monotonic presentation order `pts < max_video_pts` on PTS-only Matroska).
+fn assert_demuxed_packet_invariants(path: &Path, require_dts: bool, expect_bframe_reorder: bool) {
+    use std::collections::HashMap;
+
+    ffmpeg_next::init().unwrap();
+    let mut ictx = ffmpeg_next::format::input(path).unwrap();
+    let video_idx = ictx
+        .streams()
+        .best(ffmpeg_next::media::Type::Video)
+        .expect("muxed file must contain a video stream")
+        .index();
+    let video_tb = ictx.stream(video_idx).unwrap().time_base();
+    let us_tb = ffmpeg_next::Rational::new(1, 1_000_000);
+
+    let mut prev_dts_by_stream: HashMap<usize, i64> = HashMap::new();
+    let mut video_packets = 0usize;
+    let mut saw_dts_lt_pts = false;
+    let mut saw_pts_reorder = false;
+    let mut min_video_pts_us: Option<i64> = None;
+    let mut max_video_pts: Option<i64> = None;
+
+    for (stream, packet) in ictx.packets() {
+        let sidx = stream.index();
+        let pts = packet.pts().expect("muxed packet must carry PTS");
+        let dts = if require_dts {
+            Some(packet.dts().expect("muxed fMP4 packet must carry DTS"))
+        } else {
+            packet.dts()
+        };
+
+        if let Some(dts) = dts {
+            assert!(
+                pts >= dts,
+                "stream {sidx} packet violated pts >= dts (pts={pts}, dts={dts}) in {}",
+                path.display()
+            );
+            if let Some(&prev_dts) = prev_dts_by_stream.get(&sidx) {
+                assert!(
+                    dts > prev_dts,
+                    "stream {sidx} DTS must be strictly monotonic: {dts} <= {prev_dts} in {}",
+                    path.display()
+                );
+            }
+            prev_dts_by_stream.insert(sidx, dts);
+        }
+
+        if sidx == video_idx {
+            video_packets += 1;
+            if let Some(dts) = dts
+                && dts < pts
+            {
+                saw_dts_lt_pts = true;
+            }
+            if let Some(prev_max) = max_video_pts
+                && pts < prev_max
+            {
+                saw_pts_reorder = true;
+            }
+            max_video_pts = Some(max_video_pts.map_or(pts, |m| m.max(pts)));
+
+            let pts_us =
+                unsafe { ffmpeg_next::ffi::av_rescale_q(pts, video_tb.into(), us_tb.into()) };
+            min_video_pts_us = Some(min_video_pts_us.map_or(pts_us, |m| m.min(pts_us)));
+        }
+    }
+
+    assert!(
+        video_packets > 0,
+        "muxed file {} contained no video packets",
+        path.display()
+    );
+    let min_pts = min_video_pts_us.expect("at least one video packet must exist");
+    assert!(
+        (0..500_000).contains(&min_pts),
+        "expected video PTS rebased near 0us (< 500_000us), got {min_pts}us in {}",
+        path.display()
+    );
+    if expect_bframe_reorder {
+        if require_dts {
+            assert!(
+                saw_dts_lt_pts,
+                "expected muxed fMP4 {} to preserve B-frame dts < pts",
+                path.display()
+            );
+        } else {
+            assert!(
+                saw_dts_lt_pts || saw_pts_reorder,
+                "expected muxed MKV {} to preserve B-frame reorder",
+                path.display()
+            );
+        }
+    }
+}
+
 #[test]
 fn muxer_writes_crash_safe_fmp4_with_bframe_dts_and_multi_track_audio() {
     let dir = tempfile::tempdir().unwrap();
@@ -280,6 +381,10 @@ fn muxer_writes_crash_safe_fmp4_with_bframe_dts_and_multi_track_audio() {
         "expected fragmented MP4 mvex box"
     );
 
+    // Review Focus #3: verify demuxed packets preserve B-frame dts < pts, strict per-stream DTS
+    // monotonicity, and rebase near 0us despite +15s source snapshot timestamps.
+    assert_demuxed_packet_invariants(&dest, true, true);
+
     let mut decoder = ClipDecoder::open(&dest, false).unwrap();
     let probe = decoder.probe_info();
     assert_eq!(probe.audio_tracks.len(), 2);
@@ -295,6 +400,11 @@ fn muxer_writes_crash_safe_fmp4_with_bframe_dts_and_multi_track_audio() {
     assert_eq!(first_frame.width, 640);
     assert_eq!(first_frame.height, 360);
     assert_eq!(first_frame.rgba.len(), (640 * 360 * 4) as usize);
+    assert!(
+        (0..500_000).contains(&first_frame.pts_us.0),
+        "first decoded frame should be rebased near 0us, got {}",
+        first_frame.pts_us
+    );
 
     // Crash-safety check: truncating the final 25% of the fMP4 (removing mfra & last fragment)
     // must still produce a decodable file.
@@ -318,22 +428,29 @@ fn muxer_writes_mkv_with_bframes_and_preserves_track_metadata() {
     assert_eq!(meta.container, ContainerFormat::Mkv);
     assert_eq!(meta.audio_track_count, 2);
 
+    assert_demuxed_packet_invariants(&dest, false, true);
+
     let mut decoder = ClipDecoder::open(&dest, false).unwrap();
     let probe = decoder.probe_info();
     assert_eq!(probe.audio_tracks.len(), 2);
     assert_eq!(probe.audio_tracks[0].name, "Oyun");
     assert_eq!(probe.audio_tracks[1].name, "Mikrofon");
     assert!(probe.duration_ms >= 2000);
-    assert!(decoder.next_video_frame().unwrap().is_some());
+    let first_frame = decoder.next_video_frame().unwrap().unwrap();
+    assert!(
+        (0..500_000).contains(&first_frame.pts_us.0),
+        "first MKV frame should be rebased near 0us, got {}",
+        first_frame.pts_us
+    );
 }
 
 #[test]
 fn muxer_rejects_empty_snapshot_and_handles_non_monotonic_dts() {
     let dir = tempfile::tempdir().unwrap();
     let dest = dir.path().join("empty.mp4");
-    let mut snap = generate_real_h264_two_track_aac_snapshot_with_bframes();
+    let snap = generate_real_h264_two_track_aac_snapshot_with_bframes();
 
-    // Empty snapshot must fail cleanly without leaving a `.retrace.tmp` file.
+    // 1. Empty snapshot must fail cleanly without leaving a `.retrace.tmp` file.
     let mut empty_snap = snap.clone();
     empty_snap.video_packets.clear();
     let err = ClipMuxer::write_snapshot_atomic(&empty_snap, ContainerFormat::Fmp4, &dest)
@@ -342,17 +459,58 @@ fn muxer_rejects_empty_snapshot_and_handles_non_monotonic_dts() {
     assert!(!dest.exists());
     assert!(!dir.path().join("empty.mp4.retrace.tmp").exists());
 
-    // Duplicate/jittered DTS values must be clamped strictly monotonically so muxing succeeds.
-    if snap.video_packets.len() > 5 {
-        let prev_dts = snap.video_packets[2].dts_us;
-        snap.video_packets[3].dts_us = prev_dts;
-        snap.video_packets[4].dts_us = ClockUs(prev_dts.0 - 1_000);
+    // 2. Leading keyframe with empty payload must also be rejected so output never starts
+    // on a subsequent non-keyframe packet.
+    let empty_kf_dest = dir.path().join("empty_kf.mp4");
+    let mut empty_kf_snap = snap.clone();
+    empty_kf_snap.video_packets[0].data = Vec::new().into();
+    let err =
+        ClipMuxer::write_snapshot_atomic(&empty_kf_snap, ContainerFormat::Fmp4, &empty_kf_dest)
+            .expect_err("empty leading keyframe payload must fail");
+    assert!(matches!(err, RetraceError::NoKeyframeAvailable));
+    assert!(!empty_kf_dest.exists());
+    assert!(!dir.path().join("empty_kf.mp4.retrace.tmp").exists());
+
+    // 3. Duplicate/jittered DTS values must be clamped strictly monotonically on actual output.
+    let mut jitter_snap = snap.clone();
+    if jitter_snap.video_packets.len() > 5 {
+        let prev_dts = jitter_snap.video_packets[2].dts_us;
+        jitter_snap.video_packets[3].dts_us = prev_dts;
+        jitter_snap.video_packets[4].dts_us = ClockUs(prev_dts.0 - 1_000);
     }
     let jitter_dest = dir.path().join("jitter.mp4");
-    let meta =
-        ClipMuxer::write_snapshot_atomic(&snap, ContainerFormat::Fmp4, &jitter_dest).unwrap();
+    let meta = ClipMuxer::write_snapshot_atomic(&jitter_snap, ContainerFormat::Fmp4, &jitter_dest)
+        .unwrap();
     assert!(meta.size_bytes > 0);
     assert!(!dir.path().join("jitter.mp4.retrace.tmp").exists());
+    assert_demuxed_packet_invariants(&jitter_dest, true, false);
+    let mut jitter_dec = ClipDecoder::open(&jitter_dest, false).unwrap();
+    let jitter_first = jitter_dec.next_video_frame().unwrap().unwrap();
+    assert!(
+        (0..500_000).contains(&jitter_first.pts_us.0),
+        "jittered clip first frame should be rebased near 0us, got {}",
+        jitter_first.pts_us
+    );
+
+    // 4. Corrupt late packet with `dts_us = 0` must not drag `base_us` back to 0 (keeping the
+    // +15s snapshot rebased near 0us with strictly monotonic per-stream DTS).
+    let mut corrupt_dts_snap = snap;
+    assert!(corrupt_dts_snap.video_packets.len() > 5);
+    corrupt_dts_snap.video_packets[5].dts_us = ClockUs(0);
+    let corrupt_dest = dir.path().join("corrupt_late_dts.mp4");
+    let corrupt_meta =
+        ClipMuxer::write_snapshot_atomic(&corrupt_dts_snap, ContainerFormat::Fmp4, &corrupt_dest)
+            .unwrap();
+    assert!(corrupt_meta.size_bytes > 0);
+    assert!(!dir.path().join("corrupt_late_dts.mp4.retrace.tmp").exists());
+    assert_demuxed_packet_invariants(&corrupt_dest, true, false);
+    let mut corrupt_dec = ClipDecoder::open(&corrupt_dest, false).unwrap();
+    let corrupt_first = corrupt_dec.next_video_frame().unwrap().unwrap();
+    assert!(
+        (0..500_000).contains(&corrupt_first.pts_us.0),
+        "late corrupt dts=0 must not break rebasing to 0us, got {}",
+        corrupt_first.pts_us
+    );
 }
 
 #[test]
