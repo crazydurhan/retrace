@@ -1,0 +1,899 @@
+#![cfg(feature = "ffmpeg")]
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use retrace_buffer::ReplaySnapshot;
+use retrace_core::{
+    AudioCodec, AudioTrackMetadata, ClockUs, CodecExtradata, ContainerFormat, EncodedAudioPacket,
+    EncodedVideoPacket, RetraceError, VideoCodec,
+};
+use retrace_media::{
+    AudioExportMode, ClipDecoder, ClipMuxer, DecodedVideoFrame, LosslessTrimmer, Thumbnailer,
+};
+
+/// Generates a real multi-track MP4 fixture via the system `ffmpeg` CLI (strictly test-only)
+/// containing H.264 video with B-frames (`-bf 2`, 1s GOP at 30 fps, `640x360`) and `audio_tracks`
+/// AAC-LC 48 kHz stereo tracks (distinct sine frequencies per track).
+fn generate_ffmpeg_fixture_mp4(
+    dir: &Path,
+    filename: &str,
+    duration_secs: u32,
+    audio_tracks: usize,
+) -> PathBuf {
+    let out = dir.join(filename);
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        &format!("testsrc2=size=640x360:rate=30:duration={duration_secs}"),
+    ]);
+
+    for idx in 0..audio_tracks {
+        let freq = 440 * (idx + 1);
+        cmd.args([
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("sine=frequency={freq}:sample_rate=48000:duration={duration_secs}"),
+        ]);
+    }
+
+    cmd.args(["-map", "0:v:0"]);
+    for idx in 0..audio_tracks {
+        cmd.args(["-map", &format!("{}:a:0", idx + 1)]);
+    }
+
+    cmd.args([
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-g",
+        "30",
+        "-keyint_min",
+        "30",
+        "-sc_threshold",
+        "0",
+        "-bf",
+        "2",
+    ]);
+
+    if audio_tracks > 0 {
+        cmd.args(["-c:a", "aac", "-ac", "2", "-ar", "48000", "-b:a", "128k"]);
+        for idx in 0..audio_tracks {
+            let title = match idx {
+                0 => "Oyun",
+                1 => "Mikrofon",
+                _ => "Discord",
+            };
+            cmd.args([&format!("-metadata:s:a:{idx}"), &format!("title={title}")]);
+        }
+    }
+
+    cmd.arg(&out);
+
+    let output = cmd
+        .output()
+        .expect("ffmpeg CLI must be installed for tests");
+    assert!(
+        output.status.success(),
+        "ffmpeg fixture generation failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    out
+}
+
+/// Demuxes a real H.264 (with B-frames) + 2-track AAC fixture into an in-memory [`ReplaySnapshot`]
+/// whose timestamps are shifted forward by `base_offset_us` to verify non-zero PTS/DTS rebasing.
+fn generate_real_h264_two_track_aac_snapshot_with_bframes() -> ReplaySnapshot {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = generate_ffmpeg_fixture_mp4(dir.path(), "source_bframes.mp4", 3, 2);
+
+    ffmpeg_next::init().unwrap();
+    let mut ictx = ffmpeg_next::format::input(&fixture).unwrap();
+
+    let video_stream = ictx
+        .streams()
+        .best(ffmpeg_next::media::Type::Video)
+        .expect("fixture must contain video stream");
+    let video_idx = video_stream.index();
+    let video_tb = video_stream.time_base();
+    let vpar = video_stream.parameters();
+    let (width, height, v_extradata) = unsafe {
+        let ptr = vpar.as_ptr();
+        let extra = if (*ptr).extradata.is_null() || (*ptr).extradata_size <= 0 {
+            Vec::new()
+        } else {
+            std::slice::from_raw_parts((*ptr).extradata, (*ptr).extradata_size as usize).to_vec()
+        };
+        ((*ptr).width as u32, (*ptr).height as u32, extra)
+    };
+    let fps = video_stream.avg_frame_rate();
+
+    let mut audio_stream_map = Vec::new();
+    let mut audio_tracks = Vec::new();
+    for stream in ictx.streams() {
+        if stream.parameters().medium() == ffmpeg_next::media::Type::Audio {
+            let track_index = audio_tracks.len() as u8;
+            let apar = stream.parameters();
+            let (sample_rate, channels, bitrate, a_extradata) = unsafe {
+                let ptr = apar.as_ptr();
+                let extra = if (*ptr).extradata.is_null() || (*ptr).extradata_size <= 0 {
+                    Vec::new()
+                } else {
+                    std::slice::from_raw_parts((*ptr).extradata, (*ptr).extradata_size as usize)
+                        .to_vec()
+                };
+                (
+                    (*ptr).sample_rate as u32,
+                    (*ptr).ch_layout.nb_channels as u16,
+                    ((*ptr).bit_rate.max(0) as u32) / 1000,
+                    extra,
+                )
+            };
+            let name = match track_index {
+                0 => "Oyun".to_string(),
+                1 => "Mikrofon".to_string(),
+                n => format!("Track {}", n + 1),
+            };
+            audio_tracks.push(AudioTrackMetadata {
+                track_index,
+                name,
+                codec: AudioCodec::Aac,
+                sample_rate,
+                channels,
+                bitrate_kbps: bitrate.max(128),
+                extradata: a_extradata.into(),
+            });
+            audio_stream_map.push((stream.index(), track_index, stream.time_base()));
+        }
+    }
+
+    let shift_us: i64 = 15_000_000;
+    let us_tb = ffmpeg_next::Rational::new(1, 1_000_000);
+    let mut video_packets = Vec::new();
+    let mut audio_packets = Vec::new();
+    let mut saw_bframe_reorder = false;
+
+    for (stream, packet) in ictx.packets() {
+        let sidx = stream.index();
+        let data = packet.data().unwrap_or(&[]).to_vec();
+        if sidx == video_idx {
+            let pts_us = packet
+                .pts()
+                .map(|p| unsafe {
+                    ffmpeg_next::ffi::av_rescale_q(p, video_tb.into(), us_tb.into())
+                })
+                .unwrap_or(0)
+                + shift_us;
+            let dts_us = packet
+                .dts()
+                .map(|d| unsafe {
+                    ffmpeg_next::ffi::av_rescale_q(d, video_tb.into(), us_tb.into())
+                })
+                .unwrap_or(pts_us - shift_us)
+                + shift_us;
+            if dts_us < pts_us {
+                saw_bframe_reorder = true;
+            }
+            let dur_us = unsafe {
+                ffmpeg_next::ffi::av_rescale_q(
+                    packet.duration().max(1),
+                    video_tb.into(),
+                    us_tb.into(),
+                )
+            }
+            .max(1) as u32;
+            video_packets.push(EncodedVideoPacket::new(
+                data,
+                ClockUs(pts_us),
+                ClockUs(dts_us),
+                dur_us,
+                packet.is_key(),
+            ));
+        } else if let Some(&(_, track_index, atb)) =
+            audio_stream_map.iter().find(|&&(idx, _, _)| idx == sidx)
+        {
+            let pts_us = packet
+                .pts()
+                .or_else(|| packet.dts())
+                .map(|p| unsafe { ffmpeg_next::ffi::av_rescale_q(p, atb.into(), us_tb.into()) })
+                .unwrap_or(0)
+                + shift_us;
+            let dur_us = unsafe {
+                ffmpeg_next::ffi::av_rescale_q(packet.duration().max(1), atb.into(), us_tb.into())
+            }
+            .max(1) as u32;
+            audio_packets.push(EncodedAudioPacket::new(
+                track_index,
+                data,
+                ClockUs(pts_us),
+                dur_us,
+            ));
+        }
+    }
+
+    assert!(
+        saw_bframe_reorder,
+        "test fixture must exercise B-frames with dts_us < pts_us"
+    );
+    assert!(
+        video_packets.first().is_some_and(|p| p.is_keyframe),
+        "first video packet must be IDR keyframe"
+    );
+
+    let anchor_pts_us = video_packets[0].pts_us;
+    audio_packets.sort_by_key(|p| (p.pts_us, p.track_index));
+
+    ReplaySnapshot {
+        anchor_pts_us,
+        video_extradata: CodecExtradata::new(
+            VideoCodec::H264,
+            width,
+            height,
+            fps.numerator().max(1) as u32,
+            fps.denominator().max(1) as u32,
+            v_extradata,
+        ),
+        audio_tracks,
+        video_packets,
+        audio_packets,
+    }
+}
+
+fn write_fixture_clip(dir: &Path, name: &str) -> PathBuf {
+    generate_ffmpeg_fixture_mp4(dir, name, 3, 1)
+}
+
+fn write_fixture_two_track_clip(dir: &Path, name: &str) -> PathBuf {
+    generate_ffmpeg_fixture_mp4(dir, name, 3, 2)
+}
+
+#[test]
+fn muxer_writes_crash_safe_fmp4_with_bframe_dts_and_multi_track_audio() {
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("clip.mp4");
+    let snap = generate_real_h264_two_track_aac_snapshot_with_bframes();
+    let meta = ClipMuxer::write_snapshot_atomic(&snap, ContainerFormat::Fmp4, &dest).unwrap();
+    assert!(dest.exists());
+    assert!(!dir.path().join("clip.mp4.retrace.tmp").exists());
+    assert_eq!(meta.audio_track_count, 2);
+    assert!(meta.size_bytes > 0);
+    assert!(meta.duration_ms >= 2000);
+
+    // Verify fMP4 boxes (`mvex` + `moof`) are written (crash-safe fragmented MP4).
+    let raw_bytes = std::fs::read(&dest).unwrap();
+    assert!(
+        raw_bytes.windows(4).any(|w| w == b"moof"),
+        "expected fragmented MP4 moof box"
+    );
+    assert!(
+        raw_bytes.windows(4).any(|w| w == b"mvex"),
+        "expected fragmented MP4 mvex box"
+    );
+
+    let mut decoder = ClipDecoder::open(&dest, false).unwrap();
+    let probe = decoder.probe_info();
+    assert_eq!(probe.audio_tracks.len(), 2);
+    assert!(probe.duration_ms >= 2000);
+    assert_eq!(probe.width, 640);
+    assert_eq!(probe.height, 360);
+    assert_eq!(probe.file_size_bytes, meta.size_bytes);
+
+    let first_frame: DecodedVideoFrame = decoder
+        .next_video_frame()
+        .unwrap()
+        .expect("muxed fMP4 should decode at least one video frame");
+    assert_eq!(first_frame.width, 640);
+    assert_eq!(first_frame.height, 360);
+    assert_eq!(first_frame.rgba.len(), (640 * 360 * 4) as usize);
+
+    // Crash-safety check: truncating the final 25% of the fMP4 (removing mfra & last fragment)
+    // must still produce a decodable file.
+    let truncated = dir.path().join("truncated.mp4");
+    std::fs::write(&truncated, &raw_bytes[..raw_bytes.len() * 3 / 4]).unwrap();
+    let mut trunc_dec = ClipDecoder::open(&truncated, false).unwrap();
+    assert!(
+        trunc_dec.next_video_frame().unwrap().is_some(),
+        "truncated fMP4 should remain playable"
+    );
+}
+
+#[test]
+fn muxer_writes_mkv_with_bframes_and_preserves_track_metadata() {
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("clip.mkv");
+    let snap = generate_real_h264_two_track_aac_snapshot_with_bframes();
+    let meta = ClipMuxer::write_snapshot_atomic(&snap, ContainerFormat::Mkv, &dest).unwrap();
+    assert!(dest.exists());
+    assert!(!dir.path().join("clip.mkv.retrace.tmp").exists());
+    assert_eq!(meta.container, ContainerFormat::Mkv);
+    assert_eq!(meta.audio_track_count, 2);
+
+    let mut decoder = ClipDecoder::open(&dest, false).unwrap();
+    let probe = decoder.probe_info();
+    assert_eq!(probe.audio_tracks.len(), 2);
+    assert_eq!(probe.audio_tracks[0].name, "Oyun");
+    assert_eq!(probe.audio_tracks[1].name, "Mikrofon");
+    assert!(probe.duration_ms >= 2000);
+    assert!(decoder.next_video_frame().unwrap().is_some());
+}
+
+#[test]
+fn muxer_rejects_empty_snapshot_and_handles_non_monotonic_dts() {
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("empty.mp4");
+    let mut snap = generate_real_h264_two_track_aac_snapshot_with_bframes();
+
+    // Empty snapshot must fail cleanly without leaving a `.retrace.tmp` file.
+    let mut empty_snap = snap.clone();
+    empty_snap.video_packets.clear();
+    let err = ClipMuxer::write_snapshot_atomic(&empty_snap, ContainerFormat::Fmp4, &dest)
+        .expect_err("empty snapshot must fail");
+    assert!(matches!(err, RetraceError::NoKeyframeAvailable));
+    assert!(!dest.exists());
+    assert!(!dir.path().join("empty.mp4.retrace.tmp").exists());
+
+    // Duplicate/jittered DTS values must be clamped strictly monotonically so muxing succeeds.
+    if snap.video_packets.len() > 5 {
+        let prev_dts = snap.video_packets[2].dts_us;
+        snap.video_packets[3].dts_us = prev_dts;
+        snap.video_packets[4].dts_us = ClockUs(prev_dts.0 - 1_000);
+    }
+    let jitter_dest = dir.path().join("jitter.mp4");
+    let meta =
+        ClipMuxer::write_snapshot_atomic(&snap, ContainerFormat::Fmp4, &jitter_dest).unwrap();
+    assert!(meta.size_bytes > 0);
+    assert!(!dir.path().join("jitter.mp4.retrace.tmp").exists());
+}
+
+#[test]
+fn trimmer_rejects_inverted_range_and_in_place_overwrite() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = write_fixture_clip(dir.path(), "source.mp4");
+    assert!(
+        LosslessTrimmer::trim_clip(
+            &src,
+            &src,
+            ClockUs(0),
+            ClockUs(1_000_000),
+            AudioExportMode::MuteAll,
+        )
+        .is_err()
+    );
+
+    // Also guard canonicalized equivalent path (`dir/./source.mp4`).
+    let alias_src = dir.path().join(".").join("source.mp4");
+    assert!(
+        LosslessTrimmer::trim_clip(
+            &src,
+            &alias_src,
+            ClockUs(0),
+            ClockUs(1_000_000),
+            AudioExportMode::MuteAll,
+        )
+        .is_err()
+    );
+
+    let dst = dir.path().join("out.mp4");
+    assert!(
+        LosslessTrimmer::trim_clip(
+            &src,
+            &dst,
+            ClockUs(2_000_000),
+            ClockUs(1_000_000),
+            AudioExportMode::MuteAll,
+        )
+        .is_err()
+    );
+    assert!(
+        LosslessTrimmer::trim_clip(
+            &src,
+            &dst,
+            ClockUs(1_000_000),
+            ClockUs(1_000_000),
+            AudioExportMode::MuteAll,
+        )
+        .is_err()
+    );
+    assert!(
+        LosslessTrimmer::trim_clip(
+            &src,
+            &dst,
+            ClockUs(60_000_000),
+            ClockUs(65_000_000),
+            AudioExportMode::MuteAll,
+        )
+        .is_err()
+    );
+    assert!(matches!(
+        LosslessTrimmer::trim_clip(
+            &src,
+            &dst,
+            ClockUs(0),
+            ClockUs(60_000_000),
+            AudioExportMode::MuteAll,
+        ),
+        Err(RetraceError::InvalidArgument(_))
+    ));
+    assert!(!dst.exists());
+    assert!(!dir.path().join("out.mp4.retrace.tmp").exists());
+}
+
+#[test]
+fn trimmer_lossless_copy_and_discord_stereo_downmix_produce_valid_clips() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = write_fixture_two_track_clip(dir.path(), "two_track.mp4");
+
+    // 1. Keep both audio tracks separately (lossless copy)
+    let sep = dir.path().join("sep.mp4");
+    let sep_res = LosslessTrimmer::trim_clip(
+        &src,
+        &sep,
+        ClockUs(0),
+        ClockUs(2_000_000),
+        AudioExportMode::KeepSelectedSeparate {
+            track_indices: vec![0, 1],
+        },
+    )
+    .unwrap();
+    assert_eq!(sep_res.audio_track_count, 2);
+    assert!(!dir.path().join("sep.mp4.retrace.tmp").exists());
+    let sep_probe = ClipDecoder::open(&sep, false).unwrap().probe_info();
+    assert_eq!(sep_probe.audio_tracks.len(), 2);
+
+    // 2. Keep only track 1 (lossless copy)
+    let single = dir.path().join("track1_only.mp4");
+    LosslessTrimmer::trim_clip(
+        &src,
+        &single,
+        ClockUs(0),
+        ClockUs(2_000_000),
+        AudioExportMode::KeepSelectedSeparate {
+            track_indices: vec![1],
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        ClipDecoder::open(&single, false)
+            .unwrap()
+            .probe_info()
+            .audio_tracks
+            .len(),
+        1
+    );
+
+    // 3. Downmix both tracks into single stereo AAC-LC (Discord sharing mode)
+    let mix = dir.path().join("discord_mix.mp4");
+    let mix_res = LosslessTrimmer::trim_clip(
+        &src,
+        &mix,
+        ClockUs(0),
+        ClockUs(2_000_000),
+        AudioExportMode::DownmixStereoAac {
+            track_indices: vec![0, 1],
+            bitrate_kbps: 192,
+        },
+    )
+    .unwrap();
+    assert_eq!(mix_res.audio_track_count, 1);
+    assert!(!dir.path().join("discord_mix.mp4.retrace.tmp").exists());
+
+    let mut mix_dec = ClipDecoder::open(&mix, false).unwrap();
+    let mix_probe = mix_dec.probe_info();
+    assert_eq!(mix_probe.audio_tracks.len(), 1);
+    assert_eq!(mix_probe.audio_tracks[0].channels, 2);
+    assert_eq!(mix_probe.audio_tracks[0].sample_rate, 48_000);
+    assert!(mix_dec.next_video_frame().unwrap().is_some());
+
+    // Confirm downmixed audio contains non-silent energy within [-1.0, 1.0].
+    let mut energy = 0.0f64;
+    let mut chunks = 0usize;
+    while let Some(pcm) = mix_dec.decode_audio_chunk(&[0]).unwrap() {
+        for &s in &pcm {
+            assert!(
+                (-1.0..=1.0).contains(&s),
+                "decoded PCM sample out of range: {s}"
+            );
+            energy += f64::from(s) * f64::from(s);
+        }
+        chunks += 1;
+        if chunks >= 10 {
+            break;
+        }
+    }
+    assert!(
+        chunks > 0 && energy > 1.0,
+        "downmixed AAC should not be silent"
+    );
+
+    // 4. MuteAll exports video-only clip
+    let muted = dir.path().join("muted.mp4");
+    LosslessTrimmer::trim_clip(
+        &src,
+        &muted,
+        ClockUs(0),
+        ClockUs(2_000_000),
+        AudioExportMode::MuteAll,
+    )
+    .unwrap();
+    let mut muted_dec = ClipDecoder::open(&muted, false).unwrap();
+    assert!(muted_dec.probe_info().audio_tracks.is_empty());
+    assert!(muted_dec.next_video_frame().unwrap().is_some());
+}
+
+#[test]
+fn trimmer_snaps_nonzero_start_to_keyframe_and_rebases_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = generate_ffmpeg_fixture_mp4(dir.path(), "four_sec.mp4", 4, 2);
+    let dst = dir.path().join("mid_trim.mp4");
+
+    let res = LosslessTrimmer::trim_clip(
+        &src,
+        &dst,
+        ClockUs(1_500_000),
+        ClockUs(3_200_000),
+        AudioExportMode::DownmixStereoAac {
+            track_indices: vec![0, 1],
+            bitrate_kbps: 192,
+        },
+    )
+    .unwrap();
+
+    assert!(res.actual_start_us <= ClockUs(1_500_000));
+    assert!(res.video_packet_count > 10);
+    assert!(res.duration_ms >= 1500);
+
+    let mut dec = ClipDecoder::open(&dst, false).unwrap();
+    let probe = dec.probe_info();
+    assert_eq!(probe.audio_tracks.len(), 1);
+    let frame = dec
+        .next_video_frame()
+        .unwrap()
+        .expect("mid-trimmed clip must start with decodable keyframe");
+    assert!(
+        frame.pts_us.0 <= 200_000,
+        "rebased first frame should start near 0us, got {}",
+        frame.pts_us
+    );
+}
+
+#[test]
+fn decoder_seeks_and_mixes_selected_audio_tracks_for_live_preview() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = generate_ffmpeg_fixture_mp4(dir.path(), "preview.mp4", 4, 2);
+    let mut dec = ClipDecoder::open(&src, false).unwrap();
+
+    // Decode first two video frames and verify monotonic PTS.
+    let f1 = dec.next_video_frame().unwrap().unwrap();
+    let f2 = dec.next_video_frame().unwrap().unwrap();
+    assert!(f2.pts_us > f1.pts_us);
+
+    // Seek to 2.0s and verify frame jumps forward.
+    dec.seek_us(ClockUs(2_000_000)).unwrap();
+    let f_seek = dec.next_video_frame().unwrap().unwrap();
+    assert!(
+        f_seek.pts_us.0 >= 1_000_000,
+        "seek to 2s should land at or near keyframe >= 1s, got {}",
+        f_seek.pts_us
+    );
+
+    // Seek back to 0 and test live multi-track audio mixing vs mute.
+    dec.seek_us(ClockUs::ZERO).unwrap();
+    let chunk_both = dec.decode_audio_chunk(&[0, 1]).unwrap().unwrap();
+    assert!(!chunk_both.is_empty());
+    assert_eq!(chunk_both.len() % 2, 0);
+    let active_energy: f64 = chunk_both
+        .iter()
+        .map(|&s| f64::from(s) * f64::from(s))
+        .sum();
+    assert!(active_energy > 0.01);
+
+    let chunk_muted = dec.decode_audio_chunk(&[]).unwrap().unwrap();
+    assert!(chunk_muted.iter().all(|&s| s == 0.0));
+}
+
+#[test]
+fn thumbnailer_extracts_valid_scaled_jpeg_atomically() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = write_fixture_clip(dir.path(), "thumb_src.mp4");
+    let thumb = dir.path().join("thumb.jpg");
+
+    Thumbnailer::extract_jpeg(&src, &thumb, 320).unwrap();
+    assert!(thumb.exists());
+    assert!(!dir.path().join("thumb.jpg.retrace.tmp").exists());
+
+    let bytes = std::fs::read(&thumb).unwrap();
+    assert!(bytes.len() > 100);
+    assert_eq!(&bytes[..2], &[0xFF, 0xD8], "valid JPEG must start with SOI");
+    assert_eq!(
+        &bytes[bytes.len() - 2..],
+        &[0xFF, 0xD9],
+        "valid JPEG must end with EOI"
+    );
+
+    // Probe the generated JPEG with ClipDecoder to verify exact scaled dimensions.
+    let probe = ClipDecoder::open(&thumb, false).unwrap().probe_info();
+    assert_eq!(probe.width, 320);
+    assert_eq!(probe.height, 180);
+
+    // Invalid max_width = 0 must fail cleanly.
+    let bad_thumb = dir.path().join("bad.jpg");
+    assert!(Thumbnailer::extract_jpeg(&src, &bad_thumb, 0).is_err());
+    assert!(!bad_thumb.exists());
+    assert!(!dir.path().join("bad.jpg.retrace.tmp").exists());
+}
+
+#[test]
+fn muxer_handles_annex_b_h264_and_synthesizes_missing_aac_extradata() {
+    let dir = tempfile::tempdir().unwrap();
+    let src_mp4 = generate_ffmpeg_fixture_mp4(dir.path(), "src.mp4", 2, 1);
+
+    // Convert video stream to Annex B format (as emitted by Windows NVENC / HMFT).
+    let annexb_mkv = dir.path().join("annexb.ts");
+    let status = Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+        .arg(&src_mp4)
+        .args(["-c:v", "copy", "-bsf:v", "h264_mp4toannexb", "-c:a", "copy"])
+        .arg(&annexb_mkv)
+        .status()
+        .unwrap();
+    assert!(status.success(), "ffmpeg Annex B conversion failed");
+
+    // Demux Annex B video packets + raw AAC packets from MPEG-TS, intentionally omitting
+    // AAC extradata to verify automatic ISO 14496-3 AudioSpecificConfig synthesis.
+    ffmpeg_next::init().unwrap();
+    let mut ictx = ffmpeg_next::format::input(&annexb_mkv).unwrap();
+    let v_stream = ictx
+        .streams()
+        .best(ffmpeg_next::media::Type::Video)
+        .unwrap();
+    let v_idx = v_stream.index();
+    let v_tb = v_stream.time_base();
+    let a_stream = ictx
+        .streams()
+        .best(ffmpeg_next::media::Type::Audio)
+        .unwrap();
+    let a_idx = a_stream.index();
+    let a_tb = a_stream.time_base();
+    let us_tb = ffmpeg_next::Rational::new(1, 1_000_000);
+
+    let mut video_packets = Vec::new();
+    let mut audio_packets = Vec::new();
+    let mut annexb_sps_pps = Vec::new();
+
+    for (stream, packet) in ictx.packets() {
+        let data = packet.data().unwrap_or(&[]).to_vec();
+        if stream.index() == v_idx {
+            if video_packets.is_empty() && !packet.is_key() {
+                continue;
+            }
+            if annexb_sps_pps.is_empty() && packet.is_key() {
+                // Extract Annex B SPS (type 7) and PPS (type 8) NALUs from keyframe.
+                annexb_sps_pps = extract_annexb_sps_pps(&data);
+            }
+            let pts_us = unsafe {
+                ffmpeg_next::ffi::av_rescale_q(
+                    packet.pts().or_else(|| packet.dts()).unwrap_or(0),
+                    v_tb.into(),
+                    us_tb.into(),
+                )
+            };
+            let dts_us = unsafe {
+                ffmpeg_next::ffi::av_rescale_q(
+                    packet.dts().or_else(|| packet.pts()).unwrap_or(0),
+                    v_tb.into(),
+                    us_tb.into(),
+                )
+            };
+            video_packets.push(EncodedVideoPacket::new(
+                data,
+                ClockUs(pts_us),
+                ClockUs(dts_us),
+                33_333,
+                packet.is_key(),
+            ));
+        } else if stream.index() == a_idx && !video_packets.is_empty() {
+            // Strip 7-byte ADTS header if MPEG-TS framed AAC with ADTS.
+            let raw_aac = if data.len() > 7 && data[0] == 0xFF && (data[1] & 0xF0) == 0xF0 {
+                let header_len = if (data[1] & 0x01) == 0 { 9 } else { 7 };
+                data[header_len.min(data.len())..].to_vec()
+            } else {
+                data
+            };
+            let pts_us = unsafe {
+                ffmpeg_next::ffi::av_rescale_q(
+                    packet.pts().or_else(|| packet.dts()).unwrap_or(0),
+                    a_tb.into(),
+                    us_tb.into(),
+                )
+            };
+            audio_packets.push(EncodedAudioPacket::new(0, raw_aac, ClockUs(pts_us), 21_333));
+        }
+    }
+
+    assert!(!annexb_sps_pps.is_empty(), "expected Annex B SPS/PPS NALUs");
+    assert!(video_packets.len() > 10);
+
+    let snap = ReplaySnapshot {
+        anchor_pts_us: video_packets[0].pts_us,
+        video_extradata: CodecExtradata::new(VideoCodec::H264, 640, 360, 30, 1, annexb_sps_pps),
+        audio_tracks: vec![AudioTrackMetadata {
+            track_index: 0,
+            name: "Game".into(),
+            codec: AudioCodec::Aac,
+            sample_rate: 48_000,
+            channels: 2,
+            bitrate_kbps: 128,
+            extradata: Vec::new().into(), // Exercise AAC-LC AudioSpecificConfig synthesis!
+        }],
+        video_packets,
+        audio_packets,
+    };
+
+    for (container, name) in [
+        (ContainerFormat::Fmp4, "annexb_out.mp4"),
+        (ContainerFormat::Mkv, "annexb_out.mkv"),
+    ] {
+        let out = dir.path().join(name);
+        let meta = ClipMuxer::write_snapshot_atomic(&snap, container, &out).unwrap();
+        assert!(meta.size_bytes > 0);
+        let mut dec = ClipDecoder::open(&out, false).unwrap();
+        let probe = dec.probe_info();
+        assert_eq!(probe.width, 640);
+        assert_eq!(probe.height, 360);
+        assert_eq!(probe.audio_tracks.len(), 1);
+        assert!(dec.next_video_frame().unwrap().is_some());
+        assert!(dec.decode_audio_chunk(&[0]).unwrap().is_some());
+    }
+}
+
+/// Extracts Annex B SPS (NAL type 7) and PPS (NAL type 8) units with 4-byte start codes.
+fn extract_annexb_sps_pps(data: &[u8]) -> Vec<u8> {
+    let mut starts = Vec::new();
+    let mut i = 0;
+    while i + 3 < data.len() {
+        if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
+            starts.push((i, 3));
+            i += 3;
+        } else if i + 4 < data.len()
+            && data[i] == 0
+            && data[i + 1] == 0
+            && data[i + 2] == 0
+            && data[i + 3] == 1
+        {
+            starts.push((i, 4));
+            i += 4;
+        } else {
+            i += 1;
+        }
+    }
+
+    let mut out = Vec::new();
+    for (idx, &(pos, sc_len)) in starts.iter().enumerate() {
+        let nal_start = pos + sc_len;
+        let nal_end = starts
+            .get(idx + 1)
+            .map_or(data.len(), |&(next_pos, _)| next_pos);
+        if nal_start < nal_end {
+            let nal_type = data[nal_start] & 0x1F;
+            if nal_type == 7 || nal_type == 8 {
+                out.extend_from_slice(&[0, 0, 0, 1]);
+                out.extend_from_slice(&data[nal_start..nal_end]);
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn end_to_end_fmp4_and_mkv_mux_then_trim_then_thumbnail() {
+    let dir = tempfile::tempdir().unwrap();
+    let snap = generate_real_h264_two_track_aac_snapshot_with_bframes();
+
+    // Mux crash-safe fMP4, then trim it to both MP4 (downmix) and MKV (separate tracks).
+    let fmp4_clip = dir.path().join("replay.mp4");
+    ClipMuxer::write_snapshot_atomic(&snap, ContainerFormat::Fmp4, &fmp4_clip).unwrap();
+
+    let trimmed_mp4 = dir.path().join("replay_trimmed.mp4");
+    let trim_mix = LosslessTrimmer::trim_clip(
+        &fmp4_clip,
+        &trimmed_mp4,
+        ClockUs(1_100_000),
+        ClockUs(2_600_000),
+        AudioExportMode::DownmixStereoAac {
+            track_indices: vec![0, 1],
+            bitrate_kbps: 192,
+        },
+    )
+    .unwrap();
+    assert_eq!(trim_mix.audio_track_count, 1);
+    assert!(trim_mix.actual_start_us <= ClockUs(1_100_000));
+    assert!(!dir.path().join("replay_trimmed.mp4.retrace.tmp").exists());
+
+    let trimmed_mkv = dir.path().join("replay_trimmed.mkv");
+    let trim_mkv = LosslessTrimmer::trim_clip(
+        &fmp4_clip,
+        &trimmed_mkv,
+        ClockUs(0),
+        ClockUs(2_000_000),
+        AudioExportMode::KeepSelectedSeparate {
+            track_indices: vec![0, 1],
+        },
+    )
+    .unwrap();
+    assert_eq!(trim_mkv.audio_track_count, 2);
+    assert!(!dir.path().join("replay_trimmed.mkv.retrace.tmp").exists());
+    assert_eq!(
+        ClipDecoder::open(&trimmed_mkv, false)
+            .unwrap()
+            .probe_info()
+            .audio_tracks
+            .len(),
+        2
+    );
+
+    let thumb = dir.path().join("replay_trimmed.jpg");
+    Thumbnailer::extract_jpeg(&trimmed_mp4, &thumb, 240).unwrap();
+    let thumb_probe = ClipDecoder::open(&thumb, false).unwrap().probe_info();
+    assert_eq!(thumb_probe.width, 240);
+    assert_eq!(thumb_probe.height, 135);
+}
+
+#[test]
+fn decoder_and_trimmer_handle_errors_and_hw_fallback_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // Non-existent and corrupt files fail cleanly without panicking.
+    assert!(ClipDecoder::open(&dir.path().join("missing.mp4"), false).is_err());
+    let corrupt = dir.path().join("corrupt.mp4");
+    std::fs::write(&corrupt, b"not a valid mp4 file").unwrap();
+    assert!(ClipDecoder::open(&corrupt, false).is_err());
+
+    let valid = write_fixture_clip(dir.path(), "valid.mp4");
+
+    // Requesting D3D11VA on non-Windows gracefully uses software decode.
+    let mut dec = ClipDecoder::open(&valid, true).unwrap();
+    #[cfg(not(windows))]
+    assert!(!dec.probe_info().hw_accel_active);
+    assert!(dec.seek_us(ClockUs(-100)).is_err());
+    assert!(dec.next_video_frame().unwrap().is_some());
+
+    // Out-of-range track index and 0 kbps downmix bitrate fail cleanly with no .tmp leftover.
+    let out = dir.path().join("bad_out.mp4");
+    assert!(matches!(
+        LosslessTrimmer::trim_clip(
+            &valid,
+            &out,
+            ClockUs(0),
+            ClockUs(1_000_000),
+            AudioExportMode::KeepSelectedSeparate {
+                track_indices: vec![9],
+            },
+        ),
+        Err(RetraceError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        LosslessTrimmer::trim_clip(
+            &valid,
+            &out,
+            ClockUs(0),
+            ClockUs(1_000_000),
+            AudioExportMode::DownmixStereoAac {
+                track_indices: vec![0],
+                bitrate_kbps: 0,
+            },
+        ),
+        Err(RetraceError::InvalidArgument(_))
+    ));
+    assert!(!out.exists());
+    assert!(!dir.path().join("bad_out.mp4.retrace.tmp").exists());
+}

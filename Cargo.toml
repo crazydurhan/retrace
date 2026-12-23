@@ -5,6 +5,7 @@ members = [
     "crates/retrace-config",
     "crates/retrace-buffer",
     "crates/retrace-ipc",
+    "crates/retrace-media",
 ]
 
 [workspace.package]
