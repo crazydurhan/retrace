@@ -1,0 +1,520 @@
+use std::fmt;
+use std::ops::RangeInclusive;
+
+use retrace_core::CaptureTarget;
+use serde::{Deserialize, Serialize};
+
+use crate::schema::{AudioSourceConfig, CURRENT_CONFIG_VERSION, RetraceConfig};
+
+/// Permitted replay ring buffer duration in seconds.
+pub const DURATION_SECS_RANGE: RangeInclusive<u32> = 15..=600;
+/// Permitted replay ring buffer RAM ceiling in MiB.
+pub const MAX_MEMORY_MB_RANGE: RangeInclusive<u32> = 128..=8192;
+/// Permitted capture frame rate range in FPS.
+pub const FPS_RANGE: RangeInclusive<u32> = 15..=240;
+/// Permitted IDR keyframe interval in seconds.
+pub const KEYFRAME_INTERVAL_SECS_RANGE: RangeInclusive<u32> = 1..=10;
+/// Permitted Constant Quantization Parameter (CQP) range.
+pub const CQP_RANGE: RangeInclusive<u8> = 1..=51;
+/// Permitted video encoder bitrate range in kbps.
+pub const BITRATE_KBPS_RANGE: RangeInclusive<u32> = 1_000..=200_000;
+/// Permitted audio encoder bitrate range in kbps.
+pub const AUDIO_BITRATE_KBPS_RANGE: RangeInclusive<u32> = 64..=512;
+/// Permitted per-source audio gain adjustment in dB.
+pub const AUDIO_GAIN_DB_RANGE: RangeInclusive<f32> = -60.0..=24.0;
+/// Permitted microphone noise gate threshold range in dBFS.
+pub const NOISE_GATE_DB_RANGE: RangeInclusive<f32> = -96.0..=0.0;
+/// Maximum number of consecutive B-frames across hardware encoders.
+pub const MAX_B_FRAMES: u8 = 4;
+/// Maximum Intel oneVPL lookahead depth.
+pub const MAX_ONEVPL_LOOKAHEAD_DEPTH: u8 = 100;
+/// Maximum HMFT quality-vs-speed slider value.
+pub const MAX_HMFT_QUALITY_VS_SPEED: u8 = 100;
+/// Permitted scaled output width in pixels (must be even for NV12).
+pub const OUTPUT_WIDTH_RANGE: RangeInclusive<u32> = 320..=7680;
+/// Permitted scaled output height in pixels (must be even for NV12).
+pub const OUTPUT_HEIGHT_RANGE: RangeInclusive<u32> = 240..=4320;
+/// Permitted notification pill display duration in milliseconds.
+pub const NOTIFICATION_DURATION_MS_RANGE: RangeInclusive<u32> = 500..=10_000;
+/// Permitted confirmation chime volume range.
+pub const CHIME_VOLUME_RANGE: RangeInclusive<f32> = 0.0..=1.0;
+
+const SUPPORTED_AUDIO_SAMPLE_RATES: [u32; 2] = [44_100, 48_000];
+const FORBIDDEN_TEMPLATE_CHARS: [char; 10] = ['/', '\\', '<', '>', ':', '"', '|', '?', '*', '\0'];
+
+/// Field-level validation error reported by [`validate_config`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigValidationError {
+    /// Dot-separated configuration field path (e.g. `"replay.duration_secs"`).
+    pub field: String,
+    /// Human-readable description of the constraint violation.
+    pub message: String,
+}
+
+impl ConfigValidationError {
+    /// Constructs a new validation error for `field`.
+    pub fn new(field: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            field: field.into(),
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for ConfigValidationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.field, self.message)
+    }
+}
+
+impl std::error::Error for ConfigValidationError {}
+
+/// Validates every section of `cfg`, returning all discovered constraint violations.
+pub fn validate_config(cfg: &RetraceConfig) -> Result<(), Vec<ConfigValidationError>> {
+    let mut errors = Vec::new();
+
+    if cfg.version == 0 || cfg.version > CURRENT_CONFIG_VERSION {
+        errors.push(ConfigValidationError::new(
+            "version",
+            format!(
+                "unsupported config version {} (supported: 1..={CURRENT_CONFIG_VERSION})",
+                cfg.version
+            ),
+        ));
+    }
+
+    validate_general(cfg, &mut errors);
+    validate_video(cfg, &mut errors);
+    validate_encoder(cfg, &mut errors);
+    validate_audio(cfg, &mut errors);
+    validate_replay(cfg, &mut errors);
+    validate_hotkeys(cfg, &mut errors);
+    validate_notifications(cfg, &mut errors);
+
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
+    }
+}
+
+fn validate_general(cfg: &RetraceConfig, errors: &mut Vec<ConfigValidationError>) {
+    if cfg.general.language.trim().is_empty() {
+        errors.push(ConfigValidationError::new(
+            "general.language",
+            "language code must not be empty",
+        ));
+    }
+}
+
+fn validate_video(cfg: &RetraceConfig, errors: &mut Vec<ConfigValidationError>) {
+    if !FPS_RANGE.contains(&cfg.video.fps) {
+        errors.push(ConfigValidationError::new(
+            "video.fps",
+            format!(
+                "fps {} must be within {}..={}",
+                cfg.video.fps,
+                FPS_RANGE.start(),
+                FPS_RANGE.end()
+            ),
+        ));
+    }
+
+    match (cfg.video.output_width, cfg.video.output_height) {
+        (Some(_), None) => errors.push(ConfigValidationError::new(
+            "video.output_height",
+            "output_height must be set when output_width is specified",
+        )),
+        (None, Some(_)) => errors.push(ConfigValidationError::new(
+            "video.output_width",
+            "output_width must be set when output_height is specified",
+        )),
+        _ => {}
+    }
+
+    if let Some(w) = cfg.video.output_width
+        && (!OUTPUT_WIDTH_RANGE.contains(&w) || !w.is_multiple_of(2))
+    {
+        errors.push(ConfigValidationError::new(
+            "video.output_width",
+            format!(
+                "output_width {w} must be an even integer within {}..={}",
+                OUTPUT_WIDTH_RANGE.start(),
+                OUTPUT_WIDTH_RANGE.end()
+            ),
+        ));
+    }
+
+    if let Some(h) = cfg.video.output_height
+        && (!OUTPUT_HEIGHT_RANGE.contains(&h) || !h.is_multiple_of(2))
+    {
+        errors.push(ConfigValidationError::new(
+            "video.output_height",
+            format!(
+                "output_height {h} must be an even integer within {}..={}",
+                OUTPUT_HEIGHT_RANGE.start(),
+                OUTPUT_HEIGHT_RANGE.end()
+            ),
+        ));
+    }
+
+    if let CaptureTarget::MonitorId(ref id) = cfg.video.capture_target
+        && id.trim().is_empty()
+    {
+        errors.push(ConfigValidationError::new(
+            "video.capture_target",
+            "monitor ID must not be empty",
+        ));
+    }
+}
+
+fn validate_encoder(cfg: &RetraceConfig, errors: &mut Vec<ConfigValidationError>) {
+    if !KEYFRAME_INTERVAL_SECS_RANGE.contains(&cfg.encoder.keyframe_interval_secs) {
+        errors.push(ConfigValidationError::new(
+            "encoder.keyframe_interval_secs",
+            format!(
+                "keyframe_interval_secs {} must be within {}..={}",
+                cfg.encoder.keyframe_interval_secs,
+                KEYFRAME_INTERVAL_SECS_RANGE.start(),
+                KEYFRAME_INTERVAL_SECS_RANGE.end()
+            ),
+        ));
+    }
+
+    if !CQP_RANGE.contains(&cfg.encoder.cqp) {
+        errors.push(ConfigValidationError::new(
+            "encoder.cqp",
+            format!(
+                "cqp {} must be within {}..={}",
+                cfg.encoder.cqp,
+                CQP_RANGE.start(),
+                CQP_RANGE.end()
+            ),
+        ));
+    }
+
+    if !BITRATE_KBPS_RANGE.contains(&cfg.encoder.bitrate_kbps) {
+        errors.push(ConfigValidationError::new(
+            "encoder.bitrate_kbps",
+            format!(
+                "bitrate_kbps {} must be within {}..={}",
+                cfg.encoder.bitrate_kbps,
+                BITRATE_KBPS_RANGE.start(),
+                BITRATE_KBPS_RANGE.end()
+            ),
+        ));
+    }
+
+    if let Some(max_bitrate) = cfg.encoder.max_bitrate_kbps {
+        if !BITRATE_KBPS_RANGE.contains(&max_bitrate) {
+            errors.push(ConfigValidationError::new(
+                "encoder.max_bitrate_kbps",
+                format!(
+                    "max_bitrate_kbps {max_bitrate} must be within {}..={}",
+                    BITRATE_KBPS_RANGE.start(),
+                    BITRATE_KBPS_RANGE.end()
+                ),
+            ));
+        } else if max_bitrate < cfg.encoder.bitrate_kbps {
+            errors.push(ConfigValidationError::new(
+                "encoder.max_bitrate_kbps",
+                format!(
+                    "max_bitrate_kbps ({max_bitrate}) must be >= bitrate_kbps ({})",
+                    cfg.encoder.bitrate_kbps
+                ),
+            ));
+        }
+    }
+
+    if cfg.encoder.nvenc.b_frames > MAX_B_FRAMES {
+        errors.push(ConfigValidationError::new(
+            "encoder.nvenc.b_frames",
+            format!(
+                "b_frames {} must be <= {MAX_B_FRAMES}",
+                cfg.encoder.nvenc.b_frames
+            ),
+        ));
+    }
+
+    if cfg.encoder.amf.b_frames > MAX_B_FRAMES {
+        errors.push(ConfigValidationError::new(
+            "encoder.amf.b_frames",
+            format!(
+                "b_frames {} must be <= {MAX_B_FRAMES}",
+                cfg.encoder.amf.b_frames
+            ),
+        ));
+    }
+
+    if cfg.encoder.onevpl.b_frames > MAX_B_FRAMES {
+        errors.push(ConfigValidationError::new(
+            "encoder.onevpl.b_frames",
+            format!(
+                "b_frames {} must be <= {MAX_B_FRAMES}",
+                cfg.encoder.onevpl.b_frames
+            ),
+        ));
+    }
+
+    if cfg.encoder.onevpl.lookahead_depth > MAX_ONEVPL_LOOKAHEAD_DEPTH {
+        errors.push(ConfigValidationError::new(
+            "encoder.onevpl.lookahead_depth",
+            format!(
+                "lookahead_depth {} must be <= {MAX_ONEVPL_LOOKAHEAD_DEPTH}",
+                cfg.encoder.onevpl.lookahead_depth
+            ),
+        ));
+    }
+
+    if cfg.encoder.hmft.b_frames > MAX_B_FRAMES {
+        errors.push(ConfigValidationError::new(
+            "encoder.hmft.b_frames",
+            format!(
+                "b_frames {} must be <= {MAX_B_FRAMES}",
+                cfg.encoder.hmft.b_frames
+            ),
+        ));
+    }
+
+    if cfg.encoder.hmft.quality_vs_speed > MAX_HMFT_QUALITY_VS_SPEED {
+        errors.push(ConfigValidationError::new(
+            "encoder.hmft.quality_vs_speed",
+            format!(
+                "quality_vs_speed {} must be <= {MAX_HMFT_QUALITY_VS_SPEED}",
+                cfg.encoder.hmft.quality_vs_speed
+            ),
+        ));
+    }
+}
+
+fn validate_audio(cfg: &RetraceConfig, errors: &mut Vec<ConfigValidationError>) {
+    if !SUPPORTED_AUDIO_SAMPLE_RATES.contains(&cfg.audio.sample_rate) {
+        errors.push(ConfigValidationError::new(
+            "audio.sample_rate",
+            format!(
+                "sample_rate {} must be one of {:?}",
+                cfg.audio.sample_rate, SUPPORTED_AUDIO_SAMPLE_RATES
+            ),
+        ));
+    }
+
+    if !AUDIO_BITRATE_KBPS_RANGE.contains(&cfg.audio.bitrate_kbps) {
+        errors.push(ConfigValidationError::new(
+            "audio.bitrate_kbps",
+            format!(
+                "bitrate_kbps {} must be within {}..={}",
+                cfg.audio.bitrate_kbps,
+                AUDIO_BITRATE_KBPS_RANGE.start(),
+                AUDIO_BITRATE_KBPS_RANGE.end()
+            ),
+        ));
+    }
+
+    let mut excluded_desktop_loopback_count = 0usize;
+
+    for (idx, source) in cfg.audio.sources.iter().enumerate() {
+        let gain_db = source.gain_db();
+        if !gain_db.is_finite() || !AUDIO_GAIN_DB_RANGE.contains(&gain_db) {
+            errors.push(ConfigValidationError::new(
+                format!("audio.sources[{idx}].gain_db"),
+                format!(
+                    "gain_db {gain_db} must be a finite value within {}..={}",
+                    AUDIO_GAIN_DB_RANGE.start(),
+                    AUDIO_GAIN_DB_RANGE.end()
+                ),
+            ));
+        }
+
+        match source {
+            AudioSourceConfig::DesktopLoopback {
+                exclude_process_name,
+                ..
+            } => {
+                if let Some(proc_name) = exclude_process_name {
+                    if proc_name.trim().is_empty() {
+                        errors.push(ConfigValidationError::new(
+                            format!("audio.sources[{idx}].exclude_process_name"),
+                            "exclude_process_name must not be blank when present",
+                        ));
+                    } else {
+                        excluded_desktop_loopback_count += 1;
+                    }
+                }
+            }
+            AudioSourceConfig::Microphone { noise_gate_db, .. } => {
+                if let Some(gate_db) = noise_gate_db
+                    && (!gate_db.is_finite() || !NOISE_GATE_DB_RANGE.contains(gate_db))
+                {
+                    errors.push(ConfigValidationError::new(
+                        format!("audio.sources[{idx}].noise_gate_db"),
+                        format!(
+                            "noise_gate_db {gate_db} must be a finite value within {}..={}",
+                            NOISE_GATE_DB_RANGE.start(),
+                            NOISE_GATE_DB_RANGE.end()
+                        ),
+                    ));
+                }
+            }
+            AudioSourceConfig::AppProcessInclude { process_name, .. } => {
+                if process_name.trim().is_empty() {
+                    errors.push(ConfigValidationError::new(
+                        format!("audio.sources[{idx}].process_name"),
+                        "process_name must not be empty",
+                    ));
+                }
+            }
+        }
+    }
+
+    if excluded_desktop_loopback_count > 1 {
+        errors.push(ConfigValidationError::new(
+            "audio.sources",
+            format!(
+                "at most 1 DesktopLoopback source may specify exclude_process_name \
+                 (found {excluded_desktop_loopback_count})"
+            ),
+        ));
+    }
+}
+
+fn validate_replay(cfg: &RetraceConfig, errors: &mut Vec<ConfigValidationError>) {
+    if !DURATION_SECS_RANGE.contains(&cfg.replay.duration_secs) {
+        errors.push(ConfigValidationError::new(
+            "replay.duration_secs",
+            format!(
+                "duration_secs {} must be within {}..={}",
+                cfg.replay.duration_secs,
+                DURATION_SECS_RANGE.start(),
+                DURATION_SECS_RANGE.end()
+            ),
+        ));
+    }
+
+    if !MAX_MEMORY_MB_RANGE.contains(&cfg.replay.max_memory_mb) {
+        errors.push(ConfigValidationError::new(
+            "replay.max_memory_mb",
+            format!(
+                "max_memory_mb {} must be within {}..={}",
+                cfg.replay.max_memory_mb,
+                MAX_MEMORY_MB_RANGE.start(),
+                MAX_MEMORY_MB_RANGE.end()
+            ),
+        ));
+    }
+
+    let output_dir_str = cfg.replay.output_dir.to_string_lossy();
+    if cfg.replay.output_dir.as_os_str().is_empty()
+        || output_dir_str.trim().is_empty()
+        || output_dir_str.contains('\0')
+    {
+        errors.push(ConfigValidationError::new(
+            "replay.output_dir",
+            "output_dir must be a non-empty valid directory path",
+        ));
+    } else if cfg.replay.output_dir.exists() && !cfg.replay.output_dir.is_dir() {
+        errors.push(ConfigValidationError::new(
+            "replay.output_dir",
+            format!(
+                "output_dir '{}' exists and is not a directory",
+                cfg.replay.output_dir.display()
+            ),
+        ));
+    }
+
+    let template = cfg.replay.filename_template.trim();
+    if template.is_empty() {
+        errors.push(ConfigValidationError::new(
+            "replay.filename_template",
+            "filename_template must not be empty",
+        ));
+    } else if template.contains("..")
+        || template
+            .chars()
+            .any(|c| FORBIDDEN_TEMPLATE_CHARS.contains(&c))
+    {
+        errors.push(ConfigValidationError::new(
+            "replay.filename_template",
+            "filename_template must not contain path separators, '..', or forbidden filename characters",
+        ));
+    }
+}
+
+fn validate_hotkeys(cfg: &RetraceConfig, errors: &mut Vec<ConfigValidationError>) {
+    let save_norm = normalize_hotkey(&cfg.hotkeys.save_replay);
+    if save_norm.is_empty() {
+        errors.push(ConfigValidationError::new(
+            "hotkeys.save_replay",
+            "save_replay hotkey must not be empty",
+        ));
+    }
+
+    let mut toggle_buf_norm = None;
+    if let Some(ref toggle) = cfg.hotkeys.toggle_buffer {
+        let norm = normalize_hotkey(toggle);
+        if norm.is_empty() {
+            errors.push(ConfigValidationError::new(
+                "hotkeys.toggle_buffer",
+                "toggle_buffer hotkey must not be blank when set",
+            ));
+        } else if !save_norm.is_empty() && norm == save_norm {
+            errors.push(ConfigValidationError::new(
+                "hotkeys.toggle_buffer",
+                "toggle_buffer hotkey conflicts with hotkeys.save_replay",
+            ));
+        } else {
+            toggle_buf_norm = Some(norm);
+        }
+    }
+
+    if let Some(ref mute) = cfg.hotkeys.toggle_mic_mute {
+        let norm = normalize_hotkey(mute);
+        if norm.is_empty() {
+            errors.push(ConfigValidationError::new(
+                "hotkeys.toggle_mic_mute",
+                "toggle_mic_mute hotkey must not be blank when set",
+            ));
+        } else if (!save_norm.is_empty() && norm == save_norm)
+            || toggle_buf_norm.as_deref() == Some(norm.as_str())
+        {
+            errors.push(ConfigValidationError::new(
+                "hotkeys.toggle_mic_mute",
+                "toggle_mic_mute hotkey conflicts with another bound hotkey",
+            ));
+        }
+    }
+}
+
+fn validate_notifications(cfg: &RetraceConfig, errors: &mut Vec<ConfigValidationError>) {
+    if !NOTIFICATION_DURATION_MS_RANGE.contains(&cfg.notifications.duration_ms) {
+        errors.push(ConfigValidationError::new(
+            "notifications.duration_ms",
+            format!(
+                "duration_ms {} must be within {}..={}",
+                cfg.notifications.duration_ms,
+                NOTIFICATION_DURATION_MS_RANGE.start(),
+                NOTIFICATION_DURATION_MS_RANGE.end()
+            ),
+        ));
+    }
+
+    let vol = cfg.notifications.chime_volume;
+    if !vol.is_finite() || !CHIME_VOLUME_RANGE.contains(&vol) {
+        errors.push(ConfigValidationError::new(
+            "notifications.chime_volume",
+            format!(
+                "chime_volume {vol} must be a finite value within {}..={}",
+                CHIME_VOLUME_RANGE.start(),
+                CHIME_VOLUME_RANGE.end()
+            ),
+        ));
+    }
+}
+
+fn normalize_hotkey(raw: &str) -> String {
+    raw.split('+')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect::<Vec<_>>()
+        .join("+")
+}
