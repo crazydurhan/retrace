@@ -1,0 +1,11 @@
+[package]
+name = "retrace-buffer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "GOP-aligned dual-limit RAM ring buffer and zero-copy Arc snapshot engine for Retrace."
+
+[dependencies]
+retrace-core.workspace = true
+serde.workspace = true
+tracing.workspace = true
