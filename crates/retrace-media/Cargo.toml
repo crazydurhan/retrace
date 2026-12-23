@@ -1,0 +1,21 @@
+[package]
+name = "retrace-media"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "LGPL FFmpeg multi-track fMP4/MKV muxer, hardware-accelerated clip decoder, lossless trimmer, stereo AAC downmixer, and JPEG thumbnailer for Retrace."
+
+[features]
+default = ["ffmpeg"]
+ffmpeg = ["dep:ffmpeg-next", "dep:jpeg-encoder"]
+
+[dependencies]
+ffmpeg-next = { version = "7.1", optional = true, default-features = false, features = ["codec", "format", "software-resampling", "software-scaling"] }
+jpeg-encoder = { version = "0.7", optional = true }
+retrace-buffer = { workspace = true }
+retrace-core = { workspace = true }
+serde = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
