@@ -14,6 +14,6 @@ pub use packet::{
     GpuAdapterInfo, GpuVendor, MonitorInfo, RateControl, ReplayState, VideoCodec,
 };
 pub use traits::{
-    AudioCapturePipeline, FrameSource, FrameSurface, Notifier, SaveNotification, TracingNotifier,
-    VideoEncoder, VideoFrame,
+    AudioCapturePipeline, FrameSource, FrameSurface, NativeSurfaceHandle, NativeSurfaceKind,
+    Notifier, SaveNotification, TracingNotifier, VideoEncoder, VideoFrame,
 };
