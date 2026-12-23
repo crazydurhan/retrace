@@ -352,7 +352,9 @@ pub(crate) fn sync_directory_impl(
         }
 
         let canon_path = canonicalize_clean(&raw_path);
-        seen_paths.insert(canon_path.clone());
+        if !seen_paths.insert(canon_path.clone()) {
+            continue;
+        }
 
         let size_bytes = meta.len();
         let (mtime_secs, mtime_nanos) = match metadata_mtime_parts(&meta) {

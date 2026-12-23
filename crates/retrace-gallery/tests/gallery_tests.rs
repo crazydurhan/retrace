@@ -647,27 +647,24 @@ fn corrupt_clip_does_not_abort_sync_and_missing_thumbnail_is_repaired() {
     assert!(repaired.thumbnail_path.as_ref().unwrap().exists());
 }
 
-#[cfg(all(feature = "ffmpeg", unix))]
+#[cfg(feature = "ffmpeg")]
 #[test]
 fn thumbnail_extraction_failure_sets_thumbnail_path_none_without_failing_sync() {
-    use std::os::unix::fs::PermissionsExt;
-
     let dir = tempfile::tempdir().unwrap();
     let clips = dir.path().join("clips");
-    let thumbs = dir.path().join("thumbs_ro");
+    let thumbs = dir.path().join("thumbs_blocked");
     std::fs::create_dir_all(&clips).unwrap();
     std::fs::create_dir_all(&thumbs).unwrap();
     ffmpeg_fixtures::write_small_fixture_mp4(&clips, "2026-12-22_20-00-00_NoThumb.mp4");
 
     let mut store = GalleryStore::open(&dir.path().join("gallery.db"), &thumbs).unwrap();
 
-    // Make thumb cache directory read-only so Thumbnailer::extract_jpeg fails cleanly.
-    std::fs::set_permissions(&thumbs, std::fs::Permissions::from_mode(0o555)).unwrap();
-    let sync_result = store.sync_directory(&clips);
-    // Restore permissions immediately so tempdir cleanup always succeeds.
-    std::fs::set_permissions(&thumbs, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // Replace the thumbnail cache directory with a regular file so thumbnail creation
+    // deterministically fails cross-platform (including when tests run as UID 0).
+    std::fs::remove_dir_all(&thumbs).unwrap();
+    std::fs::write(&thumbs, b"blocker").unwrap();
 
-    let report = sync_result.unwrap();
+    let report = store.sync_directory(&clips).unwrap();
     assert_eq!(report.added, 1);
     assert_eq!(report.failed, 0);
 
@@ -675,6 +672,38 @@ fn thumbnail_extraction_failure_sets_thumbnail_path_none_without_failing_sync() 
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].app_name, "NoThumb");
     assert_eq!(rows[0].thumbnail_path, None);
+}
+
+#[cfg(all(feature = "ffmpeg", unix))]
+#[test]
+fn sync_deduplicates_symlink_alias_in_same_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let clips = dir.path().join("clips");
+    std::fs::create_dir_all(&clips).unwrap();
+
+    let real_clip =
+        ffmpeg_fixtures::write_small_fixture_mp4(&clips, "2026-12-22_20-00-00_Valorant.mp4");
+    let alias_clip = clips.join("2026-12-22_20-00-00_Valorant_alias.mp4");
+    std::os::unix::fs::symlink(&real_clip, &alias_clip).unwrap();
+
+    let mut store =
+        GalleryStore::open(&dir.path().join("gallery.db"), &dir.path().join("thumbs")).unwrap();
+
+    let report = store.sync_directory(&clips).unwrap();
+    assert_eq!(report.added, 1);
+    assert_eq!(report.updated, 0);
+    assert_eq!(report.skipped, 0);
+    assert_eq!(report.pruned, 0);
+    assert_eq!(report.failed, 0);
+    assert_eq!(store.count().unwrap(), 1);
+
+    // Re-syncing must also count the canonical file only once in `skipped`.
+    let report2 = store.sync_directory(&clips).unwrap();
+    assert_eq!(report2.added, 0);
+    assert_eq!(report2.updated, 0);
+    assert_eq!(report2.skipped, 1);
+    assert_eq!(report2.pruned, 0);
+    assert_eq!(report2.failed, 0);
 }
 
 #[cfg(feature = "ffmpeg")]
