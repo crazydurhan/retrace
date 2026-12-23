@@ -1,3 +1,5 @@
+use std::any::Any;
+use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,12 +13,78 @@ use crate::packet::{
     EncoderBackendKind, MonitorInfo, VideoCodec,
 };
 
+/// Platform backend tag for a [`NativeSurfaceHandle`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum NativeSurfaceKind {
+    /// Windows Direct3D 11 `ID3D11Texture2D` interface pointer.
+    D3d11Texture2D,
+    /// Linux DMA-BUF file descriptor.
+    DmaBufFd,
+}
+
+/// Type-tagged, reference-counted wrapper around a platform-native GPU surface handle.
+///
+/// The internal `_owner` `Arc` keeps the underlying GPU resource (e.g. a COM-refcounted
+/// `ID3D11Texture2D` wrapper or an owned DMA-BUF descriptor guard) alive until the final
+/// clone is dropped. Construction requires `unsafe` via [`NativeSurfaceHandle::from_raw`]
+/// so safe Rust code cannot forge arbitrary raw handles or mismatched surface kinds.
+#[derive(Clone)]
+pub struct NativeSurfaceHandle {
+    kind: NativeSurfaceKind,
+    raw: usize,
+    _owner: Arc<dyn Any + Send + Sync>,
+}
+
+impl NativeSurfaceHandle {
+    /// Wraps a raw platform GPU surface handle together with an RAII owner keeping it alive.
+    ///
+    /// # Safety
+    ///
+    /// - `raw` must be a valid handle corresponding to `kind` (for example, a non-null
+    ///   `ID3D11Texture2D*` for [`NativeSurfaceKind::D3d11Texture2D`] or a valid open
+    ///   file descriptor for [`NativeSurfaceKind::DmaBufFd`]).
+    /// - `owner` must guarantee the underlying platform resource remains valid for at
+    ///   least as long as `owner` is not dropped.
+    #[inline]
+    pub unsafe fn from_raw(
+        kind: NativeSurfaceKind,
+        raw: usize,
+        owner: Arc<dyn Any + Send + Sync>,
+    ) -> Self {
+        Self {
+            kind,
+            raw,
+            _owner: owner,
+        }
+    }
+
+    /// Returns the platform handle kind tag.
+    #[inline]
+    pub const fn kind(&self) -> NativeSurfaceKind {
+        self.kind
+    }
+
+    /// Returns the raw platform handle value.
+    #[inline]
+    pub const fn as_raw(&self) -> usize {
+        self.raw
+    }
+}
+
+impl fmt::Debug for NativeSurfaceHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NativeSurfaceHandle")
+            .field("kind", &self.kind)
+            .field("raw", &format_args!("0x{:x}", self.raw))
+            .finish_non_exhaustive()
+    }
+}
+
 /// Platform-agnostic backing surface for a captured video frame.
 #[derive(Debug, Clone)]
 pub enum FrameSurface {
-    /// Opaque platform GPU texture handle (e.g. raw `ID3D11Texture2D*` on Windows
-    /// or DMA-BUF descriptor on Linux) kept alive for the duration of an encode call.
-    NativeHandle(usize),
+    /// Type-tagged, RAII-owned platform GPU texture handle kept alive across clones.
+    NativeHandle(NativeSurfaceHandle),
     /// Tightly packed CPU NV12 planes used by software fallbacks and cross-platform tests.
     CpuNv12(Arc<[u8]>),
     /// Synthetic marker frame for unit and mock orchestration tests.

@@ -1,13 +1,14 @@
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use retrace_core::{
     AudioCapturePipeline, AudioCodec, AudioDeviceInfo, AudioTrackMetadata, CaptureTarget, ClockUs,
     CodecExtradata, ContainerFormat, EncodedAudioPacket, EncodedVideoPacket, EncoderBackendKind,
-    EncoderCapability, FrameSource, FrameSurface, GpuAdapterInfo, GpuVendor, MonitorInfo, Notifier,
-    RateControl, ReplayState, RetraceError, SaveNotification, TracingNotifier, VideoCodec,
-    VideoEncoder, VideoFrame,
+    EncoderCapability, FrameSource, FrameSurface, GpuAdapterInfo, GpuVendor, MonitorInfo,
+    NativeSurfaceHandle, NativeSurfaceKind, Notifier, RateControl, ReplayState, RetraceError,
+    SaveNotification, TracingNotifier, VideoCodec, VideoEncoder, VideoFrame,
 };
 
 #[test]
@@ -170,6 +171,34 @@ fn core_data_types_serialize_and_deserialize_roundtrip() {
         vec![0x00, 0x00, 0x00, 0x01, 0x40],
     );
     assert_json_roundtrip(&extradata);
+
+    let video_pkt = EncodedVideoPacket::new(
+        vec![0x00, 0x00, 0x01, 0x65, 0x88],
+        ClockUs(33_333),
+        ClockUs(16_666),
+        16_667,
+        true,
+    );
+    assert_json_roundtrip(&video_pkt);
+
+    let audio_pkt =
+        EncodedAudioPacket::new(2, vec![0xDE, 0xAD, 0xBE, 0xEF], ClockUs(21_333), 21_333);
+    assert_json_roundtrip(&audio_pkt);
+
+    let notification = SaveNotification {
+        path: PathBuf::from("/clips/2026-12-22_22-14-00_Valorant.mp4"),
+        app_name: "Valorant".to_string(),
+        duration_ms: 60_000,
+        size_bytes: 38_400_000,
+    };
+    assert_json_roundtrip(&notification);
+
+    for kind in [
+        NativeSurfaceKind::D3d11Texture2D,
+        NativeSurfaceKind::DmaBufFd,
+    ] {
+        assert_json_roundtrip(&kind);
+    }
 }
 
 #[test]
@@ -377,5 +406,55 @@ fn core_traits_are_object_safe_and_usable_as_trait_objects() {
         EncoderBackendKind::NvencNative,
         EncoderBackendKind::MediaFoundationHmft,
         "session limit",
+    );
+}
+
+#[test]
+fn native_surface_handle_keeps_owner_alive_until_last_clone_drops() {
+    struct DropFlag(Arc<AtomicBool>);
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let dropped = Arc::new(AtomicBool::new(false));
+    let owner: Arc<dyn std::any::Any + Send + Sync> = Arc::new(DropFlag(Arc::clone(&dropped)));
+
+    // SAFETY: test exercises handle tagging and RAII lifetime ownership without dereferencing raw.
+    let handle = unsafe {
+        NativeSurfaceHandle::from_raw(NativeSurfaceKind::D3d11Texture2D, 0xDEAD_BEEF, owner)
+    };
+    assert_eq!(handle.kind(), NativeSurfaceKind::D3d11Texture2D);
+    assert_eq!(handle.as_raw(), 0xDEAD_BEEF);
+    assert!(!dropped.load(Ordering::SeqCst));
+
+    let surface_clone = FrameSurface::NativeHandle(handle.clone());
+    let frame = VideoFrame {
+        surface: surface_clone,
+        width: 1920,
+        height: 1080,
+        pts_us: ClockUs(0),
+        duration_us: 16_667,
+        is_hdr_tonemapped: false,
+    };
+
+    drop(handle);
+    assert!(
+        !dropped.load(Ordering::SeqCst),
+        "owner must stay alive while VideoFrame clone still holds NativeSurfaceHandle"
+    );
+
+    let frame_clone = frame.clone();
+    drop(frame);
+    assert!(
+        !dropped.load(Ordering::SeqCst),
+        "owner must stay alive while second VideoFrame clone exists"
+    );
+
+    drop(frame_clone);
+    assert!(
+        dropped.load(Ordering::SeqCst),
+        "owner must be dropped once the last NativeSurfaceHandle clone is dropped"
     );
 }
