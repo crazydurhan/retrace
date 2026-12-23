@@ -1,0 +1,21 @@
+[package]
+name = "retrace-gallery"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Clip gallery directory scanner, SQLite metadata index, thumbnail cache, and search/filter engine for Retrace."
+
+[features]
+default = ["ffmpeg"]
+ffmpeg = ["retrace-media/ffmpeg"]
+
+[dependencies]
+retrace-core = { workspace = true }
+retrace-media = { workspace = true }
+rusqlite = { version = "0.44", features = ["bundled"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

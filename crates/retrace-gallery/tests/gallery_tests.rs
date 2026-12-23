@@ -1,0 +1,700 @@
+use std::path::Path;
+
+use retrace_gallery::{
+    DEFAULT_QUERY_LIMIT, GalleryFilter, GalleryStore, is_supported_clip_path,
+    parse_app_name_from_filename, parse_timestamp_from_filename,
+};
+
+#[cfg(feature = "ffmpeg")]
+mod ffmpeg_fixtures {
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::sync::OnceLock;
+
+    fn render_fixture_bytes(ext: &str, duration_secs: u32, audio_tracks: usize) -> Vec<u8> {
+        let dir = tempfile::tempdir().expect("create temp dir for ffmpeg fixture");
+        let out = dir.path().join(format!("fixture.{ext}"));
+        let mut cmd = Command::new("ffmpeg");
+        cmd.args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("testsrc2=size=640x360:rate=30:duration={duration_secs}"),
+        ]);
+
+        for idx in 0..audio_tracks {
+            let freq = 440 * (idx + 1);
+            cmd.args([
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("sine=frequency={freq}:sample_rate=48000:duration={duration_secs}"),
+            ]);
+        }
+
+        cmd.args(["-map", "0:v:0"]);
+        for idx in 0..audio_tracks {
+            cmd.args(["-map", &format!("{}:a:0", idx + 1)]);
+        }
+
+        cmd.args([
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-g",
+            "30",
+        ]);
+
+        if audio_tracks > 0 {
+            cmd.args(["-c:a", "aac", "-ac", "2", "-ar", "48000", "-b:a", "128k"]);
+            for idx in 0..audio_tracks {
+                let title = match idx {
+                    0 => "Oyun",
+                    1 => "Mikrofon",
+                    _ => "Discord",
+                };
+                cmd.args([
+                    &format!("-metadata:s:a:{idx}"),
+                    &format!("title={title}"),
+                    &format!("-metadata:s:a:{idx}"),
+                    &format!("handler_name={title}"),
+                ]);
+            }
+        }
+
+        cmd.arg(&out);
+
+        let output = cmd
+            .output()
+            .expect("ffmpeg CLI must be installed for gallery integration tests");
+        assert!(
+            output.status.success(),
+            "ffmpeg fixture generation failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        std::fs::read(&out).expect("read generated fixture bytes")
+    }
+
+    pub fn write_small_fixture_mp4(dir: &Path, filename: &str) -> PathBuf {
+        static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
+        let data = BYTES.get_or_init(|| render_fixture_bytes("mp4", 1, 2));
+        let path = dir.join(filename);
+        std::fs::write(&path, data).expect("write mp4 fixture");
+        path
+    }
+
+    pub fn write_longer_fixture_mp4(dir: &Path, filename: &str) -> PathBuf {
+        static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
+        let data = BYTES.get_or_init(|| render_fixture_bytes("mp4", 2, 1));
+        let path = dir.join(filename);
+        std::fs::write(&path, data).expect("write longer mp4 fixture");
+        path
+    }
+
+    pub fn write_small_fixture_mkv(dir: &Path, filename: &str) -> PathBuf {
+        static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
+        let data = BYTES.get_or_init(|| render_fixture_bytes("mkv", 1, 2));
+        let path = dir.join(filename);
+        std::fs::write(&path, data).expect("write mkv fixture");
+        path
+    }
+
+    pub fn assert_valid_jpeg(path: &Path) {
+        let bytes = std::fs::read(path).expect("read cached JPEG thumbnail");
+        assert!(bytes.len() > 128, "JPEG thumbnail should be non-trivial");
+        assert_eq!(&bytes[..2], &[0xFF, 0xD8], "JPEG SOI marker missing");
+        assert_eq!(
+            &bytes[bytes.len() - 2..],
+            &[0xFF, 0xD9],
+            "JPEG EOI marker missing"
+        );
+    }
+}
+
+#[test]
+fn supported_clip_path_filters_extensions_and_temp_files() {
+    assert!(is_supported_clip_path(Path::new(
+        "2026-12-22_20-00-00_Valorant.mp4"
+    )));
+    assert!(is_supported_clip_path(Path::new("clip.MP4")));
+    assert!(is_supported_clip_path(Path::new("clip.mkv")));
+    assert!(is_supported_clip_path(Path::new("clip.MKV")));
+    assert!(is_supported_clip_path(Path::new("clip.Mp4")));
+
+    assert!(!is_supported_clip_path(Path::new(
+        "partial.mp4.retrace.tmp"
+    )));
+    assert!(!is_supported_clip_path(Path::new(
+        "partial.mkv.RETRACE.TMP"
+    )));
+    assert!(!is_supported_clip_path(Path::new("partial.tmp")));
+    assert!(!is_supported_clip_path(Path::new("partial.TMP")));
+    assert!(!is_supported_clip_path(Path::new("partial.mp4.tmp")));
+    assert!(!is_supported_clip_path(Path::new("notes.txt")));
+    assert!(!is_supported_clip_path(Path::new("thumb.jpg")));
+    assert!(!is_supported_clip_path(Path::new("clip.webm")));
+    assert!(!is_supported_clip_path(Path::new(".mp4")));
+}
+
+#[test]
+fn parse_app_name_handles_standard_multi_word_and_trimmed_filenames() {
+    assert_eq!(
+        parse_app_name_from_filename("2026-12-22_20-00-00_Valorant.mp4"),
+        "Valorant"
+    );
+    assert_eq!(
+        parse_app_name_from_filename("2026-12-22_20-00-00_Counter_Strike_2.mkv"),
+        "Counter_Strike_2"
+    );
+    assert_eq!(
+        parse_app_name_from_filename("2026-12-22_20-00-00_Valorant_trimmed.mp4"),
+        "Valorant"
+    );
+    assert_eq!(
+        parse_app_name_from_filename("2026-12-22_20-00-00_Valorant_trimmed_2.mp4"),
+        "Valorant"
+    );
+    assert_eq!(
+        parse_app_name_from_filename("2026-12-22_20-00-00_Dota_2_trimmed_12_trimmed.MP4"),
+        "Dota_2"
+    );
+    assert_eq!(
+        parse_app_name_from_filename("Valorant_trimmed_3.mp4"),
+        "Valorant"
+    );
+    assert_eq!(
+        parse_app_name_from_filename("2026-12-22_20-00-00.mp4"),
+        "Unknown"
+    );
+    assert_eq!(
+        parse_app_name_from_filename("2026-12-22_20-00-00_.mp4"),
+        "Unknown"
+    );
+    assert_eq!(
+        parse_app_name_from_filename("2026-12-22_20-00-00_BeamNG.drive_trimmed.mp4"),
+        "BeamNG.drive"
+    );
+    assert_eq!(
+        parse_app_name_from_filename("2026-12-22_20-00-00_Masaüstü_trimmed_2.mp4"),
+        "Masaüstü"
+    );
+    assert_eq!(
+        parse_app_name_from_filename("2026-12-22_20-00-00_ゲーム_TRIMMED.mp4"),
+        "ゲーム"
+    );
+    assert_eq!(
+        parse_app_name_from_filename("2026-12-22_20-00-00__trimmed.mp4"),
+        "Unknown"
+    );
+    assert_eq!(
+        parse_app_name_from_filename("custom_clip_name.mp4"),
+        "custom_clip_name"
+    );
+}
+
+#[test]
+fn parse_timestamp_from_filename_validates_calendar_dates() {
+    assert_eq!(
+        parse_timestamp_from_filename("1970-01-01_00-00-00_Epoch.mp4"),
+        Some(0)
+    );
+    assert_eq!(
+        parse_timestamp_from_filename("2000-01-01_00-00-00_Y2K.mp4"),
+        Some(946_684_800)
+    );
+    assert_eq!(
+        parse_timestamp_from_filename("2024-02-29_12-30-45_LeapDay.mp4"),
+        Some(1_709_209_845)
+    );
+    // Non-leap year Feb 29 must be rejected.
+    assert_eq!(
+        parse_timestamp_from_filename("2025-02-29_12-30-45_BadLeap.mp4"),
+        None
+    );
+    // Out-of-range month/hour must be rejected.
+    assert_eq!(
+        parse_timestamp_from_filename("2026-13-01_00-00-00_BadMonth.mp4"),
+        None
+    );
+    assert_eq!(
+        parse_timestamp_from_filename("2026-12-22_24-00-00_BadHour.mp4"),
+        None
+    );
+    assert_eq!(parse_timestamp_from_filename("plain_name.mp4"), None);
+}
+
+#[test]
+fn open_enables_wal_mode_and_empty_query_works() {
+    fn assert_send<T: Send>() {}
+    assert_send::<GalleryStore>();
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("nested").join("gallery.db");
+    let thumb_dir = dir.path().join("nested").join("thumbs");
+
+    let mut store = GalleryStore::open(&db_path, &thumb_dir).unwrap();
+    assert!(db_path.exists());
+    assert!(thumb_dir.is_dir());
+    assert_eq!(store.journal_mode().unwrap().to_ascii_lowercase(), "wal");
+    assert_eq!(GalleryFilter::default().limit, DEFAULT_QUERY_LIMIT);
+    assert_eq!(GalleryFilter::default().offset, 0);
+    assert!(store.query(&GalleryFilter::default()).unwrap().is_empty());
+    assert!(store.list_app_names().unwrap().is_empty());
+    assert_eq!(store.count().unwrap(), 0);
+
+    // Syncing a non-existent directory and registering a directory must return errors cleanly.
+    assert!(
+        store
+            .sync_directory(&dir.path().join("does_not_exist"))
+            .is_err()
+    );
+    assert!(store.register_clip(&thumb_dir, "BadPath").is_err());
+}
+
+// Review Focus #4: scanner ignores *.retrace.tmp and prunes externally deleted clips.
+#[cfg(feature = "ffmpeg")]
+#[test]
+fn sync_indexes_clips_ignores_tmp_and_prunes_deleted_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let clips = dir.path().join("clips");
+    std::fs::create_dir_all(&clips).unwrap();
+    let clip_path =
+        ffmpeg_fixtures::write_small_fixture_mp4(&clips, "2026-12-22_20-00-00_Valorant.mp4");
+    std::fs::write(clips.join("partial.mp4.retrace.tmp"), b"incomplete").unwrap();
+    std::fs::write(clips.join("scratch.tmp"), b"incomplete").unwrap();
+    std::fs::write(clips.join("readme.txt"), b"ignore me").unwrap();
+
+    let mut store =
+        GalleryStore::open(&dir.path().join("gallery.db"), &dir.path().join("thumbs")).unwrap();
+    let report = store.sync_directory(&clips).unwrap();
+    assert_eq!(report.added, 1);
+    assert_eq!(report.updated, 0);
+    assert_eq!(report.skipped, 0);
+    assert_eq!(report.pruned, 0);
+    assert_eq!(report.failed, 0);
+
+    let rows = store
+        .query(&GalleryFilter {
+            search: Some("Valorant".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    let rec = &rows[0];
+    assert_eq!(rec.file_name, "2026-12-22_20-00-00_Valorant.mp4");
+    assert_eq!(rec.app_name, "Valorant");
+    assert_eq!(rec.width, 640);
+    assert_eq!(rec.height, 360);
+    assert!(rec.duration_ms >= 900);
+    assert!(rec.size_bytes > 0);
+    assert!((rec.fps - 30.0).abs() < 1.0, "unexpected fps {}", rec.fps);
+    assert_eq!(rec.codec, "h264");
+    assert_eq!(rec.audio_track_names, vec!["Oyun", "Mikrofon"]);
+
+    let thumb_path = rec.thumbnail_path.as_ref().expect("thumbnail expected");
+    assert!(thumb_path.exists());
+    ffmpeg_fixtures::assert_valid_jpeg(thumb_path);
+
+    let saved_thumb = thumb_path.clone();
+    std::fs::remove_file(&clip_path).unwrap();
+    let report2 = store.sync_directory(&clips).unwrap();
+    assert_eq!(report2.pruned, 1);
+    assert!(store.query(&GalleryFilter::default()).unwrap().is_empty());
+    assert!(
+        !saved_thumb.exists(),
+        "orphaned cached thumbnail should be removed on prune"
+    );
+}
+
+#[cfg(feature = "ffmpeg")]
+#[test]
+fn sync_supports_mkv_uppercase_extensions_incremental_skip_and_reindex_on_modify() {
+    let dir = tempfile::tempdir().unwrap();
+    let clips = dir.path().join("clips");
+    std::fs::create_dir_all(&clips).unwrap();
+    let mkv_path = ffmpeg_fixtures::write_small_fixture_mkv(
+        &clips,
+        "2026-12-22_20-10-00_Counter_Strike_2.mkv",
+    );
+    let mp4_path =
+        ffmpeg_fixtures::write_small_fixture_mp4(&clips, "2026-12-22_20-15-00_Apex_Legends.MP4");
+
+    let mut store =
+        GalleryStore::open(&dir.path().join("gallery.db"), &dir.path().join("thumbs")).unwrap();
+
+    let r1 = store.sync_directory(&clips).unwrap();
+    assert_eq!(r1.added, 2);
+    assert_eq!(r1.skipped, 0);
+    assert_eq!(r1.updated, 0);
+    assert_eq!(r1.failed, 0);
+
+    // Second sync with unchanged files must skip both clips without re-probing.
+    let r2 = store.sync_directory(&clips).unwrap();
+    assert_eq!(r2.added, 0);
+    assert_eq!(r2.updated, 0);
+    assert_eq!(r2.skipped, 2);
+    assert_eq!(r2.pruned, 0);
+
+    let before_mp4 = store.get_clip_by_path(&mp4_path).unwrap().unwrap();
+    let old_thumb = before_mp4.thumbnail_path.clone().unwrap();
+    assert!(old_thumb.exists());
+
+    // Overwrite the MP4 with a longer 2s, 1-track clip so size_bytes and mtime both change.
+    ffmpeg_fixtures::write_longer_fixture_mp4(&clips, "2026-12-22_20-15-00_Apex_Legends.MP4");
+
+    let r3 = store.sync_directory(&clips).unwrap();
+    assert_eq!(r3.added, 0);
+    assert_eq!(r3.updated, 1);
+    assert_eq!(r3.skipped, 1);
+    assert_eq!(r3.pruned, 0);
+
+    let after_mp4 = store.get_clip_by_path(&mp4_path).unwrap().unwrap();
+    assert_eq!(after_mp4.id, before_mp4.id);
+    assert!(after_mp4.duration_ms >= 1800);
+    assert_ne!(after_mp4.size_bytes, before_mp4.size_bytes);
+    assert_eq!(after_mp4.audio_track_names, vec!["Oyun"]);
+    let new_thumb = after_mp4.thumbnail_path.as_ref().unwrap();
+    assert!(new_thumb.exists());
+    if new_thumb != &old_thumb {
+        assert!(
+            !old_thumb.exists(),
+            "stale thumbnail should be cleaned up on re-index"
+        );
+    }
+
+    // MKV clip remains indexed with both tracks intact.
+    let mkv_rec = store.get_clip_by_path(&mkv_path).unwrap().unwrap();
+    assert_eq!(mkv_rec.app_name, "Counter_Strike_2");
+    assert_eq!(mkv_rec.audio_track_names, vec!["Oyun", "Mikrofon"]);
+}
+
+#[cfg(feature = "ffmpeg")]
+#[test]
+fn sync_prunes_only_within_target_dir_and_parses_trimmed_app_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let clips_a = dir.path().join("clips_a");
+    let clips_b = dir.path().join("clips_b");
+    std::fs::create_dir_all(&clips_a).unwrap();
+    std::fs::create_dir_all(&clips_b).unwrap();
+
+    let trimmed_1 = ffmpeg_fixtures::write_small_fixture_mp4(
+        &clips_a,
+        "2026-12-22_20-00-00_Valorant_trimmed.mp4",
+    );
+    let _trimmed_2 = ffmpeg_fixtures::write_small_fixture_mp4(
+        &clips_a,
+        "2026-12-22_20-05-00_Dota_2_trimmed_3.mp4",
+    );
+    let other_clip =
+        ffmpeg_fixtures::write_small_fixture_mp4(&clips_b, "2026-12-22_20-10-00_Hades.mp4");
+
+    let mut store =
+        GalleryStore::open(&dir.path().join("gallery.db"), &dir.path().join("thumbs")).unwrap();
+    store.sync_directory(&clips_a).unwrap();
+    store.register_clip(&other_clip, "Hades").unwrap();
+
+    let val = store.get_clip_by_path(&trimmed_1).unwrap().unwrap();
+    assert_eq!(val.app_name, "Valorant");
+
+    let dota_rows = store
+        .query(&GalleryFilter {
+            app_name: Some("Dota_2".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(dota_rows.len(), 1);
+    assert_eq!(dota_rows[0].app_name, "Dota_2");
+
+    // Delete one clip in clips_a AND delete the clip in clips_b; syncing clips_a must ONLY
+    // prune clips under clips_a and must NOT touch clips_b.
+    std::fs::remove_file(&trimmed_1).unwrap();
+    std::fs::remove_file(&other_clip).unwrap();
+
+    let report = store.sync_directory(&clips_a).unwrap();
+    assert_eq!(report.pruned, 1);
+    assert_eq!(store.count().unwrap(), 2);
+    assert!(store.get_clip_by_path(&other_clip).unwrap().is_some());
+}
+
+#[cfg(feature = "ffmpeg")]
+#[test]
+fn query_orders_newest_first_filters_case_insensitively_escapes_like_and_paginates() {
+    let dir = tempfile::tempdir().unwrap();
+    let clips = dir.path().join("clips");
+    std::fs::create_dir_all(&clips).unwrap();
+
+    ffmpeg_fixtures::write_small_fixture_mp4(&clips, "2026-12-22_18-00-00_Valorant.mp4");
+    ffmpeg_fixtures::write_small_fixture_mp4(&clips, "2026-12-22_19-00-00_Counter_Strike_2.mp4");
+    ffmpeg_fixtures::write_small_fixture_mp4(&clips, "2026-12-22_20-00-00_100%_Speedrun.mp4");
+    ffmpeg_fixtures::write_small_fixture_mp4(&clips, "2026-12-22_21-00-00_Apex.mp4");
+
+    let mut store =
+        GalleryStore::open(&dir.path().join("gallery.db"), &dir.path().join("thumbs")).unwrap();
+    let report = store.sync_directory(&clips).unwrap();
+    assert_eq!(report.added, 4);
+
+    // Newest first by created_at_unix DESC, id DESC.
+    let all = store.query(&GalleryFilter::default()).unwrap();
+    let names: Vec<&str> = all.iter().map(|c| c.app_name.as_str()).collect();
+    assert_eq!(
+        names,
+        vec!["Apex", "100%_Speedrun", "Counter_Strike_2", "Valorant"]
+    );
+
+    // Distinct sorted app names for UI dropdown.
+    assert_eq!(
+        store.list_app_names().unwrap(),
+        vec!["100%_Speedrun", "Apex", "Counter_Strike_2", "Valorant"]
+    );
+
+    // Case-insensitive search across app_name and file_name.
+    let search_val = store
+        .query(&GalleryFilter {
+            search: Some("valorant".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(search_val.len(), 1);
+    assert_eq!(search_val[0].app_name, "Valorant");
+
+    let search_time = store
+        .query(&GalleryFilter {
+            search: Some("19-00-00".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(search_time.len(), 1);
+    assert_eq!(search_time[0].app_name, "Counter_Strike_2");
+
+    // SQL LIKE wildcard escaping: '%' and '_' must match literally, not as wildcards.
+    let search_pct = store
+        .query(&GalleryFilter {
+            search: Some("100%".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(search_pct.len(), 1);
+    assert_eq!(search_pct[0].app_name, "100%_Speedrun");
+
+    let search_underscore_no_wildcard = store
+        .query(&GalleryFilter {
+            search: Some("v_lorant".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(
+        search_underscore_no_wildcard.is_empty(),
+        "unescaped '_' wildcard would falsely match 'Valorant'"
+    );
+
+    // Exact app_name filter (case-insensitive) does not match substrings.
+    let app_sub = store
+        .query(&GalleryFilter {
+            app_name: Some("Val".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(app_sub.is_empty());
+
+    let app_exact = store
+        .query(&GalleryFilter {
+            app_name: Some("counter_strike_2".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(app_exact.len(), 1);
+    assert_eq!(app_exact[0].app_name, "Counter_Strike_2");
+
+    // Pagination: limit & offset, plus limit == 0.
+    let page = store
+        .query(&GalleryFilter {
+            limit: 2,
+            offset: 1,
+            ..Default::default()
+        })
+        .unwrap();
+    let page_names: Vec<&str> = page.iter().map(|c| c.app_name.as_str()).collect();
+    assert_eq!(page_names, vec!["100%_Speedrun", "Counter_Strike_2"]);
+
+    let empty_page = store
+        .query(&GalleryFilter {
+            limit: 0,
+            offset: 0,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(empty_page.is_empty());
+}
+
+#[cfg(feature = "ffmpeg")]
+#[test]
+fn register_clip_upserts_and_preserves_explicit_app_name_across_resync() {
+    let dir = tempfile::tempdir().unwrap();
+    let clips = dir.path().join("clips");
+    std::fs::create_dir_all(&clips).unwrap();
+    let clip_path =
+        ffmpeg_fixtures::write_small_fixture_mp4(&clips, "2026-12-22_20-00-00_generic.mp4");
+
+    let mut store =
+        GalleryStore::open(&dir.path().join("gallery.db"), &dir.path().join("thumbs")).unwrap();
+
+    // Blank explicit app_name falls back to filename-parsed app_name.
+    let rec0 = store.register_clip(&clip_path, "   ").unwrap();
+    assert_eq!(rec0.app_name, "generic");
+
+    let rec1 = store.register_clip(&clip_path, "Elden Ring").unwrap();
+    assert_eq!(rec1.id, rec0.id);
+    assert_eq!(rec1.app_name, "Elden Ring");
+    assert!(rec1.thumbnail_path.as_ref().unwrap().exists());
+
+    // Re-registering the same clip updates app_name in place without creating duplicates.
+    let rec2 = store
+        .register_clip(&clip_path, "Elden Ring: Shadow")
+        .unwrap();
+    assert_eq!(rec2.id, rec1.id);
+    assert_eq!(rec2.app_name, "Elden Ring: Shadow");
+    assert_eq!(store.count().unwrap(), 1);
+
+    // Syncing unchanged directory skips the clip and keeps the explicit app_name.
+    let report = store.sync_directory(&clips).unwrap();
+    assert_eq!(report.skipped, 1);
+    assert_eq!(report.added, 0);
+    assert_eq!(report.updated, 0);
+    let fetched = store.get_clip(rec2.id).unwrap().unwrap();
+    assert_eq!(fetched.app_name, "Elden Ring: Shadow");
+}
+
+#[cfg(feature = "ffmpeg")]
+#[test]
+fn delete_clip_handles_keep_file_remove_file_and_already_missing_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let clips = dir.path().join("clips");
+    std::fs::create_dir_all(&clips).unwrap();
+    let p1 = ffmpeg_fixtures::write_small_fixture_mp4(&clips, "2026-12-22_20-00-00_Clip1.mp4");
+    let p2 = ffmpeg_fixtures::write_small_fixture_mp4(&clips, "2026-12-22_20-01-00_Clip2.mp4");
+    let p3 = ffmpeg_fixtures::write_small_fixture_mp4(&clips, "2026-12-22_20-02-00_Clip3.mp4");
+
+    let mut store =
+        GalleryStore::open(&dir.path().join("gallery.db"), &dir.path().join("thumbs")).unwrap();
+    let r1 = store.register_clip(&p1, "Clip1").unwrap();
+    let r2 = store.register_clip(&p2, "Clip2").unwrap();
+    let r3 = store.register_clip(&p3, "Clip3").unwrap();
+
+    // Case A: delete_file = false removes DB row and cached thumbnail, keeps video file.
+    let t1 = r1.thumbnail_path.clone().unwrap();
+    store.delete_clip(r1.id, false).unwrap();
+    assert!(store.get_clip(r1.id).unwrap().is_none());
+    assert!(!t1.exists());
+    assert!(p1.exists());
+
+    // Case B: delete_file = true removes DB row, cached thumbnail, and video file.
+    let t2 = r2.thumbnail_path.clone().unwrap();
+    store.delete_clip(r2.id, true).unwrap();
+    assert!(store.get_clip(r2.id).unwrap().is_none());
+    assert!(!t2.exists());
+    assert!(!p2.exists());
+
+    // Case C: delete_file = true when file is already gone succeeds gracefully.
+    let t3 = r3.thumbnail_path.clone().unwrap();
+    std::fs::remove_file(&p3).unwrap();
+    store.delete_clip(r3.id, true).unwrap();
+    assert!(store.get_clip(r3.id).unwrap().is_none());
+    assert!(!t3.exists());
+
+    // Case D: deleting an unknown id is a graceful no-op.
+    store.delete_clip(999_999, true).unwrap();
+}
+
+#[cfg(feature = "ffmpeg")]
+#[test]
+fn corrupt_clip_does_not_abort_sync_and_missing_thumbnail_is_repaired() {
+    let dir = tempfile::tempdir().unwrap();
+    let clips = dir.path().join("clips");
+    std::fs::create_dir_all(&clips).unwrap();
+    std::fs::write(
+        clips.join("2026-12-22_19-00-00_Corrupt.mp4"),
+        b"not a valid mp4",
+    )
+    .unwrap();
+    let valid_path =
+        ffmpeg_fixtures::write_small_fixture_mp4(&clips, "2026-12-22_20-00-00_Valid.mp4");
+
+    let mut store =
+        GalleryStore::open(&dir.path().join("gallery.db"), &dir.path().join("thumbs")).unwrap();
+    let report = store.sync_directory(&clips).unwrap();
+    assert_eq!(report.added, 1);
+    assert_eq!(report.failed, 1);
+
+    let rec = store.get_clip_by_path(&valid_path).unwrap().unwrap();
+    let thumb = rec.thumbnail_path.clone().unwrap();
+    assert!(thumb.exists());
+
+    // Remove the cached thumbnail externally and verify sync regenerates it.
+    std::fs::remove_file(&thumb).unwrap();
+    assert!(!thumb.exists());
+
+    let report2 = store.sync_directory(&clips).unwrap();
+    assert_eq!(report2.updated, 1);
+    assert_eq!(report2.failed, 1); // corrupt file still fails cleanly
+    let repaired = store.get_clip_by_path(&valid_path).unwrap().unwrap();
+    assert!(repaired.thumbnail_path.as_ref().unwrap().exists());
+}
+
+#[cfg(all(feature = "ffmpeg", unix))]
+#[test]
+fn thumbnail_extraction_failure_sets_thumbnail_path_none_without_failing_sync() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let clips = dir.path().join("clips");
+    let thumbs = dir.path().join("thumbs_ro");
+    std::fs::create_dir_all(&clips).unwrap();
+    std::fs::create_dir_all(&thumbs).unwrap();
+    ffmpeg_fixtures::write_small_fixture_mp4(&clips, "2026-12-22_20-00-00_NoThumb.mp4");
+
+    let mut store = GalleryStore::open(&dir.path().join("gallery.db"), &thumbs).unwrap();
+
+    // Make thumb cache directory read-only so Thumbnailer::extract_jpeg fails cleanly.
+    std::fs::set_permissions(&thumbs, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let sync_result = store.sync_directory(&clips);
+    // Restore permissions immediately so tempdir cleanup always succeeds.
+    std::fs::set_permissions(&thumbs, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let report = sync_result.unwrap();
+    assert_eq!(report.added, 1);
+    assert_eq!(report.failed, 0);
+
+    let rows = store.query(&GalleryFilter::default()).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].app_name, "NoThumb");
+    assert_eq!(rows[0].thumbnail_path, None);
+}
+
+#[cfg(feature = "ffmpeg")]
+#[test]
+fn gallery_metadata_persists_identically_across_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let clips = dir.path().join("clips");
+    let db_path = dir.path().join("gallery.db");
+    let thumb_dir = dir.path().join("thumbs");
+    std::fs::create_dir_all(&clips).unwrap();
+    let clip_path =
+        ffmpeg_fixtures::write_small_fixture_mp4(&clips, "2026-12-22_20-30-00_Overwatch.mp4");
+
+    let before = {
+        let mut store = GalleryStore::open(&db_path, &thumb_dir).unwrap();
+        store.sync_directory(&clips).unwrap();
+        store.get_clip_by_path(&clip_path).unwrap().unwrap()
+    };
+
+    let reopened = GalleryStore::open(&db_path, &thumb_dir).unwrap();
+    let after = reopened.get_clip(before.id).unwrap().unwrap();
+    assert_eq!(after, before);
+}
