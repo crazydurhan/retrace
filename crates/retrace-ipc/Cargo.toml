@@ -1,0 +1,22 @@
+[package]
+name = "retrace-ipc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Engine <-> UI length-prefixed JSON IPC protocol and cross-platform Named Pipe / Unix Domain Socket transport for Retrace."
+
+[dependencies]
+retrace-config.workspace = true
+retrace-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "net"] }
+tracing.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+tokio = { workspace = true, features = ["sync", "time"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread"] }
