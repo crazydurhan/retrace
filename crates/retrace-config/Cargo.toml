@@ -1,0 +1,17 @@
+[package]
+name = "retrace-config"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "OBS-grade configuration schema, validation, and atomic TOML persistence for Retrace."
+
+[dependencies]
+retrace-core.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+tempfile.workspace = true

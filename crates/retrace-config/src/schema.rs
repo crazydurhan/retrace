@@ -1,0 +1,850 @@
+use std::fmt;
+use std::path::PathBuf;
+
+use retrace_core::{
+    AudioCodec, CaptureTarget, ContainerFormat, EncoderBackendKind, RateControl, VideoCodec,
+};
+use serde::{Deserialize, Serialize};
+
+/// Current configuration schema version written to `config.toml`.
+pub const CURRENT_CONFIG_VERSION: u32 = 1;
+
+/// Maximum number of independent OBS-style audio tracks supported in Multi-Track mode.
+pub const MAX_AUDIO_TRACKS: usize = 6;
+
+/// Settings presentation complexity toggle.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SettingsMode {
+    /// Curated presets for instant zero-friction usage.
+    #[default]
+    Simple,
+    /// Full OBS-grade encoder, audio routing, and capture controls.
+    Advanced,
+}
+
+impl fmt::Display for SettingsMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Simple => write!(f, "Simple"),
+            Self::Advanced => write!(f, "Advanced"),
+        }
+    }
+}
+
+/// Top-level persistent Retrace configuration (`config.toml`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RetraceConfig {
+    /// Schema version (currently [`CURRENT_CONFIG_VERSION`]).
+    pub version: u32,
+    /// Simple vs Advanced OBS settings view mode.
+    pub settings_mode: SettingsMode,
+    /// Application lifecycle and UI preferences.
+    pub general: GeneralConfig,
+    /// Monitor capture, frame rate, scaling, and HDR tone-mapping settings.
+    pub video: VideoConfig,
+    /// Hardware video encoder selection, rate control, and backend-specific knobs.
+    pub encoder: EncoderConfig,
+    /// Audio capture mode (SingleMix vs 6-track MultiTrack) and source routing.
+    pub audio: AudioConfig,
+    /// RAM ring buffer limits and saved clip container/output settings.
+    pub replay: ReplayConfig,
+    /// Global hotkey bindings.
+    pub hotkeys: HotkeyConfig,
+    /// Click-through corner notification pill and audio chime preferences.
+    pub notifications: NotificationConfig,
+}
+
+impl Default for RetraceConfig {
+    fn default() -> Self {
+        Self {
+            version: CURRENT_CONFIG_VERSION,
+            settings_mode: SettingsMode::Simple,
+            general: GeneralConfig::default(),
+            video: VideoConfig::default(),
+            encoder: EncoderConfig::default(),
+            audio: AudioConfig::default(),
+            replay: ReplayConfig::default(),
+            hotkeys: HotkeyConfig::default(),
+            notifications: NotificationConfig::default(),
+        }
+    }
+}
+
+/// General application startup and localization preferences.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GeneralConfig {
+    /// Register per-user Windows auto-start under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
+    pub start_with_windows: bool,
+    /// Automatically start the background replay buffer when `retrace-engine` launches.
+    pub auto_start_buffer: bool,
+    /// Start silently into the system tray without opening the UI window.
+    pub start_minimized: bool,
+    /// Preferred UI language code (`"auto"`, `"tr"`, `"en"`).
+    pub language: String,
+}
+
+impl Default for GeneralConfig {
+    fn default() -> Self {
+        Self {
+            start_with_windows: false,
+            auto_start_buffer: true,
+            start_minimized: true,
+            language: "auto".to_string(),
+        }
+    }
+}
+
+/// GPU scaling filter applied when output resolution differs from monitor resolution.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScaleFilter {
+    Bilinear,
+    #[default]
+    Bicubic,
+    Lanczos,
+}
+
+impl fmt::Display for ScaleFilter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Bilinear => write!(f, "Bilinear"),
+            Self::Bicubic => write!(f, "Bicubic"),
+            Self::Lanczos => write!(f, "Lanczos"),
+        }
+    }
+}
+
+/// Single-monitor video capture and HDR-to-SDR preprocessing settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VideoConfig {
+    /// Target capture frame rate (`15..=240`, default `60`).
+    pub fps: u32,
+    /// Optional scaled output width in pixels (`None` keeps native monitor resolution).
+    pub output_width: Option<u32>,
+    /// Optional scaled output height in pixels (`None` keeps native monitor resolution).
+    pub output_height: Option<u32>,
+    /// Automatically apply D3D11 HLSL HDR-to-SDR tone mapping when capturing an HDR monitor.
+    pub hdr_to_sdr_tonemap: bool,
+    /// Include the mouse cursor in captured frames.
+    pub capture_cursor: bool,
+    /// Scaling filter used when downscaling/upscaling on the GPU.
+    pub scale_filter: ScaleFilter,
+    /// Monitor capture target (placed last so non-unit variants serialize cleanly in TOML).
+    pub capture_target: CaptureTarget,
+}
+
+impl Default for VideoConfig {
+    fn default() -> Self {
+        Self {
+            fps: 60,
+            output_width: None,
+            output_height: None,
+            hdr_to_sdr_tonemap: true,
+            capture_cursor: true,
+            scale_filter: ScaleFilter::Bicubic,
+            capture_target: CaptureTarget::PrimaryMonitor,
+        }
+    }
+}
+
+/// Hardware video encoder configuration and vendor-specific advanced options.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EncoderConfig {
+    /// Optional explicit encoder backend (`None` auto-selects best available hardware backend).
+    pub backend: Option<EncoderBackendKind>,
+    /// Video compression codec (`H264`, `Hevc`, `Av1`).
+    pub codec: VideoCodec,
+    /// Bitrate / quality rate-control strategy (`Cbr`, `Vbr`, `Cqp`).
+    pub rate_control: RateControl,
+    /// Constant Quantization Parameter for `RateControl::Cqp` (`1..=51`, default `20`).
+    pub cqp: u8,
+    /// Target bitrate in kbps for `Cbr`/`Vbr` (`1_000..=200_000`, default `20_000`).
+    pub bitrate_kbps: u32,
+    /// Optional peak bitrate cap in kbps for `Vbr` (`None` uses encoder default).
+    pub max_bitrate_kbps: Option<u32>,
+    /// Keyframe (IDR) interval in seconds (`1..=10`, default `2`).
+    pub keyframe_interval_secs: u32,
+    /// Optional explicit DXGI adapter LUID (`None` auto-selects optimal GPU).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "opt_luid_serde"
+    )]
+    pub preferred_adapter_luid: Option<u64>,
+    /// Native NVIDIA NVENC advanced options.
+    pub nvenc: NvencOptions,
+    /// Native AMD AMF advanced options (active in V1.1).
+    pub amf: AmfOptions,
+    /// Native Intel oneVPL / QSV advanced options (active in V1.1).
+    pub onevpl: OneVplOptions,
+    /// Universal Windows Media Foundation Hardware MFT options.
+    pub hmft: HmftOptions,
+}
+
+impl Default for EncoderConfig {
+    fn default() -> Self {
+        Self {
+            backend: None,
+            codec: VideoCodec::Hevc,
+            rate_control: RateControl::Cqp,
+            cqp: 20,
+            bitrate_kbps: 20_000,
+            max_bitrate_kbps: None,
+            keyframe_interval_secs: 2,
+            preferred_adapter_luid: None,
+            nvenc: NvencOptions::default(),
+            amf: AmfOptions::default(),
+            onevpl: OneVplOptions::default(),
+            hmft: HmftOptions::default(),
+        }
+    }
+}
+
+/// NVIDIA NVENC quality/speed preset (`P1` fastest through `P7` highest quality).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum NvencPreset {
+    P1,
+    P2,
+    P3,
+    P4,
+    #[default]
+    P5,
+    P6,
+    P7,
+}
+
+impl fmt::Display for NvencPreset {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::P1 => write!(f, "P1"),
+            Self::P2 => write!(f, "P2"),
+            Self::P3 => write!(f, "P3"),
+            Self::P4 => write!(f, "P4"),
+            Self::P5 => write!(f, "P5"),
+            Self::P6 => write!(f, "P6"),
+            Self::P7 => write!(f, "P7"),
+        }
+    }
+}
+
+/// NVIDIA NVENC tuning info mode.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NvencTuning {
+    #[default]
+    HighQuality,
+    LowLatency,
+    UltraLowLatency,
+}
+
+impl fmt::Display for NvencTuning {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::HighQuality => write!(f, "High Quality"),
+            Self::LowLatency => write!(f, "Low Latency"),
+            Self::UltraLowLatency => write!(f, "Ultra Low Latency"),
+        }
+    }
+}
+
+/// NVIDIA NVENC multipass encoding mode.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NvencMultipass {
+    Disabled,
+    #[default]
+    QuarterResolution,
+    FullResolution,
+}
+
+impl fmt::Display for NvencMultipass {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Disabled => write!(f, "Disabled"),
+            Self::QuarterResolution => write!(f, "Quarter Resolution"),
+            Self::FullResolution => write!(f, "Full Resolution"),
+        }
+    }
+}
+
+/// OBS-grade NVIDIA NVENC (`nvEncodeAPI64.dll`) options.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NvencOptions {
+    pub preset: NvencPreset,
+    pub tuning: NvencTuning,
+    pub multipass: NvencMultipass,
+    pub lookahead: bool,
+    pub psycho_visual_aq: bool,
+    pub b_frames: u8,
+}
+
+impl Default for NvencOptions {
+    fn default() -> Self {
+        Self {
+            preset: NvencPreset::P5,
+            tuning: NvencTuning::HighQuality,
+            multipass: NvencMultipass::QuarterResolution,
+            lookahead: false,
+            psycho_visual_aq: true,
+            b_frames: 2,
+        }
+    }
+}
+
+/// AMD AMF quality preset (scheduled for native V1.1 backend).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AmfQualityPreset {
+    Speed,
+    #[default]
+    Balanced,
+    Quality,
+    HighQuality,
+}
+
+/// AMD AMF usage scenario (scheduled for native V1.1 backend).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AmfUsage {
+    #[default]
+    Transcoding,
+    UltraLowLatency,
+    LowLatency,
+    HighQuality,
+}
+
+/// AMD AMF (`amfrt64.dll`) options reserved for native V1.1 activation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AmfOptions {
+    pub quality_preset: AmfQualityPreset,
+    pub usage: AmfUsage,
+    pub pre_analysis: bool,
+    pub vbaq: bool,
+    pub b_frames: u8,
+}
+
+impl Default for AmfOptions {
+    fn default() -> Self {
+        Self {
+            quality_preset: AmfQualityPreset::Balanced,
+            usage: AmfUsage::Transcoding,
+            pre_analysis: false,
+            vbaq: true,
+            b_frames: 2,
+        }
+    }
+}
+
+/// Intel oneVPL / Quick Sync target usage (`Tu1` highest quality through `Tu7` fastest).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum OneVplTargetUsage {
+    Tu1,
+    Tu2,
+    Tu3,
+    #[default]
+    Tu4,
+    Tu5,
+    Tu6,
+    Tu7,
+}
+
+/// Intel oneVPL-specific constant quality rate-control override.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OneVplRateControl {
+    Icq,
+    LaIcq,
+}
+
+/// Intel oneVPL / QSV (`libvpl`) options reserved for native V1.1 activation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OneVplOptions {
+    pub target_usage: OneVplTargetUsage,
+    pub rate_control_override: Option<OneVplRateControl>,
+    pub lookahead_depth: u8,
+    pub b_frames: u8,
+}
+
+impl Default for OneVplOptions {
+    fn default() -> Self {
+        Self {
+            target_usage: OneVplTargetUsage::Tu4,
+            rate_control_override: None,
+            lookahead_depth: 0,
+            b_frames: 2,
+        }
+    }
+}
+
+/// Video bitstream profile hint for Media Foundation HMFT.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoProfile {
+    #[default]
+    Auto,
+    Main,
+    High,
+    Main10,
+}
+
+/// Universal Windows Media Foundation Hardware MFT options.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HmftOptions {
+    /// `CODECAPI_AVEncCommonQualityVsSpeed` value (`0..=100`, default `50`).
+    pub quality_vs_speed: u8,
+    /// Enables `CODECAPI_AVLowLatencyMode`.
+    pub low_latency: bool,
+    pub b_frames: u8,
+    pub profile: VideoProfile,
+}
+
+impl Default for HmftOptions {
+    fn default() -> Self {
+        Self {
+            quality_vs_speed: 50,
+            low_latency: false,
+            b_frames: 2,
+            profile: VideoProfile::Auto,
+        }
+    }
+}
+
+/// Audio track organization mode.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioMode {
+    /// Mix all enabled sources into a single stereo track (Track 1).
+    #[default]
+    SingleMix,
+    /// OBS-style multi-track audio routing (up to 6 independent stereo tracks).
+    MultiTrack,
+}
+
+impl fmt::Display for AudioMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SingleMix => write!(f, "Single Mix"),
+            Self::MultiTrack => write!(f, "Multi-Track"),
+        }
+    }
+}
+
+const fn default_track_one_only() -> [bool; MAX_AUDIO_TRACKS] {
+    [true, false, false, false, false, false]
+}
+
+fn default_track_names() -> [String; MAX_AUDIO_TRACKS] {
+    [
+        "Track 1".to_string(),
+        "Track 2".to_string(),
+        "Track 3".to_string(),
+        "Track 4".to_string(),
+        "Track 5".to_string(),
+        "Track 6".to_string(),
+    ]
+}
+
+/// Individual audio capture source with gain, mute, and 6-track OBS routing matrix.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AudioSourceConfig {
+    /// System output loopback via WASAPI, with optional single excluded process tree.
+    DesktopLoopback {
+        /// Optional WASAPI render device ID (`None` follows system default playback device).
+        #[serde(default)]
+        device_id: Option<String>,
+        /// Optional single process name excluded via `PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE`.
+        #[serde(default)]
+        exclude_process_name: Option<String>,
+        /// Source gain adjustment in dB (`-60.0..=24.0`, default `0.0`).
+        #[serde(default)]
+        gain_db: f32,
+        /// Mute flag.
+        #[serde(default)]
+        muted: bool,
+        /// 6-track OBS routing matrix (`tracks[i]` routes to Track `i + 1`).
+        #[serde(default = "default_track_one_only")]
+        tracks: [bool; MAX_AUDIO_TRACKS],
+    },
+    /// Microphone or line-in capture endpoint via WASAPI.
+    Microphone {
+        /// Optional WASAPI capture device ID (`None` follows system default microphone).
+        #[serde(default)]
+        device_id: Option<String>,
+        /// Optional noise gate threshold in dBFS (`-96.0..=0.0`; `None` disables gate).
+        #[serde(default)]
+        noise_gate_db: Option<f32>,
+        /// Source gain adjustment in dB (`-60.0..=24.0`, default `0.0`).
+        #[serde(default)]
+        gain_db: f32,
+        /// Mute flag.
+        #[serde(default)]
+        muted: bool,
+        /// 6-track OBS routing matrix (`tracks[i]` routes to Track `i + 1`).
+        #[serde(default = "default_track_one_only")]
+        tracks: [bool; MAX_AUDIO_TRACKS],
+    },
+    /// Per-application audio source via WASAPI `PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE`.
+    AppProcessInclude {
+        /// Target process executable name (e.g. `"Discord.exe"` or `"Valorant.exe"`).
+        process_name: String,
+        /// Source gain adjustment in dB (`-60.0..=24.0`, default `0.0`).
+        #[serde(default)]
+        gain_db: f32,
+        /// Mute flag.
+        #[serde(default)]
+        muted: bool,
+        /// 6-track OBS routing matrix (`tracks[i]` routes to Track `i + 1`).
+        #[serde(default = "default_track_one_only")]
+        tracks: [bool; MAX_AUDIO_TRACKS],
+    },
+}
+
+impl AudioSourceConfig {
+    /// Returns this source's gain adjustment in decibels.
+    #[inline]
+    pub fn gain_db(&self) -> f32 {
+        match self {
+            Self::DesktopLoopback { gain_db, .. }
+            | Self::Microphone { gain_db, .. }
+            | Self::AppProcessInclude { gain_db, .. } => *gain_db,
+        }
+    }
+
+    /// Returns whether this source is muted.
+    #[inline]
+    pub fn muted(&self) -> bool {
+        match self {
+            Self::DesktopLoopback { muted, .. }
+            | Self::Microphone { muted, .. }
+            | Self::AppProcessInclude { muted, .. } => *muted,
+        }
+    }
+
+    /// Returns the 6-track routing matrix for this source.
+    #[inline]
+    pub fn tracks(&self) -> &[bool; MAX_AUDIO_TRACKS] {
+        match self {
+            Self::DesktopLoopback { tracks, .. }
+            | Self::Microphone { tracks, .. }
+            | Self::AppProcessInclude { tracks, .. } => tracks,
+        }
+    }
+
+    /// Returns a mutable reference to the 6-track routing matrix for this source.
+    #[inline]
+    pub fn tracks_mut(&mut self) -> &mut [bool; MAX_AUDIO_TRACKS] {
+        match self {
+            Self::DesktopLoopback { tracks, .. }
+            | Self::Microphone { tracks, .. }
+            | Self::AppProcessInclude { tracks, .. } => tracks,
+        }
+    }
+}
+
+/// Audio encoding and multi-source routing configuration.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AudioConfig {
+    /// Single mixed stereo track vs up to 6 independent tracks.
+    pub mode: AudioMode,
+    /// Audio compression codec (`Aac` default, `Opus` optional).
+    pub codec: AudioCodec,
+    /// Sample rate in Hz (`44_100` or `48_000`, default `48_000`).
+    pub sample_rate: u32,
+    /// Per-track encoded audio bitrate in kbps (`64..=512`, default `192`).
+    pub bitrate_kbps: u32,
+    /// Display names for tracks 1–6 (stored in container metadata & player UI).
+    pub track_names: [String; MAX_AUDIO_TRACKS],
+    /// Configured audio capture sources (placed last for TOML array-of-tables serialization).
+    pub sources: Vec<AudioSourceConfig>,
+}
+
+impl Default for AudioConfig {
+    fn default() -> Self {
+        Self {
+            mode: AudioMode::SingleMix,
+            codec: AudioCodec::Aac,
+            sample_rate: 48_000,
+            bitrate_kbps: 192,
+            track_names: default_track_names(),
+            sources: vec![
+                AudioSourceConfig::DesktopLoopback {
+                    device_id: None,
+                    exclude_process_name: None,
+                    gain_db: 0.0,
+                    muted: false,
+                    tracks: default_track_one_only(),
+                },
+                AudioSourceConfig::Microphone {
+                    device_id: None,
+                    noise_gate_db: None,
+                    gain_db: 0.0,
+                    muted: false,
+                    tracks: default_track_one_only(),
+                },
+            ],
+        }
+    }
+}
+
+/// RAM replay ring buffer limits and saved clip output settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReplayConfig {
+    /// Target replay duration in seconds (`15..=600`, default `60`).
+    pub duration_secs: u32,
+    /// Hard RAM ceiling for the compressed ring buffer in MiB (`128..=8192`, default `1024`).
+    pub max_memory_mb: u32,
+    /// Saved clip container format (`Fmp4` crash-safe default, or `Mkv`).
+    pub container: ContainerFormat,
+    /// Directory where saved clips are written.
+    pub output_dir: PathBuf,
+    /// Output filename template (without extension), e.g. `"{date}_{time}_{app}"`.
+    pub filename_template: String,
+}
+
+impl Default for ReplayConfig {
+    fn default() -> Self {
+        Self {
+            duration_secs: 60,
+            max_memory_mb: 1024,
+            container: ContainerFormat::Fmp4,
+            output_dir: default_output_dir(),
+            filename_template: "{date}_{time}_{app}".to_string(),
+        }
+    }
+}
+
+/// Global hotkey bindings for replay actions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HotkeyConfig {
+    /// Primary hotkey to flush and save the replay buffer (default `"Alt+F10"`).
+    pub save_replay: String,
+    /// Optional hotkey to start/stop background replay buffering.
+    pub toggle_buffer: Option<String>,
+    /// Optional hotkey to mute/unmute configured microphone sources.
+    pub toggle_mic_mute: Option<String>,
+    /// Enable `WM_INPUT` raw-input fallback alongside `RegisterHotKey` on Windows.
+    pub use_raw_input_fallback: bool,
+}
+
+impl Default for HotkeyConfig {
+    fn default() -> Self {
+        Self {
+            save_replay: "Alt+F10".to_string(),
+            toggle_buffer: None,
+            toggle_mic_mute: None,
+            use_raw_input_fallback: true,
+        }
+    }
+}
+
+/// Screen corner placement for the click-through save notification pill.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotificationCorner {
+    TopLeft,
+    #[default]
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+impl fmt::Display for NotificationCorner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TopLeft => write!(f, "Top Left"),
+            Self::TopRight => write!(f, "Top Right"),
+            Self::BottomLeft => write!(f, "Bottom Left"),
+            Self::BottomRight => write!(f, "Bottom Right"),
+        }
+    }
+}
+
+/// Visual and audible save-confirmation feedback settings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NotificationConfig {
+    /// Display the click-through, non-activating corner notification pill on clip save.
+    pub overlay_enabled: bool,
+    /// Monitor corner where the pill is displayed (default `TopRight`).
+    pub corner: NotificationCorner,
+    /// Pill display duration in milliseconds (`500..=10_000`, default `2500`).
+    pub duration_ms: u32,
+    /// Play a subtle confirmation chime on clip save.
+    pub chime_enabled: bool,
+    /// Confirmation chime volume in `0.0..=1.0` (default `0.6`).
+    pub chime_volume: f32,
+    /// Also emit a Windows Toast notification as fallback for exclusive fullscreen games.
+    pub windows_toast_fallback: bool,
+}
+
+impl Default for NotificationConfig {
+    fn default() -> Self {
+        Self {
+            overlay_enabled: true,
+            corner: NotificationCorner::TopRight,
+            duration_ms: 2_500,
+            chime_enabled: true,
+            chime_volume: 0.6,
+            windows_toast_fallback: true,
+        }
+    }
+}
+
+/// Returns the platform-appropriate default directory for saved clips.
+///
+/// - Windows: `%UserProfile%\Videos\Retrace`
+/// - Unix/Linux: `$HOME/Videos/Retrace`
+pub fn default_output_dir() -> PathBuf {
+    #[cfg(windows)]
+    let base = std::env::var_os("USERPROFILE").map(PathBuf::from);
+
+    #[cfg(not(windows))]
+    let base = std::env::var_os("HOME").map(PathBuf::from);
+
+    match base {
+        Some(home) if !home.as_os_str().is_empty() => home.join("Videos").join("Retrace"),
+        _ => PathBuf::from("RetraceClips"),
+    }
+}
+
+/// Returns the platform-appropriate default path for `config.toml`.
+///
+/// - Windows: `%AppData%\Retrace\config.toml`
+/// - Unix/Linux: `$XDG_CONFIG_HOME/retrace/config.toml` or `$HOME/.config/retrace/config.toml`
+pub fn default_config_path() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(appdata) = std::env::var_os("APPDATA")
+            && !appdata.is_empty()
+        {
+            return PathBuf::from(appdata).join("Retrace").join("config.toml");
+        }
+        return PathBuf::from("Retrace").join("config.toml");
+    }
+
+    #[cfg(not(windows))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
+            && !xdg.is_empty()
+        {
+            return PathBuf::from(xdg).join("retrace").join("config.toml");
+        }
+        if let Some(home) = std::env::var_os("HOME")
+            && !home.is_empty()
+        {
+            return PathBuf::from(home)
+                .join(".config")
+                .join("retrace")
+                .join("config.toml");
+        }
+        PathBuf::from("config.toml")
+    }
+}
+
+/// Serde helper for `Option<u64>` DXGI adapter LUIDs.
+///
+/// TOML 1.0 integers are signed 64-bit (`i64`), so `u64` values with the high bit set
+/// cannot be serialized as native TOML integers. Serializing as `"0x..."` hex strings
+/// supports the entire `0..=u64::MAX` range across both TOML and JSON while still
+/// accepting integer literals or decimal/hex strings on deserialization.
+mod opt_luid_serde {
+    use std::fmt;
+
+    use serde::de::{self, Deserializer, Visitor};
+    use serde::ser::Serializer;
+
+    pub fn serialize<S>(value: &Option<u64>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match value {
+            Some(v) => serializer.serialize_str(&format!("0x{v:016x}")),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct OptLuidVisitor;
+
+        impl<'de> Visitor<'de> for OptLuidVisitor {
+            type Value = Option<u64>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a null, unsigned 64-bit integer, or hex/decimal LUID string")
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+
+            fn visit_some<D2>(self, deserializer: D2) -> Result<Self::Value, D2::Error>
+            where
+                D2: Deserializer<'de>,
+            {
+                deserializer.deserialize_any(LuidValueVisitor).map(Some)
+            }
+        }
+
+        struct LuidValueVisitor;
+
+        impl<'de> Visitor<'de> for LuidValueVisitor {
+            type Value = u64;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("an unsigned 64-bit integer or hex/decimal string")
+            }
+
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(v)
+            }
+
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                u64::try_from(v)
+                    .map_err(|_| E::custom(format!("negative LUID integer is not allowed: {v}")))
+            }
+
+            fn visit_str<E>(self, s: &str) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                let trimmed = s.trim();
+                if let Some(hex) = trimmed
+                    .strip_prefix("0x")
+                    .or_else(|| trimmed.strip_prefix("0X"))
+                {
+                    u64::from_str_radix(hex, 16)
+                        .map_err(|_| E::custom(format!("invalid hex LUID: {s}")))
+                } else {
+                    trimmed
+                        .parse::<u64>()
+                        .map_err(|_| E::custom(format!("invalid LUID string: {s}")))
+                }
+            }
+        }
+
+        deserializer.deserialize_option(OptLuidVisitor)
+    }
+}
