@@ -4,7 +4,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::codec::{IpcError, read_frame, write_frame};
+use crate::codec::{FrameReadState, IpcError, write_frame};
 use crate::protocol::{EngineEvent, IpcMessage, IpcRequest, IpcResponse};
 
 /// Maximum number of unsolicited [`EngineEvent`]s buffered inside [`IpcClient`] while waiting
@@ -473,13 +473,17 @@ impl IpcServer {
     /// Waits for and accepts the next client connection.
     pub async fn accept(&self) -> Result<IpcConnection, IpcError> {
         let stream = self.inner.accept().await?;
-        Ok(IpcConnection { stream })
+        Ok(IpcConnection {
+            stream,
+            read_state: FrameReadState::new(),
+        })
     }
 }
 
 /// Server-side framed IPC connection with a single connected client.
 pub struct IpcConnection {
     stream: imp::PlatformStream,
+    read_state: FrameReadState,
 }
 
 impl fmt::Debug for IpcConnection {
@@ -490,21 +494,33 @@ impl fmt::Debug for IpcConnection {
 
 impl IpcConnection {
     /// Sends one framed [`IpcMessage`] to the connected client.
+    ///
+    /// # Cancel safety
+    ///
+    /// This method is **not** cancel-safe: dropping the future before completion may leave
+    /// a partially written frame on the stream.
     pub async fn send(&mut self, message: impl Borrow<IpcMessage>) -> Result<(), IpcError> {
         write_frame(&mut self.stream, message.borrow()).await
     }
 
     /// Receives the next framed [`IpcMessage`] from the connected client.
+    ///
+    /// # Cancel safety
+    ///
+    /// This method is cancel-safe and may be polled inside `tokio::select!` without losing
+    /// already-read bytes or desynchronizing the length-prefixed framing.
     pub async fn recv(&mut self) -> Result<IpcMessage, IpcError> {
-        read_frame(&mut self.stream).await
+        self.read_state.read_next(&mut self.stream).await
     }
 
-    /// Splits this connection into independent read and write halves for full-duplex tasks.
+    /// Splits this connection into independent read and write halves for full-duplex tasks,
+    /// transferring any partially read frame state to [`IpcReader`].
     pub fn into_split(self) -> (IpcReader, IpcWriter) {
         let (reader, writer) = imp::split_stream(self.stream);
         (
             IpcReader {
                 reader,
+                read_state: self.read_state,
                 pending_events: VecDeque::new(),
             },
             IpcWriter { writer },
@@ -515,6 +531,7 @@ impl IpcConnection {
 /// Client-side framed IPC connection to a running `retrace-engine` [`IpcServer`].
 pub struct IpcClient {
     stream: imp::PlatformStream,
+    read_state: FrameReadState,
     next_request_id: u64,
     pending_events: VecDeque<EngineEvent>,
 }
@@ -537,12 +554,18 @@ impl IpcClient {
         let stream = imp::connect_client(endpoint).await?;
         Ok(Self {
             stream,
+            read_state: FrameReadState::new(),
             next_request_id: 1,
             pending_events: VecDeque::new(),
         })
     }
 
     /// Sends a raw framed [`IpcMessage`] to the server.
+    ///
+    /// # Cancel safety
+    ///
+    /// This method is **not** cancel-safe: dropping the future before completion may leave
+    /// a partially written frame on the stream.
     pub async fn send(&mut self, message: impl Borrow<IpcMessage>) -> Result<(), IpcError> {
         write_frame(&mut self.stream, message.borrow()).await
     }
@@ -551,11 +574,16 @@ impl IpcClient {
     ///
     /// Any unsolicited [`EngineEvent`]s that arrived while a prior [`IpcClient::request`]
     /// was awaiting its response are returned first in FIFO order before reading new frames.
+    ///
+    /// # Cancel safety
+    ///
+    /// This method is cancel-safe and may be polled inside `tokio::select!` without losing
+    /// already-read bytes or desynchronizing the length-prefixed framing.
     pub async fn recv(&mut self) -> Result<IpcMessage, IpcError> {
         if let Some(event) = self.pending_events.pop_front() {
             return Ok(IpcMessage::Event(event));
         }
-        read_frame(&mut self.stream).await
+        self.read_state.read_next(&mut self.stream).await
     }
 
     /// Sends an [`IpcRequest`] with an auto-incrementing correlation ID and awaits its
@@ -563,6 +591,11 @@ impl IpcClient {
     ///
     /// Any unsolicited [`EngineEvent`] frames received while waiting are queued internally
     /// and yielded by subsequent [`IpcClient::recv`] or [`IpcClient::take_pending_events`] calls.
+    ///
+    /// # Cancel safety
+    ///
+    /// This method is **not** cancel-safe: dropping it mid-write can corrupt framing, and
+    /// dropping it while waiting for the reply leaves an unconsumed response in flight.
     pub async fn request(&mut self, body: IpcRequest) -> Result<IpcResponse, IpcError> {
         let id = self.next_request_id;
         self.next_request_id = self.next_request_id.wrapping_add(1).max(1);
@@ -571,7 +604,7 @@ impl IpcClient {
         write_frame(&mut self.stream, &req).await?;
 
         loop {
-            match read_frame(&mut self.stream).await? {
+            match self.read_state.read_next(&mut self.stream).await? {
                 IpcMessage::Response {
                     id: resp_id,
                     body: resp_body,
@@ -607,12 +640,14 @@ impl IpcClient {
         self.pending_events.drain(..).collect()
     }
 
-    /// Splits this client into independent read and write halves, preserving any buffered events.
+    /// Splits this client into independent read and write halves, preserving any buffered
+    /// events and partially read frame state.
     pub fn into_split(self) -> (IpcReader, IpcWriter) {
         let (reader, writer) = imp::split_stream(self.stream);
         (
             IpcReader {
                 reader,
+                read_state: self.read_state,
                 pending_events: self.pending_events,
             },
             IpcWriter { writer },
@@ -623,6 +658,7 @@ impl IpcClient {
 /// Owned read half of a split [`IpcConnection`] or [`IpcClient`].
 pub struct IpcReader {
     reader: imp::PlatformReadHalf,
+    read_state: FrameReadState,
     pending_events: VecDeque<EngineEvent>,
 }
 
@@ -636,11 +672,16 @@ impl fmt::Debug for IpcReader {
 
 impl IpcReader {
     /// Receives the next [`IpcMessage`] from the stream (draining any previously buffered events first).
+    ///
+    /// # Cancel safety
+    ///
+    /// This method is cancel-safe and may be polled inside `tokio::select!` without losing
+    /// already-read bytes or desynchronizing the length-prefixed framing.
     pub async fn recv(&mut self) -> Result<IpcMessage, IpcError> {
         if let Some(event) = self.pending_events.pop_front() {
             return Ok(IpcMessage::Event(event));
         }
-        read_frame(&mut self.reader).await
+        self.read_state.read_next(&mut self.reader).await
     }
 }
 
@@ -657,6 +698,11 @@ impl fmt::Debug for IpcWriter {
 
 impl IpcWriter {
     /// Sends one framed [`IpcMessage`] over the write half.
+    ///
+    /// # Cancel safety
+    ///
+    /// This method is **not** cancel-safe: dropping the future before completion may leave
+    /// a partially written frame on the stream.
     pub async fn send(&mut self, message: impl Borrow<IpcMessage>) -> Result<(), IpcError> {
         write_frame(&mut self.writer, message.borrow()).await
     }

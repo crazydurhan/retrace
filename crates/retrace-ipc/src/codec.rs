@@ -173,7 +173,135 @@ pub fn decode_frame(bytes: &[u8]) -> Result<IpcMessage, IpcError> {
     decode_frame_from_slice(bytes)
 }
 
+/// Incremental, cancel-safe state machine for reading length-prefixed JSON frames
+/// from an [`AsyncRead`] stream.
+///
+/// Retaining this state on the owning transport object allows `recv()` futures to be
+/// dropped at any `.await` point (for example inside `tokio::select!`) without losing
+/// already-read header or payload bytes or desynchronizing the stream.
+#[derive(Debug)]
+pub(crate) enum FrameReadState {
+    /// Accumulating the 4-byte little-endian payload length prefix.
+    ReadingHeader {
+        buf: [u8; FRAME_HEADER_LEN],
+        read: usize,
+    },
+    /// Accumulating the validated JSON payload body (`1..=MAX_IPC_FRAME_BYTES`).
+    ReadingPayload { buf: Vec<u8>, read: usize },
+}
+
+impl Default for FrameReadState {
+    fn default() -> Self {
+        Self::ReadingHeader {
+            buf: [0u8; FRAME_HEADER_LEN],
+            read: 0,
+        }
+    }
+}
+
+impl FrameReadState {
+    /// Creates a fresh frame reader positioned at a frame boundary.
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Resets the reader state to the next frame boundary.
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Reads the next complete [`IpcMessage`] from `reader`.
+    ///
+    /// # Cancel safety
+    ///
+    /// This method is cancel-safe: every completed [`AsyncReadExt::read`] immediately
+    /// advances the internal buffer inside `self`, so dropping the future mid-header or
+    /// mid-payload preserves all bytes read so far for the next call.
+    pub(crate) async fn read_next<R>(&mut self, reader: &mut R) -> Result<IpcMessage, IpcError>
+    where
+        R: AsyncRead + Unpin,
+    {
+        loop {
+            match self {
+                Self::ReadingHeader { buf, read } => {
+                    if *read < FRAME_HEADER_LEN {
+                        match reader.read(&mut buf[*read..]).await {
+                            Ok(0) => {
+                                let at_boundary = *read == 0;
+                                self.reset();
+                                return if at_boundary {
+                                    Err(IpcError::ConnectionClosed)
+                                } else {
+                                    Err(IpcError::UnexpectedEof)
+                                };
+                            }
+                            Ok(n) => {
+                                *read += n;
+                                continue;
+                            }
+                            Err(err) if err.kind() == io::ErrorKind::BrokenPipe => {
+                                let at_boundary = *read == 0;
+                                self.reset();
+                                return if at_boundary {
+                                    Err(IpcError::ConnectionClosed)
+                                } else {
+                                    Err(IpcError::UnexpectedEof)
+                                };
+                            }
+                            Err(err) => return Err(IpcError::Io(err)),
+                        }
+                    }
+
+                    let payload_len = u32::from_le_bytes(*buf) as usize;
+                    if let Err(err) = validate_payload_len(payload_len) {
+                        self.reset();
+                        return Err(err);
+                    }
+
+                    *self = Self::ReadingPayload {
+                        buf: vec![0u8; payload_len],
+                        read: 0,
+                    };
+                }
+                Self::ReadingPayload { buf, read } => {
+                    if *read < buf.len() {
+                        match reader.read(&mut buf[*read..]).await {
+                            Ok(0) => {
+                                self.reset();
+                                return Err(IpcError::UnexpectedEof);
+                            }
+                            Ok(n) => {
+                                *read += n;
+                                continue;
+                            }
+                            Err(err)
+                                if matches!(
+                                    err.kind(),
+                                    io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe
+                                ) =>
+                            {
+                                self.reset();
+                                return Err(IpcError::UnexpectedEof);
+                            }
+                            Err(err) => return Err(IpcError::Io(err)),
+                        }
+                    }
+
+                    let payload = std::mem::take(buf);
+                    self.reset();
+                    return Ok(serde_json::from_slice(&payload)?);
+                }
+            }
+        }
+    }
+}
+
 /// Writes one length-prefixed JSON frame to an async stream and flushes it.
+///
+/// # Cancel safety
+///
+/// This function is **not** cancel-safe: dropping the returned future before completion
+/// may leave a partially written frame on the underlying stream, desynchronizing the peer.
 pub async fn write_frame<W>(writer: &mut W, message: &IpcMessage) -> Result<(), IpcError>
 where
     W: AsyncWrite + Unpin,
@@ -189,49 +317,17 @@ where
 /// Validates the 4-byte length header against [`MAX_IPC_FRAME_BYTES`] **before**
 /// allocating the payload buffer. Returns [`IpcError::ConnectionClosed`] on a clean EOF
 /// at a frame boundary and [`IpcError::UnexpectedEof`] if the peer disconnects mid-frame.
+///
+/// # Cancel safety
+///
+/// This standalone function is **not** cancel-safe: dropping the returned future mid-frame
+/// discards any already-read header or payload bytes and permanently desynchronizes the
+/// length-prefixed stream. When polling inside `tokio::select!`, use
+/// [`crate::IpcConnection::recv`], [`crate::IpcClient::recv`], or [`crate::IpcReader::recv`],
+/// which persist incremental frame-reading state across cancellations.
 pub async fn read_frame<R>(reader: &mut R) -> Result<IpcMessage, IpcError>
 where
     R: AsyncRead + Unpin,
 {
-    let mut header = [0u8; FRAME_HEADER_LEN];
-    let mut read_bytes = 0usize;
-    while read_bytes < FRAME_HEADER_LEN {
-        match reader.read(&mut header[read_bytes..]).await {
-            Ok(0) => {
-                return if read_bytes == 0 {
-                    Err(IpcError::ConnectionClosed)
-                } else {
-                    Err(IpcError::UnexpectedEof)
-                };
-            }
-            Ok(n) => {
-                read_bytes += n;
-            }
-            Err(err) if err.kind() == io::ErrorKind::BrokenPipe => {
-                return if read_bytes == 0 {
-                    Err(IpcError::ConnectionClosed)
-                } else {
-                    Err(IpcError::UnexpectedEof)
-                };
-            }
-            Err(err) => return Err(IpcError::Io(err)),
-        }
-    }
-
-    let payload_len = u32::from_le_bytes(header) as usize;
-    validate_payload_len(payload_len)?;
-
-    let mut payload = vec![0u8; payload_len];
-    if let Err(err) = reader.read_exact(&mut payload).await {
-        return if matches!(
-            err.kind(),
-            io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe
-        ) {
-            Err(IpcError::UnexpectedEof)
-        } else {
-            Err(IpcError::Io(err))
-        };
-    }
-
-    Ok(serde_json::from_slice(&payload)?)
+    FrameReadState::new().read_next(reader).await
 }
