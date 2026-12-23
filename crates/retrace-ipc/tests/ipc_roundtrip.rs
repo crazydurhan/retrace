@@ -653,3 +653,145 @@ async fn unix_transport_rejects_named_pipe_and_empty_socket_endpoints() {
         Err(IpcError::UnsupportedEndpoint(_))
     ));
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn connection_recv_is_cancel_safe_mid_header_and_mid_payload() {
+    use std::time::Duration;
+
+    let endpoint = unique_test_endpoint();
+    let IpcEndpoint::UnixSocket(ref sock_path) = endpoint else {
+        unreachable!("unix test endpoint must be UnixSocket");
+    };
+    let server = IpcServer::bind(&endpoint).await.unwrap();
+
+    let (raw_client_res, conn_res) =
+        tokio::join!(tokio::net::UnixStream::connect(sock_path), server.accept());
+    let mut raw_client = raw_client_res.unwrap();
+    let mut conn = conn_res.unwrap();
+
+    let msg1 = IpcMessage::Request {
+        id: 7,
+        body: IpcRequest::UpdateConfig(RetraceConfig::default()),
+    };
+    let msg2 = IpcMessage::Request {
+        id: 8,
+        body: IpcRequest::GetStatus,
+    };
+    let frame1 = encode_frame(&msg1).unwrap();
+    let frame2 = encode_frame(&msg2).unwrap();
+    assert!(frame1.len() > 32);
+
+    // 1. Send only the first 2 bytes of the 4-byte length header, then cancel recv() via select!.
+    raw_client.write_all(&frame1[..2]).await.unwrap();
+    raw_client.flush().await.unwrap();
+
+    let canceled_mid_header = tokio::select! {
+        biased;
+        res = conn.recv() => panic!("recv should not resolve mid-header, got {res:?}"),
+        () = tokio::time::sleep(Duration::from_millis(25)) => true,
+    };
+    assert!(canceled_mid_header);
+
+    // 2. Finish header and send first 16 payload bytes, then cancel recv() via timeout.
+    raw_client.write_all(&frame1[2..20]).await.unwrap();
+    raw_client.flush().await.unwrap();
+
+    assert!(
+        tokio::time::timeout(Duration::from_millis(25), conn.recv())
+            .await
+            .is_err(),
+        "recv should time out mid-payload"
+    );
+
+    // 3. Deliver the rest of frame1 plus frame2 back-to-back and verify zero desynchronization.
+    raw_client.write_all(&frame1[20..]).await.unwrap();
+    raw_client.write_all(&frame2).await.unwrap();
+    raw_client.flush().await.unwrap();
+
+    assert_eq!(conn.recv().await.unwrap(), msg1);
+    assert_eq!(conn.recv().await.unwrap(), msg2);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn client_and_split_reader_preserve_partial_frames_across_cancellations_and_split() {
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let sock_path = dir.path().join("chunked-server.sock");
+    let endpoint = IpcEndpoint::UnixSocket(sock_path.clone());
+    let raw_listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+
+    let (client_res, accept_res) =
+        tokio::join!(IpcClient::connect(&endpoint), raw_listener.accept());
+    let mut client = client_res.unwrap();
+    let (mut raw_server, _) = accept_res.unwrap();
+
+    let evt1 = IpcMessage::Event(EngineEvent::TelemetryTick(sample_telemetry()));
+    let evt2 = IpcMessage::Event(EngineEvent::HotkeyConflict {
+        hotkey: "Alt+F10".to_string(),
+        reason: "already bound".to_string(),
+    });
+    let frame1 = encode_frame(&evt1).unwrap();
+    let frame2 = encode_frame(&evt2).unwrap();
+    let mid = frame1.len() / 2;
+    assert!(mid > 12);
+
+    // Cancel IpcClient::recv mid-header (1 byte received).
+    raw_server.write_all(&frame1[..1]).await.unwrap();
+    raw_server.flush().await.unwrap();
+    tokio::select! {
+        biased;
+        res = client.recv() => panic!("client.recv should not resolve mid-header, got {res:?}"),
+        () = tokio::time::sleep(Duration::from_millis(25)) => {}
+    }
+
+    // Cancel IpcClient::recv mid-payload (header complete + partial JSON).
+    raw_server.write_all(&frame1[1..mid]).await.unwrap();
+    raw_server.flush().await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(25), client.recv())
+            .await
+            .is_err()
+    );
+
+    // Transfer in-flight FrameReadState across into_split() to IpcReader.
+    let (mut reader, _writer) = client.into_split();
+
+    // Send a few more payload bytes and cancel IpcReader::recv() once more.
+    raw_server.write_all(&frame1[mid..mid + 5]).await.unwrap();
+    raw_server.flush().await.unwrap();
+    tokio::select! {
+        biased;
+        res = reader.recv() => panic!("reader.recv should not resolve mid-payload, got {res:?}"),
+        () = tokio::time::sleep(Duration::from_millis(25)) => {}
+    }
+
+    // Complete frame1 and immediately send frame2.
+    raw_server.write_all(&frame1[mid + 5..]).await.unwrap();
+    raw_server.write_all(&frame2).await.unwrap();
+    raw_server.flush().await.unwrap();
+
+    assert_eq!(reader.recv().await.unwrap(), evt1);
+    assert_eq!(reader.recv().await.unwrap(), evt2);
+
+    // Verify oversized header split across cancellations is still rejected before allocation.
+    let bad_header = (5 * 1024 * 1024u32).to_le_bytes();
+    raw_server.write_all(&bad_header[..2]).await.unwrap();
+    raw_server.flush().await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(25), reader.recv())
+            .await
+            .is_err()
+    );
+    raw_server.write_all(&bad_header[2..]).await.unwrap();
+    raw_server.flush().await.unwrap();
+    assert!(matches!(
+        reader.recv().await,
+        Err(IpcError::FrameTooLarge {
+            len,
+            max: MAX_IPC_FRAME_BYTES
+        }) if len == 5 * 1024 * 1024
+    ));
+}
