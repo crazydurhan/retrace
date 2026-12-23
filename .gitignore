@@ -1,0 +1,7 @@
+/target
+/.superpowers
+*.retrace.tmp
+*.bak
+installer/Output
+.DS_Store
+Thumbs.db

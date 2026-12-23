@@ -1,0 +1,14 @@
+[package]
+name = "retrace-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Platform-independent core types, clock primitives, packet structures, traits, and errors for Retrace."
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
