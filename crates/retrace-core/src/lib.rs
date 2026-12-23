@@ -1,0 +1,19 @@
+//! Platform-independent core types, clock primitives, packet structures, traits, and errors
+//! shared across the Retrace workspace.
+
+pub mod clock;
+pub mod error;
+pub mod packet;
+pub mod traits;
+
+pub use clock::ClockUs;
+pub use error::{RetraceError, RetraceResult};
+pub use packet::{
+    AudioCodec, AudioDeviceInfo, AudioTrackMetadata, CaptureTarget, CodecExtradata,
+    ContainerFormat, EncodedAudioPacket, EncodedVideoPacket, EncoderBackendKind, EncoderCapability,
+    GpuAdapterInfo, GpuVendor, MonitorInfo, RateControl, ReplayState, VideoCodec,
+};
+pub use traits::{
+    AudioCapturePipeline, FrameSource, FrameSurface, Notifier, SaveNotification, TracingNotifier,
+    VideoEncoder, VideoFrame,
+};
