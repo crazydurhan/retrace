@@ -38,9 +38,10 @@ pub struct ClipMuxer;
 impl ClipMuxer {
     /// Atomically muxes `snapshot` into `dest_path` using the requested `container`.
     ///
-    /// - Rebase origin is computed as `min(snapshot.anchor_pts_us, min_video_dts_us, min_audio_pts_us)`
+    /// - Rebase origin is computed as `min(snapshot.anchor_pts_us, snapshot.video_packets[0].dts_us, min_audio_pts_us)`
     ///   so B-frame streams where the leading IDR keyframe has `dts_us < pts_us` remain
-    ///   non-negative, A/V synchronized, and strictly monotonic in DTS per stream.
+    ///   non-negative, A/V synchronized, and strictly monotonic in DTS per stream without letting
+    ///   a corrupt late video DTS pull the clip origin backward.
     /// - Sets `movflags = frag_keyframe+empty_moov+default_base_moof` for [`ContainerFormat::Fmp4`].
     /// - Stages output in `<dest>.retrace.tmp`, flushes and closes the container cleanly, and
     ///   atomically renames to `dest_path`. Removes `.retrace.tmp` on any error.
@@ -84,7 +85,10 @@ fn write_snapshot_atomic_ffmpeg(
 
     init_ffmpeg()?;
 
-    if snapshot.video_packets.is_empty() || !snapshot.video_packets[0].is_keyframe {
+    if snapshot.video_packets.is_empty()
+        || !snapshot.video_packets[0].is_keyframe
+        || snapshot.video_packets[0].data.is_empty()
+    {
         return Err(RetraceError::NoKeyframeAvailable);
     }
 
@@ -123,14 +127,10 @@ fn write_snapshot_atomic_ffmpeg(
         }
     }
 
-    // Compute unified non-negative rebase origin so B-frame streams (first_dts < anchor_pts)
-    // stay non-negative while preserving exact A/V presentation alignment and pts >= dts.
-    let min_video_dts = snapshot
-        .video_packets
-        .iter()
-        .map(|p| p.dts_us.0)
-        .min()
-        .unwrap_or(snapshot.anchor_pts_us.0);
+    // Compute unified non-negative rebase origin anchored to the leading IDR keyframe so
+    // B-frame streams (first_dts < anchor_pts) stay non-negative while preserving exact A/V
+    // presentation alignment and preventing a corrupt later DTS from pulling the origin backward.
+    let video_dts_origin = snapshot.video_packets[0].dts_us.0;
     let min_audio_pts = snapshot
         .audio_packets
         .iter()
@@ -140,7 +140,7 @@ fn write_snapshot_atomic_ffmpeg(
     let base_us = snapshot
         .anchor_pts_us
         .0
-        .min(min_video_dts)
+        .min(video_dts_origin)
         .min(min_audio_pts);
 
     let guard = TempFileGuard::new(dest_path)?;
