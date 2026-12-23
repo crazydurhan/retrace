@@ -6,6 +6,7 @@ members = [
     "crates/retrace-buffer",
     "crates/retrace-ipc",
     "crates/retrace-media",
+    "crates/retrace-gallery",
 ]
 
 [workspace.package]
@@ -17,6 +18,7 @@ license = "MIT OR Apache-2.0"
 retrace-buffer = { path = "crates/retrace-buffer" }
 retrace-config = { path = "crates/retrace-config" }
 retrace-core = { path = "crates/retrace-core" }
+retrace-media = { path = "crates/retrace-media", default-features = false }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 tempfile = "3"

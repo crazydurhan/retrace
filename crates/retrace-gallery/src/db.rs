@@ -1,0 +1,404 @@
+//! SQLite connection lifecycle, WAL configuration, schema initialization, and low-level CRUD
+//! helpers for `retrace-gallery`.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use retrace_core::RetraceError;
+use rusqlite::{Connection, OptionalExtension, Row, params};
+
+use crate::ClipRecord;
+
+/// Canonical column projection shared across all `SELECT` queries returning [`ClipRecord`].
+pub(crate) const CLIP_SELECT_COLUMNS: &str = "id, file_path, file_name, app_name, \
+    created_at_unix, duration_ms, size_bytes, width, height, fps, codec, \
+    audio_track_names, thumbnail_path";
+
+/// Busy timeout applied to SQLite connections so concurrent `retrace-engine` writes and
+/// `retrace-ui` reads wait briefly instead of failing immediately with `SQLITE_BUSY`.
+const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Lightweight index snapshot used during incremental directory synchronization.
+#[derive(Debug, Clone)]
+pub(crate) struct IndexedClipMeta {
+    pub(crate) id: i64,
+    pub(crate) file_path: PathBuf,
+    pub(crate) size_bytes: u64,
+    pub(crate) mtime_secs: i64,
+    pub(crate) mtime_nanos: u32,
+    pub(crate) thumbnail_path: Option<PathBuf>,
+}
+
+/// Parameters for inserting or updating a clip row in SQLite.
+#[derive(Debug, Clone)]
+pub(crate) struct UpsertClipParams {
+    pub(crate) file_path: String,
+    pub(crate) file_name: String,
+    pub(crate) app_name: String,
+    pub(crate) created_at_unix: i64,
+    pub(crate) mtime_secs: i64,
+    pub(crate) mtime_nanos: u32,
+    pub(crate) duration_ms: u64,
+    pub(crate) size_bytes: u64,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) fps: f32,
+    pub(crate) codec: String,
+    pub(crate) audio_track_names: Vec<String>,
+    pub(crate) thumbnail_path: Option<String>,
+}
+
+impl UpsertClipParams {
+    /// Converts these write parameters plus the assigned database `id` into a [`ClipRecord`].
+    pub(crate) fn into_clip_record(self, id: i64) -> ClipRecord {
+        ClipRecord {
+            id,
+            file_path: PathBuf::from(self.file_path),
+            file_name: self.file_name,
+            app_name: self.app_name,
+            created_at_unix: self.created_at_unix,
+            duration_ms: self.duration_ms,
+            size_bytes: self.size_bytes,
+            width: self.width,
+            height: self.height,
+            fps: self.fps,
+            codec: self.codec,
+            audio_track_names: self.audio_track_names,
+            thumbnail_path: self.thumbnail_path.map(PathBuf::from),
+        }
+    }
+}
+
+/// Converts a [`rusqlite::Error`] into [`RetraceError::Gallery`] with operation context.
+pub(crate) fn sqlite_err(context: &str, err: rusqlite::Error) -> RetraceError {
+    RetraceError::Gallery(format!("{context}: {err}"))
+}
+
+/// Opens (or creates) the SQLite database at `db_path`, enables WAL mode and busy timeout,
+/// and initializes the gallery schema and indexes.
+pub(crate) fn open_and_init(db_path: &Path) -> Result<Connection, RetraceError> {
+    if let Some(parent) = db_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let conn = Connection::open(db_path).map_err(|err| {
+        sqlite_err(
+            &format!("failed to open gallery database '{}'", db_path.display()),
+            err,
+        )
+    })?;
+
+    conn.busy_timeout(SQLITE_BUSY_TIMEOUT)
+        .map_err(|err| sqlite_err("failed to configure SQLite busy timeout", err))?;
+
+    let mode: String = conn
+        .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
+        .map_err(|err| sqlite_err("failed to enable SQLite WAL journal mode", err))?;
+    if !mode.eq_ignore_ascii_case("wal") {
+        tracing::warn!(
+            journal_mode = %mode,
+            db_path = %db_path.display(),
+            "SQLite did not switch to WAL mode"
+        );
+    }
+
+    conn.execute_batch(
+        "PRAGMA synchronous = NORMAL;
+         PRAGMA foreign_keys = ON;",
+    )
+    .map_err(|err| sqlite_err("failed to apply SQLite pragmas", err))?;
+
+    init_schema(&conn)?;
+    Ok(conn)
+}
+
+/// Creates the `clips` table and supporting indexes if they do not already exist.
+pub(crate) fn init_schema(conn: &Connection) -> Result<(), RetraceError> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS clips (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            file_path TEXT NOT NULL UNIQUE,
+            file_name TEXT NOT NULL,
+            app_name TEXT NOT NULL,
+            created_at_unix INTEGER NOT NULL,
+            mtime_secs INTEGER NOT NULL,
+            mtime_nanos INTEGER NOT NULL,
+            duration_ms INTEGER NOT NULL,
+            size_bytes INTEGER NOT NULL,
+            width INTEGER NOT NULL,
+            height INTEGER NOT NULL,
+            fps REAL NOT NULL,
+            codec TEXT NOT NULL,
+            audio_track_names TEXT NOT NULL,
+            thumbnail_path TEXT
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_clips_created_at
+            ON clips (created_at_unix DESC, id DESC);
+
+        CREATE INDEX IF NOT EXISTS idx_clips_app_name
+            ON clips (app_name COLLATE NOCASE);",
+    )
+    .map_err(|err| sqlite_err("failed to initialize gallery schema", err))
+}
+
+/// Queries the currently active SQLite `journal_mode`.
+pub(crate) fn journal_mode(conn: &Connection) -> Result<String, RetraceError> {
+    conn.query_row("PRAGMA journal_mode", [], |row| row.get(0))
+        .map_err(|err| sqlite_err("failed to read SQLite journal_mode", err))
+}
+
+/// Inserts a new clip row or updates the existing row with the same `file_path`,
+/// returning the persistent row `id`.
+pub(crate) fn upsert_clip(conn: &Connection, p: &UpsertClipParams) -> Result<i64, RetraceError> {
+    let audio_json = serde_json::to_string(&p.audio_track_names).map_err(|err| {
+        RetraceError::Gallery(format!("failed to serialize audio_track_names: {err}"))
+    })?;
+
+    let duration_ms = i64::try_from(p.duration_ms).unwrap_or(i64::MAX);
+    let size_bytes = i64::try_from(p.size_bytes).unwrap_or(i64::MAX);
+
+    conn.query_row(
+        "INSERT INTO clips (
+            file_path, file_name, app_name, created_at_unix,
+            mtime_secs, mtime_nanos, duration_ms, size_bytes,
+            width, height, fps, codec, audio_track_names, thumbnail_path
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+        ON CONFLICT(file_path) DO UPDATE SET
+            file_name = excluded.file_name,
+            app_name = excluded.app_name,
+            created_at_unix = excluded.created_at_unix,
+            mtime_secs = excluded.mtime_secs,
+            mtime_nanos = excluded.mtime_nanos,
+            duration_ms = excluded.duration_ms,
+            size_bytes = excluded.size_bytes,
+            width = excluded.width,
+            height = excluded.height,
+            fps = excluded.fps,
+            codec = excluded.codec,
+            audio_track_names = excluded.audio_track_names,
+            thumbnail_path = excluded.thumbnail_path
+        RETURNING id",
+        params![
+            p.file_path,
+            p.file_name,
+            p.app_name,
+            p.created_at_unix,
+            p.mtime_secs,
+            i64::from(p.mtime_nanos),
+            duration_ms,
+            size_bytes,
+            i64::from(p.width),
+            i64::from(p.height),
+            f64::from(p.fps),
+            p.codec,
+            audio_json,
+            p.thumbnail_path,
+        ],
+        |row| row.get(0),
+    )
+    .map_err(|err| sqlite_err("failed to upsert clip record", err))
+}
+
+/// Updates only the `thumbnail_path` column for an existing clip row.
+pub(crate) fn update_thumbnail_path(
+    conn: &Connection,
+    id: i64,
+    thumbnail_path: Option<&str>,
+) -> Result<(), RetraceError> {
+    conn.execute(
+        "UPDATE clips SET thumbnail_path = ?1 WHERE id = ?2",
+        params![thumbnail_path, id],
+    )
+    .map_err(|err| sqlite_err("failed to update clip thumbnail_path", err))?;
+    Ok(())
+}
+
+/// Loads lightweight metadata for all indexed clips to power fast incremental syncs.
+pub(crate) fn load_indexed_metas(conn: &Connection) -> Result<Vec<IndexedClipMeta>, RetraceError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, file_path, size_bytes, mtime_secs, mtime_nanos, thumbnail_path
+             FROM clips",
+        )
+        .map_err(|err| sqlite_err("failed to prepare indexed clip metadata query", err))?;
+
+    let rows = stmt
+        .query_map([], |row| {
+            let id: i64 = row.get(0)?;
+            let file_path: String = row.get(1)?;
+            let size_bytes_raw: i64 = row.get(2)?;
+            let mtime_secs: i64 = row.get(3)?;
+            let mtime_nanos_raw: i64 = row.get(4)?;
+            let thumbnail_path: Option<String> = row.get(5)?;
+
+            let size_bytes = u64::try_from(size_bytes_raw).map_err(|err| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    2,
+                    rusqlite::types::Type::Integer,
+                    Box::new(err),
+                )
+            })?;
+            let mtime_nanos = u32::try_from(mtime_nanos_raw).map_err(|err| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    4,
+                    rusqlite::types::Type::Integer,
+                    Box::new(err),
+                )
+            })?;
+
+            Ok(IndexedClipMeta {
+                id,
+                file_path: PathBuf::from(file_path),
+                size_bytes,
+                mtime_secs,
+                mtime_nanos,
+                thumbnail_path: thumbnail_path.map(PathBuf::from),
+            })
+        })
+        .map_err(|err| sqlite_err("failed to query indexed clip metadata", err))?;
+
+    let mut metas = Vec::new();
+    for item in rows {
+        metas.push(item.map_err(|err| sqlite_err("failed to decode indexed clip row", err))?);
+    }
+    Ok(metas)
+}
+
+/// Fetches a single clip record by database `id`.
+pub(crate) fn get_clip_by_id(
+    conn: &Connection,
+    id: i64,
+) -> Result<Option<ClipRecord>, RetraceError> {
+    let sql = format!("SELECT {CLIP_SELECT_COLUMNS} FROM clips WHERE id = ?1");
+    conn.query_row(&sql, params![id], row_to_clip_record)
+        .optional()
+        .map_err(|err| sqlite_err("failed to fetch clip by id", err))
+}
+
+/// Fetches a single clip record by its canonical UTF-8 `file_path`.
+pub(crate) fn get_clip_by_path(
+    conn: &Connection,
+    file_path: &str,
+) -> Result<Option<ClipRecord>, RetraceError> {
+    let sql = format!("SELECT {CLIP_SELECT_COLUMNS} FROM clips WHERE file_path = ?1");
+    conn.query_row(&sql, params![file_path], row_to_clip_record)
+        .optional()
+        .map_err(|err| sqlite_err("failed to fetch clip by path", err))
+}
+
+/// Fetches `(file_path, thumbnail_path)` for a clip by `id`, used during deletion.
+pub(crate) fn get_paths_by_id(
+    conn: &Connection,
+    id: i64,
+) -> Result<Option<(PathBuf, Option<PathBuf>)>, RetraceError> {
+    conn.query_row(
+        "SELECT file_path, thumbnail_path FROM clips WHERE id = ?1",
+        params![id],
+        |row| {
+            let file_path: String = row.get(0)?;
+            let thumb_path: Option<String> = row.get(1)?;
+            Ok((PathBuf::from(file_path), thumb_path.map(PathBuf::from)))
+        },
+    )
+    .optional()
+    .map_err(|err| sqlite_err("failed to look up clip paths by id", err))
+}
+
+/// Deletes a clip row by `id`, returning `true` if a row was removed.
+pub(crate) fn delete_clip_row(conn: &Connection, id: i64) -> Result<bool, RetraceError> {
+    let affected = conn
+        .execute("DELETE FROM clips WHERE id = ?1", params![id])
+        .map_err(|err| sqlite_err("failed to delete clip row", err))?;
+    Ok(affected > 0)
+}
+
+/// Returns the total number of rows in `clips`.
+pub(crate) fn count_clips(conn: &Connection) -> Result<usize, RetraceError> {
+    let count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM clips", [], |row| row.get(0))
+        .map_err(|err| sqlite_err("failed to count indexed clips", err))?;
+    usize::try_from(count).map_err(|err| {
+        RetraceError::Gallery(format!("clip count '{count}' out of usize range: {err}"))
+    })
+}
+
+/// Returns distinct non-empty `app_name` values sorted case-insensitively.
+pub(crate) fn list_distinct_app_names(conn: &Connection) -> Result<Vec<String>, RetraceError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT DISTINCT app_name
+             FROM clips
+             WHERE TRIM(app_name) != ''
+             ORDER BY app_name COLLATE NOCASE ASC, app_name ASC",
+        )
+        .map_err(|err| sqlite_err("failed to prepare distinct app_name query", err))?;
+
+    let rows = stmt
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(|err| sqlite_err("failed to query distinct app names", err))?;
+
+    let mut names = Vec::new();
+    for item in rows {
+        names.push(item.map_err(|err| sqlite_err("failed to decode app_name row", err))?);
+    }
+    Ok(names)
+}
+
+/// Decodes a SQLite row selected with [`CLIP_SELECT_COLUMNS`] into a [`ClipRecord`].
+pub(crate) fn row_to_clip_record(row: &Row<'_>) -> rusqlite::Result<ClipRecord> {
+    let id: i64 = row.get(0)?;
+    let file_path: String = row.get(1)?;
+    let file_name: String = row.get(2)?;
+    let app_name: String = row.get(3)?;
+    let created_at_unix: i64 = row.get(4)?;
+    let duration_ms_raw: i64 = row.get(5)?;
+    let size_bytes_raw: i64 = row.get(6)?;
+    let width_raw: i64 = row.get(7)?;
+    let height_raw: i64 = row.get(8)?;
+    let fps_raw: f64 = row.get(9)?;
+    let codec: String = row.get(10)?;
+    let audio_json: String = row.get(11)?;
+    let thumbnail_path: Option<String> = row.get(12)?;
+
+    let duration_ms = u64::try_from(duration_ms_raw).map_err(|err| {
+        rusqlite::Error::FromSqlConversionFailure(5, rusqlite::types::Type::Integer, Box::new(err))
+    })?;
+    let size_bytes = u64::try_from(size_bytes_raw).map_err(|err| {
+        rusqlite::Error::FromSqlConversionFailure(6, rusqlite::types::Type::Integer, Box::new(err))
+    })?;
+    let width = u32::try_from(width_raw).map_err(|err| {
+        rusqlite::Error::FromSqlConversionFailure(7, rusqlite::types::Type::Integer, Box::new(err))
+    })?;
+    let height = u32::try_from(height_raw).map_err(|err| {
+        rusqlite::Error::FromSqlConversionFailure(8, rusqlite::types::Type::Integer, Box::new(err))
+    })?;
+    let audio_track_names: Vec<String> = serde_json::from_str(&audio_json).map_err(|err| {
+        rusqlite::Error::FromSqlConversionFailure(11, rusqlite::types::Type::Text, Box::new(err))
+    })?;
+
+    let fps_f32 = fps_raw as f32;
+    let fps = if fps_f32.is_finite() && fps_f32 >= 0.0 {
+        fps_f32
+    } else {
+        0.0
+    };
+
+    Ok(ClipRecord {
+        id,
+        file_path: PathBuf::from(file_path),
+        file_name,
+        app_name,
+        created_at_unix,
+        duration_ms,
+        size_bytes,
+        width,
+        height,
+        fps,
+        codec,
+        audio_track_names,
+        thumbnail_path: thumbnail_path.map(PathBuf::from),
+    })
+}

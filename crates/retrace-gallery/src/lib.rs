@@ -1,0 +1,191 @@
+//! Clip gallery directory scanner, SQLite metadata index, JPEG thumbnail cache,
+//! and search/filter engine for Retrace.
+//!
+//! [`GalleryStore`] persists clip metadata in a bundled SQLite database running in WAL mode so
+//! `retrace-engine` and `retrace-ui` can access the index concurrently without blocking gameplay.
+
+use std::path::{Path, PathBuf};
+
+use retrace_core::RetraceError;
+use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
+
+pub mod db;
+pub mod query;
+pub mod scanner;
+
+pub use query::{DEFAULT_QUERY_LIMIT, GalleryFilter};
+pub use scanner::{
+    DEFAULT_THUMBNAIL_MAX_WIDTH, SyncReport, is_supported_clip_path, parse_app_name_from_filename,
+    parse_timestamp_from_filename,
+};
+
+/// Indexed metadata for a single clip stored in the gallery SQLite database.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClipRecord {
+    /// SQLite primary key identifier.
+    pub id: i64,
+    /// Canonical filesystem path to the clip file.
+    pub file_path: PathBuf,
+    /// Base filename including extension (e.g. `2026-12-22_20-00-00_Valorant.mp4`).
+    pub file_name: String,
+    /// Associated application or game name.
+    pub app_name: String,
+    /// Clip creation timestamp in Unix seconds.
+    pub created_at_unix: i64,
+    /// Probed clip duration in milliseconds.
+    pub duration_ms: u64,
+    /// Clip file size on disk in bytes.
+    pub size_bytes: u64,
+    /// Probed video width in pixels.
+    pub width: u32,
+    /// Probed video height in pixels.
+    pub height: u32,
+    /// Probed nominal video frame rate in frames per second.
+    pub fps: f32,
+    /// Probed canonical video codec short name (e.g. `"h264"`, `"hevc"`, `"av1"`).
+    pub codec: String,
+    /// Probed audio track titles in container order.
+    pub audio_track_names: Vec<String>,
+    /// Path to the cached JPEG thumbnail, if one was extracted.
+    pub thumbnail_path: Option<PathBuf>,
+}
+
+/// Persistent SQLite-backed clip gallery index and thumbnail cache manager.
+pub struct GalleryStore {
+    conn: Connection,
+    db_path: PathBuf,
+    thumb_cache_dir: PathBuf,
+}
+
+impl GalleryStore {
+    /// Opens or creates a SQLite gallery database at `db_path` (in WAL mode) and ensures
+    /// `thumb_cache_dir` exists.
+    pub fn open(db_path: &Path, thumb_cache_dir: &Path) -> Result<Self, RetraceError> {
+        std::fs::create_dir_all(thumb_cache_dir)?;
+        let conn = db::open_and_init(db_path)?;
+
+        Ok(Self {
+            conn,
+            db_path: scanner::canonicalize_clean(db_path),
+            thumb_cache_dir: scanner::canonicalize_clean(thumb_cache_dir),
+        })
+    }
+
+    /// Synchronizes `clips_dir` into the SQLite index:
+    ///
+    /// - Indexes new `.mp4` and `.mkv` clips (case-insensitive).
+    /// - Ignores `*.retrace.tmp`, `*.tmp`, and unsupported files.
+    /// - Skips unchanged clips whose `(size_bytes, mtime)` have not changed.
+    /// - Re-indexes modified clips and repairs externally deleted cached thumbnails.
+    /// - Prunes DB entries under `clips_dir` whose files no longer exist on disk, deleting their
+    ///   orphaned cached thumbnail files.
+    pub fn sync_directory(&mut self, clips_dir: &Path) -> Result<SyncReport, RetraceError> {
+        scanner::sync_directory_impl(&mut self.conn, &self.thumb_cache_dir, clips_dir)
+    }
+
+    /// Probes, generates a cached JPEG thumbnail for, and registers (or updates) a single clip
+    /// at `path` with an explicit `app_name`.
+    ///
+    /// If `app_name` is blank, the application name is inferred from the filename.
+    pub fn register_clip(
+        &mut self,
+        path: &Path,
+        app_name: &str,
+    ) -> Result<ClipRecord, RetraceError> {
+        let meta = std::fs::metadata(path)?;
+        if !meta.is_file() {
+            return Err(RetraceError::InvalidArgument(format!(
+                "clip path '{}' is not a regular file",
+                path.display()
+            )));
+        }
+
+        let canon_path = scanner::canonicalize_clean(path);
+        let canon_path_str = scanner::path_to_utf8(&canon_path)?;
+        let prev_thumb = db::get_clip_by_path(&self.conn, &canon_path_str)?
+            .and_then(|record| record.thumbnail_path);
+
+        let params = scanner::probe_and_thumbnail(
+            &canon_path,
+            Some(app_name),
+            &self.thumb_cache_dir,
+            &meta,
+        )?;
+        let id = db::upsert_clip(&self.conn, &params)?;
+
+        if let Some(old_thumb) = prev_thumb
+            && params.thumbnail_path.as_deref() != old_thumb.to_str()
+        {
+            scanner::remove_cached_thumbnail_safely(&self.thumb_cache_dir, &old_thumb);
+        }
+
+        Ok(params.into_clip_record(id))
+    }
+
+    /// Queries indexed clips matching `filter`, ordered newest-first (`created_at_unix DESC, id DESC`).
+    pub fn query(&self, filter: &GalleryFilter) -> Result<Vec<ClipRecord>, RetraceError> {
+        query::query_clips(&self.conn, filter)
+    }
+
+    /// Fetches a single clip record by database `id`.
+    pub fn get_clip(&self, id: i64) -> Result<Option<ClipRecord>, RetraceError> {
+        db::get_clip_by_id(&self.conn, id)
+    }
+
+    /// Fetches a single clip record by filesystem `path`.
+    pub fn get_clip_by_path(&self, path: &Path) -> Result<Option<ClipRecord>, RetraceError> {
+        let canon_path = scanner::canonicalize_clean(path);
+        let canon_path_str = scanner::path_to_utf8(&canon_path)?;
+        db::get_clip_by_path(&self.conn, &canon_path_str)
+    }
+
+    /// Returns distinct sorted application names present in the gallery index (useful for UI
+    /// filter dropdowns).
+    pub fn list_app_names(&self) -> Result<Vec<String>, RetraceError> {
+        db::list_distinct_app_names(&self.conn)
+    }
+
+    /// Removes the database row and cached thumbnail for `id`.
+    ///
+    /// When `delete_file` is `true`, also removes the underlying clip file from disk, treating
+    /// [`std::io::ErrorKind::NotFound`] gracefully. If `id` does not exist in the database,
+    /// returns `Ok(())`.
+    pub fn delete_clip(&mut self, id: i64, delete_file: bool) -> Result<(), RetraceError> {
+        let Some((file_path, thumb_path)) = db::get_paths_by_id(&self.conn, id)? else {
+            return Ok(());
+        };
+
+        if delete_file {
+            scanner::remove_file_if_exists(&file_path)?;
+        }
+
+        db::delete_clip_row(&self.conn, id)?;
+
+        if let Some(thumb) = thumb_path {
+            scanner::remove_cached_thumbnail_safely(&self.thumb_cache_dir, &thumb);
+        }
+
+        Ok(())
+    }
+
+    /// Returns the total number of indexed clips in the gallery.
+    pub fn count(&self) -> Result<usize, RetraceError> {
+        db::count_clips(&self.conn)
+    }
+
+    /// Returns the active SQLite journal mode (typically `"wal"`).
+    pub fn journal_mode(&self) -> Result<String, RetraceError> {
+        db::journal_mode(&self.conn)
+    }
+
+    /// Returns the canonical path to the gallery SQLite database file.
+    pub fn db_path(&self) -> &Path {
+        &self.db_path
+    }
+
+    /// Returns the canonical path to the cached thumbnail directory.
+    pub fn thumb_cache_dir(&self) -> &Path {
+        &self.thumb_cache_dir
+    }
+}
