@@ -28,16 +28,17 @@ pub mod probe;
 pub use amf::{AMF_DEFERRED_FEATURE, AMF_RUNTIME_DLL, AmfStubEncoder};
 pub use factory::{
     EncoderFactory, EncoderInitParams, EncoderProvider, EncoderSelectionReport,
-    is_v1_implemented_backend, select_best_backend, select_best_backend_for_adapter,
+    filter_capabilities_for_adapter, is_v1_implemented_backend, select_best_backend,
+    select_best_backend_for_adapter,
 };
 pub use hmft::{
     MonotonicDtsTracker, clock_us_to_hns, compute_gop_frames, cqp_to_hmft_quality,
-    duration_us_to_hns, expected_nv12_bytes, extract_codec_extradata_from_packet, hns_to_clock_us,
-    hns_to_duration_us, pack_hmft_video_encode_qp,
+    duration_us_to_hns, expected_nv12_bytes, extract_codec_extradata_from_packet,
+    hmft_input_pool_size, hns_to_clock_us, hns_to_duration_us, pack_hmft_video_encode_qp,
 };
 pub use nvenc::{
     NvencConfigPlan, codec_to_nvenc_guid, codec_to_profile_guid, map_cqp_for_codec,
-    multipass_to_nvenc, preset_to_nvenc_guid, tuning_to_nvenc,
+    multipass_to_nvenc, nvenc_sync_drain_count, preset_to_nvenc_guid, tuning_to_nvenc,
 };
 pub use nvenc_ffi::{
     NVENCAPI_MAJOR_VERSION, NVENCAPI_MINOR_VERSION, NVENCAPI_VERSION, NvEncGuid,
@@ -56,4 +57,4 @@ pub use nvenc::NvencNativeEncoder;
 #[cfg(windows)]
 pub use nvenc_ffi::NvencApi;
 #[cfg(windows)]
-pub use probe::{probe_encoder_capabilities, probe_gpu_encoders};
+pub use probe::{probe_encoder_capabilities, probe_gpu_encoders, probe_gpu_encoders_with_adapters};

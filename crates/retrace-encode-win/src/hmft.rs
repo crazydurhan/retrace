@@ -110,6 +110,13 @@ pub const fn expected_nv12_bytes(width: u32, height: u32) -> usize {
     y_bytes.saturating_add(y_bytes / 2)
 }
 
+/// Computes the HMFT-owned D3D11 NV12 input texture ring count (`>= b_frames + 4`),
+/// isolating the asynchronous hardware MFT pipeline from capture's smaller texture pool.
+#[inline]
+pub const fn hmft_input_pool_size(effective_b_frames: u8) -> usize {
+    (effective_b_frames as usize) + 6
+}
+
 /// Packs a `(high, low)` pair of `u32` values into a `u64` attribute matching Media
 /// Foundation's `MFSetAttributeSize` / `MFSetAttributeRatio` convention.
 #[inline]
@@ -118,7 +125,12 @@ pub const fn pack_u32_pair(high: u32, low: u32) -> u64 {
 }
 
 /// Tracks submitted display timestamps and synthesizes strictly monotonic decoding
-/// timestamps (`dts_us <= pts_us`) across both non-reordered streams and B-frame reordering.
+/// timestamps (`dts_us <= pts_us`) across non-reordered streams, B-frame reordering,
+/// B-pyramid (`b_frames >= 3`), and variable-frame-rate (VFR) hitches.
+///
+/// Uses the standard FFmpeg/OBS index-shifted PTS queue (`dts_k = input_pts[k - R]`),
+/// pre-seeded backward on the first submitted frame by `R` steps of
+/// `nominal_frame_duration_us`, so arbitrary VFR hitches never violate `dts <= pts`.
 ///
 /// Used by both `MfHmftEncoder` (when vendor MFTs omit `MFSampleExtension_DecodeTimestamp`)
 /// and `NvencNativeEncoder` (since `NV_ENC_LOCK_BITSTREAM` reports only PTS).
@@ -126,7 +138,8 @@ pub const fn pack_u32_pair(high: u32, low: u32) -> u64 {
 pub struct MonotonicDtsTracker {
     reorder_frames: u8,
     nominal_frame_duration_us: u32,
-    input_pts_queue: VecDeque<ClockUs>,
+    dts_queue: VecDeque<ClockUs>,
+    seeded: bool,
     last_dts: Option<ClockUs>,
 }
 
@@ -137,14 +150,26 @@ impl MonotonicDtsTracker {
         Self {
             reorder_frames,
             nominal_frame_duration_us: nominal_frame_duration_us.max(1),
-            input_pts_queue: VecDeque::new(),
+            dts_queue: VecDeque::new(),
+            seeded: false,
             last_dts: None,
         }
     }
 
     /// Records the presentation timestamp of one newly submitted input frame.
+    ///
+    /// On the first frame when `reorder_frames > 0`, pre-seeds `reorder_frames` synthetic
+    /// pre-roll timestamps stepping backward from `pts_us` by `nominal_frame_duration_us`.
     pub fn record_input_pts(&mut self, pts_us: ClockUs) {
-        self.input_pts_queue.push_back(pts_us);
+        if !self.seeded && self.reorder_frames > 0 {
+            let step = i64::from(self.nominal_frame_duration_us);
+            for k in (1..=i64::from(self.reorder_frames)).rev() {
+                self.dts_queue
+                    .push_back(ClockUs(pts_us.0.saturating_sub(k.saturating_mul(step))));
+            }
+        }
+        self.seeded = true;
+        self.dts_queue.push_back(pts_us);
     }
 
     /// Produces the next strictly monotonic decoding timestamp for an output packet with
@@ -154,7 +179,9 @@ impl MonotonicDtsTracker {
         output_pts_us: ClockUs,
         vendor_dts_hint: Option<ClockUs>,
     ) -> ClockUs {
-        let queued_pts = self.input_pts_queue.pop_front();
+        // Always consume one queued entry per output packet so the FIFO stays aligned with
+        // decode order `k` even when vendor DTS hints are accepted.
+        let queued_dts = self.dts_queue.pop_front();
 
         // Accept a driver-supplied DTS hint only when it satisfies both monotonicity and
         // `dts <= pts`.
@@ -169,21 +196,17 @@ impl MonotonicDtsTracker {
         let mut candidate = if self.reorder_frames == 0 {
             output_pts_us
         } else {
-            let offset_us = i64::from(self.reorder_frames)
-                .saturating_mul(i64::from(self.nominal_frame_duration_us));
-            let base = queued_pts.unwrap_or_else(|| match self.last_dts {
+            let base = queued_dts.unwrap_or_else(|| match self.last_dts {
                 Some(prev) => ClockUs(
                     prev.0
-                        .saturating_add(i64::from(self.nominal_frame_duration_us))
-                        .saturating_add(offset_us),
+                        .saturating_add(i64::from(self.nominal_frame_duration_us)),
                 ),
                 None => output_pts_us,
             });
-            let shifted = ClockUs(base.0.saturating_sub(offset_us));
-            if shifted > output_pts_us {
+            if base > output_pts_us {
                 output_pts_us
             } else {
-                shifted
+                base
             }
         };
 
@@ -199,7 +222,8 @@ impl MonotonicDtsTracker {
 
     /// Resets queued timestamps (for example after stream flush).
     pub fn reset(&mut self) {
-        self.input_pts_queue.clear();
+        self.dts_queue.clear();
+        self.seeded = false;
         self.last_dts = None;
     }
 }
@@ -319,7 +343,11 @@ mod win_impl {
         NativeSurfaceKind, RateControl, RetraceError, VideoCodec, VideoEncoder, VideoFrame,
     };
     use windows::Win32::Foundation::{E_NOTIMPL, VARIANT_FALSE, VARIANT_TRUE};
-    use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Multithread, ID3D11Texture2D};
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, ID3D11Device,
+        ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
     use windows::Win32::Graphics::Dxgi::{
         DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, IDXGIAdapter1, IDXGIDevice,
     };
@@ -330,18 +358,19 @@ mod win_impl {
         CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize,
         CODECAPI_AVEncVideoEncodeQP, CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode,
         ICodecAPI, IMF2DBuffer, IMFActivate, IMFAttributes, IMFDXGIDeviceManager, IMFMediaBuffer,
-        IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFTransform, METransformDrainComplete,
-        METransformHaveOutput, METransformNeedInput, MF_E_NO_EVENTS_AVAILABLE, MF_E_NOTACCEPTING,
-        MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NO_WAIT,
-        MF_EVENT_FLAG_NONE, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
-        MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_MPEG2_PROFILE,
-        MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK,
-        MF_VERSION, MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer, MFCreateMediaType,
-        MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFSTARTUP_NOSOCKET,
-        MFSampleExtension_CleanPoint, MFSampleExtension_DecodeTimestamp, MFShutdown, MFStartup,
-        MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG, MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE,
-        MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_HARDWARE_VENDOR_ID_Attribute,
-        MFT_FRIENDLY_NAME_Attribute, MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+        IMFMediaEvent, IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFShutdown, IMFTransform,
+        MEError, METransformDrainComplete, METransformHaveOutput, METransformNeedInput,
+        MF_E_NO_EVENTS_AVAILABLE, MF_E_NOTACCEPTING, MF_E_TRANSFORM_NEED_MORE_INPUT,
+        MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NO_WAIT, MF_EVENT_FLAG_NONE, MF_MT_AVG_BITRATE,
+        MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
+        MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE,
+        MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION, MFCreateDXGIDeviceManager,
+        MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
+        MFMediaType_Video, MFSTARTUP_NOSOCKET, MFSampleExtension_CleanPoint,
+        MFSampleExtension_DecodeTimestamp, MFShutdown, MFStartup, MFT_CATEGORY_VIDEO_ENCODER,
+        MFT_ENUM_FLAG, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
+        MFT_ENUM_HARDWARE_VENDOR_ID_Attribute, MFT_FRIENDLY_NAME_Attribute,
+        MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
         MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_END_STREAMING,
         MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
         MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
@@ -350,7 +379,6 @@ mod win_impl {
         eAVEncCommonRateControlMode_CBR, eAVEncCommonRateControlMode_PeakConstrainedVBR,
         eAVEncCommonRateControlMode_Quality, eAVEncCommonRateControlMode_UnconstrainedVBR,
         eAVEncH264VProfile_High, eAVEncH264VProfile_Main, eAVEncH265VProfile_Main_420_8,
-        eAVEncH265VProfile_Main_420_10,
     };
     use windows::Win32::System::Com::CoTaskMemFree;
     use windows::Win32::System::Variant::{
@@ -362,7 +390,8 @@ mod win_impl {
     use crate::hmft::{
         MonotonicDtsTracker, clock_us_to_hns, compute_gop_frames, cqp_to_hmft_quality,
         duration_us_to_hns, expected_nv12_bytes, extract_codec_extradata_from_packet,
-        hns_to_clock_us, hns_to_duration_us, pack_hmft_video_encode_qp, pack_u32_pair,
+        hmft_input_pool_size, hns_to_clock_us, hns_to_duration_us, pack_hmft_video_encode_qp,
+        pack_u32_pair,
     };
     use crate::probe::{infer_vendor_from_mft_name, parse_hmft_vendor_id};
 
@@ -391,6 +420,31 @@ mod win_impl {
         }
     }
 
+    /// RAII lifecycle guard guaranteeing every activated HMFT releases worker threads and
+    /// hardware encoder sessions via `IMFShutdown::Shutdown()` + `IMFActivate::ShutdownObject()`
+    /// on both initialization failures and encoder teardown.
+    struct HmftShutdownGuard {
+        activate: IMFActivate,
+        transform: IMFTransform,
+        streaming_started: bool,
+    }
+
+    impl Drop for HmftShutdownGuard {
+        fn drop(&mut self) {
+            unsafe {
+                if self.streaming_started {
+                    let _ = self
+                        .transform
+                        .ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+                }
+                if let Ok(shutdown) = self.transform.cast::<IMFShutdown>() {
+                    let _ = shutdown.Shutdown();
+                }
+                let _ = self.activate.ShutdownObject();
+            }
+        }
+    }
+
     /// Safe RAII owner for the COM activation array returned by `MFTEnumEx`.
     pub(crate) struct EnumeratedMfts {
         activates: Vec<IMFActivate>,
@@ -406,9 +460,9 @@ mod win_impl {
                 guidMajorType: MFMediaType_Video,
                 guidSubtype: codec_to_mf_subtype(codec),
             };
-            let flags = MFT_ENUM_FLAG(
-                MFT_ENUM_FLAG_HARDWARE.0 | MFT_ENUM_FLAG_ASYNCMFT.0 | MFT_ENUM_FLAG_SORTANDFILTER.0,
-            );
+            // Strictly enumerate hardware MFTs only (`MFT_ENUM_FLAG_HARDWARE` already covers
+            // async GPU HMFTs; adding `MFT_ENUM_FLAG_ASYNCMFT` pulls in software CPU MFTs).
+            let flags = MFT_ENUM_FLAG(MFT_ENUM_FLAG_HARDWARE.0 | MFT_ENUM_FLAG_SORTANDFILTER.0);
 
             let mut raw_ptr: *mut Option<IMFActivate> = ptr::null_mut();
             let mut count: u32 = 0;
@@ -479,10 +533,21 @@ mod win_impl {
         RetraceError::Encoder(format!("{op} failed: {err}"))
     }
 
+    /// Maps a Media Foundation or D3D11 error while also checking `ID3D11Device::GetDeviceRemovedReason`
+    /// so TDR errors wrapped in `E_FAIL` / `MF_E_UNEXPECTED` reliably surface as [`RetraceError::DeviceLost`].
+    fn map_mf_err_with_device(device: &ID3D11Device, op: &str, err: WinError) -> RetraceError {
+        if unsafe { device.GetDeviceRemovedReason() }.is_err() {
+            return RetraceError::DeviceLost;
+        }
+        map_mf_err(op, err)
+    }
+
     /// Universal zero-copy Windows Media Foundation Hardware MFT video encoder.
     ///
     /// Supports NVIDIA, AMD, and Intel hardware encoder MFTs across H.264, HEVC, and AV1
-    /// via `IMFDXGIDeviceManager`, `IMFTransform`, and `ICodecAPI`.
+    /// via `IMFDXGIDeviceManager`, `IMFTransform`, and `ICodecAPI`, using an HMFT-owned
+    /// NV12 `ID3D11Texture2D` ring pool so async MFT buffering never races with capture's
+    /// texture pool.
     pub struct MfHmftEncoder {
         codec: VideoCodec,
         width: u32,
@@ -494,17 +559,24 @@ mod win_impl {
         min_output_buffer_size: u32,
         pending_keyframe: bool,
         pending_need_input_tokens: usize,
+        has_unflushed_frames: bool,
+        stream_drained: bool,
+        next_ring_slot: usize,
         extradata: CodecExtradata,
         dts_tracker: MonotonicDtsTracker,
+        // Drop order matters: event_gen/codec_api -> mft_guard (IMFShutdown + ShutdownObject)
+        // -> HMFT-owned NV12 input ring -> DXGI device manager -> D3D11 context/device -> MFShutdown.
         event_gen: Option<IMFMediaEventGenerator>,
         codec_api: Option<ICodecAPI>,
-        transform: IMFTransform,
+        mft_guard: HmftShutdownGuard,
+        input_ring: Vec<ID3D11Texture2D>,
         _dxgi_manager: IMFDXGIDeviceManager,
-        _device: ID3D11Device,
+        context: ID3D11DeviceContext,
+        device: ID3D11Device,
         _mf_guard: MfStartupGuard,
     }
 
-    // SAFETY: D3D11 multithread protection is enabled on `_device` during initialization, and
+    // SAFETY: D3D11 multithread protection is enabled on `device` during initialization, and
     // `VideoEncoder` methods require `&mut self`, serializing all COM calls to one thread at
     // a time.
     unsafe impl Send for MfHmftEncoder {}
@@ -518,6 +590,9 @@ mod win_impl {
             params: &EncoderInitParams,
         ) -> Result<Self, RetraceError> {
             params.validate()?;
+            if unsafe { device.GetDeviceRemovedReason() }.is_err() {
+                return Err(RetraceError::DeviceLost);
+            }
             let mf_guard = MfStartupGuard::new()?;
 
             // Enable D3D11 multithread protection so MF worker threads can share textures safely.
@@ -526,46 +601,22 @@ mod win_impl {
                     let _ = mt.SetMultithreadProtected(true);
                 }
             }
+            let context = unsafe {
+                device.GetImmediateContext().map_err(|e| {
+                    map_mf_err_with_device(&device, "ID3D11Device::GetImmediateContext", e)
+                })?
+            };
 
             let device_vendor = query_d3d11_device_vendor(&device);
             let mfts = EnumeratedMfts::enumerate_hardware_encoders(cfg.codec)?;
-            let activate =
-                select_matching_activate(mfts.as_slice(), device_vendor).ok_or_else(|| {
-                    RetraceError::Unsupported(format!(
-                        "no hardware Media Foundation encoder MFT found for {}",
-                        cfg.codec
-                    ))
-                })?;
-
-            let transform: IMFTransform = unsafe {
-                activate
-                    .ActivateObject()
-                    .map_err(|e| map_mf_err("IMFActivate::ActivateObject(IMFTransform)", e))?
-            };
-
-            // Unlock asynchronous hardware MFTs (required by virtually all modern GPU HMFTs).
-            let event_gen = unlock_async_mft(&transform)?;
-
-            // Create and attach IMFDXGIDeviceManager for zero-copy D3D11 texture input.
-            let mut reset_token = 0u32;
-            let mut manager_opt: Option<IMFDXGIDeviceManager> = None;
-            unsafe {
-                MFCreateDXGIDeviceManager(&mut reset_token, &mut manager_opt)
-                    .map_err(|e| map_mf_err("MFCreateDXGIDeviceManager", e))?;
-            }
-            let dxgi_manager = manager_opt.ok_or_else(|| {
-                RetraceError::Encoder("MFCreateDXGIDeviceManager returned null".into())
-            })?;
-            unsafe {
-                dxgi_manager
-                    .ResetDevice(&device, reset_token)
-                    .map_err(|e| map_mf_err("IMFDXGIDeviceManager::ResetDevice", e))?;
-                transform
-                    .ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, dxgi_manager.as_raw() as usize)
-                    .map_err(|e| map_mf_err("IMFTransform::ProcessMessage(SET_D3D_MANAGER)", e))?;
+            let candidates = ordered_matching_activates(mfts.as_slice(), device_vendor);
+            if candidates.is_empty() {
+                return Err(RetraceError::Unsupported(format!(
+                    "no hardware Media Foundation encoder MFT found for {} matching {device_vendor:?}",
+                    cfg.codec
+                )));
             }
 
-            let (input_stream_id, output_stream_id) = resolve_stream_ids(&transform)?;
             let effective_b_frames = if cfg.hmft.low_latency {
                 0
             } else {
@@ -574,61 +625,53 @@ mod win_impl {
             let gop_frames =
                 compute_gop_frames(params.fps_num, params.fps_den, cfg.keyframe_interval_secs);
 
-            // Configure ICodecAPI properties before setting output/input media types.
-            let codec_api: Option<ICodecAPI> = transform.cast().ok();
-            if let Some(ref api) = codec_api {
-                configure_codec_api(api, cfg, gop_frames, effective_b_frames);
+            let mut last_err: Option<RetraceError> = None;
+            let mut initialized: Option<InitializedHmft> = None;
+
+            for activate in candidates {
+                match init_hmft_candidate(
+                    activate,
+                    &device,
+                    cfg,
+                    params,
+                    effective_b_frames,
+                    gop_frames,
+                ) {
+                    Ok(ok) => {
+                        initialized = Some(ok);
+                        break;
+                    }
+                    Err(RetraceError::DeviceLost) => return Err(RetraceError::DeviceLost),
+                    Err(err) => {
+                        tracing::debug!(%err, codec = %cfg.codec, "HMFT candidate initialization failed; trying next");
+                        last_err = Some(err);
+                    }
+                }
             }
 
-            // Media Foundation video encoders require setting output type BEFORE input type.
-            let out_type = build_output_media_type(cfg, params)?;
-            unsafe {
-                transform
-                    .SetOutputType(output_stream_id, &out_type, 0)
-                    .map_err(|e| map_mf_err("IMFTransform::SetOutputType", e))?;
-            }
-
-            let in_type = build_input_media_type(params)?;
-            unsafe {
-                transform
-                    .SetInputType(input_stream_id, &in_type, 0)
-                    .map_err(|e| map_mf_err("IMFTransform::SetInputType", e))?;
-            }
-
-            // Re-apply ICodecAPI settings after media types in case driver resets defaults.
-            if let Some(ref api) = codec_api {
-                configure_codec_api(api, cfg, gop_frames, effective_b_frames);
-            }
-
-            let out_info = unsafe {
-                transform
-                    .GetOutputStreamInfo(output_stream_id)
-                    .map_err(|e| map_mf_err("IMFTransform::GetOutputStreamInfo", e))?
+            let init = match initialized {
+                Some(ok) => ok,
+                None => {
+                    return Err(last_err.unwrap_or_else(|| {
+                        RetraceError::Unsupported(format!(
+                            "no compatible hardware Media Foundation encoder MFT initialized for {}",
+                            cfg.codec
+                        ))
+                    }));
+                }
             };
-            let provides_mask = (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0
-                | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0) as u32;
-            let mft_provides_samples = (out_info.dwFlags & provides_mask) != 0;
-            let min_output_buffer_size = out_info.cbSize.max(64 * 1024);
 
-            unsafe {
-                transform
-                    .ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)
-                    .map_err(|e| map_mf_err("IMFTransform::ProcessMessage(BEGIN_STREAMING)", e))?;
-                transform
-                    .ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)
-                    .map_err(|e| map_mf_err("IMFTransform::ProcessMessage(START_OF_STREAM)", e))?;
+            // Allocate HMFT-owned NV12 texture ring (>= b_frames + 4) so async MFT buffering
+            // never races with capture's 3-slot NV12 texture pool.
+            let pool_size = hmft_input_pool_size(effective_b_frames);
+            let mut input_ring = Vec::with_capacity(pool_size);
+            for _ in 0..pool_size {
+                input_ring.push(create_hmft_nv12_texture(
+                    &device,
+                    params.width,
+                    params.height,
+                )?);
             }
-
-            let initial_header =
-                read_sequence_header_from_mft(&transform, output_stream_id).unwrap_or_default();
-            let extradata = CodecExtradata::new(
-                cfg.codec,
-                params.width,
-                params.height,
-                params.fps_num,
-                params.fps_den,
-                initial_header,
-            );
 
             let nominal_duration_us = params.nominal_frame_duration_us();
             Ok(Self {
@@ -636,25 +679,74 @@ mod win_impl {
                 width: params.width,
                 height: params.height,
                 nominal_duration_us,
-                input_stream_id,
-                output_stream_id,
-                mft_provides_samples,
-                min_output_buffer_size,
+                input_stream_id: init.input_stream_id,
+                output_stream_id: init.output_stream_id,
+                mft_provides_samples: init.mft_provides_samples,
+                min_output_buffer_size: init.min_output_buffer_size,
                 pending_keyframe: false,
                 pending_need_input_tokens: 0,
-                extradata,
+                has_unflushed_frames: false,
+                stream_drained: false,
+                next_ring_slot: 0,
+                extradata: init.extradata,
                 dts_tracker: MonotonicDtsTracker::new(effective_b_frames, nominal_duration_us),
-                event_gen,
-                codec_api,
-                transform,
-                _dxgi_manager: dxgi_manager,
-                _device: device,
+                event_gen: init.event_gen,
+                codec_api: init.codec_api,
+                mft_guard: init.mft_guard,
+                input_ring,
+                _dxgi_manager: init.dxgi_manager,
+                context,
+                device,
                 _mf_guard: mf_guard,
             })
         }
 
-        fn build_input_sample(&self, frame: &VideoFrame) -> Result<IMFSample, RetraceError> {
-            let buffer: IMFMediaBuffer = match &frame.surface {
+        #[inline]
+        fn transform(&self) -> &IMFTransform {
+            &self.mft_guard.transform
+        }
+
+        #[inline]
+        fn is_device_lost(&self) -> bool {
+            unsafe { self.device.GetDeviceRemovedReason() }.is_err()
+        }
+
+        #[inline]
+        fn map_err(&self, op: &str, err: WinError) -> RetraceError {
+            map_mf_err_with_device(&self.device, op, err)
+        }
+
+        fn check_event_health(
+            &self,
+            event: &IMFMediaEvent,
+            ev_type: u32,
+            op: &str,
+        ) -> Result<(), RetraceError> {
+            let ev_hr = unsafe {
+                event
+                    .GetStatus()
+                    .map_err(|e| self.map_err("IMFMediaEvent::GetStatus", e))?
+            };
+            if ev_hr.is_err() {
+                return Err(self.map_err(op, WinError::from(ev_hr)));
+            }
+            if ev_type == MEError.0 as u32 {
+                if self.is_device_lost() {
+                    return Err(RetraceError::DeviceLost);
+                }
+                return Err(RetraceError::Encoder(format!(
+                    "{op}: async HMFT signaled MEError (status 0x{:08x})",
+                    ev_hr.0 as u32
+                )));
+            }
+            Ok(())
+        }
+
+        fn build_input_sample(
+            &self,
+            frame: &VideoFrame,
+        ) -> Result<(IMFSample, bool), RetraceError> {
+            let (buffer, used_ring_slot): (IMFMediaBuffer, bool) = match &frame.surface {
                 FrameSurface::NativeHandle(handle) => {
                     if handle.kind() != NativeSurfaceKind::D3d11Texture2D {
                         return Err(RetraceError::InvalidArgument(format!(
@@ -669,27 +761,50 @@ mod win_impl {
                         ));
                     }
                     // SAFETY: `NativeSurfaceHandle` keeps the COM `ID3D11Texture2D` alive for
-                    // the duration of `frame`, and `MFCreateDXGISurfaceBuffer` AddRefs it.
-                    let texture = unsafe {
+                    // the duration of `frame`; we only borrow it for a GPU-side CopyResource
+                    // into our HMFT-owned NV12 ring texture.
+                    let src_tex = unsafe {
                         ID3D11Texture2D::from_raw_borrowed(&raw_ptr).ok_or_else(|| {
                             RetraceError::InvalidArgument(
                                 "failed to borrow ID3D11Texture2D from NativeSurfaceHandle".into(),
                             )
                         })?
                     };
-                    let unk: IUnknown = texture
+                    let mut desc = D3D11_TEXTURE2D_DESC::default();
+                    unsafe {
+                        src_tex.GetDesc(&mut desc);
+                    }
+                    if desc.Format != DXGI_FORMAT_NV12 {
+                        return Err(RetraceError::InvalidArgument(format!(
+                            "MfHmftEncoder expects DXGI_FORMAT_NV12 input texture, got format {}",
+                            desc.Format.0
+                        )));
+                    }
+                    if desc.Width != self.width || desc.Height != self.height {
+                        return Err(RetraceError::InvalidArgument(format!(
+                            "MfHmftEncoder input texture {}x{} does not match encoder {}x{}",
+                            desc.Width, desc.Height, self.width, self.height
+                        )));
+                    }
+
+                    let dst_tex = &self.input_ring[self.next_ring_slot];
+                    unsafe {
+                        self.context.CopyResource(dst_tex, src_tex);
+                    }
+
+                    let unk: IUnknown = dst_tex
                         .cast()
-                        .map_err(|e| map_mf_err("ID3D11Texture2D::cast::<IUnknown>", e))?;
+                        .map_err(|e| self.map_err("ID3D11Texture2D::cast::<IUnknown>", e))?;
                     let buf = unsafe {
                         MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, &unk, 0, false)
-                            .map_err(|e| map_mf_err("MFCreateDXGISurfaceBuffer", e))?
+                            .map_err(|e| self.map_err("MFCreateDXGISurfaceBuffer", e))?
                     };
                     if let Ok(buf2d) = buf.cast::<IMF2DBuffer>()
                         && let Ok(len) = unsafe { buf2d.GetContiguousLength() }
                     {
                         let _ = unsafe { buf.SetCurrentLength(len) };
                     }
-                    buf
+                    (buf, true)
                 }
                 FrameSurface::CpuNv12(bytes) => {
                     let expected = expected_nv12_bytes(self.width, self.height);
@@ -701,19 +816,19 @@ mod win_impl {
                     }
                     let buf = unsafe {
                         MFCreateMemoryBuffer(expected as u32)
-                            .map_err(|e| map_mf_err("MFCreateMemoryBuffer", e))?
+                            .map_err(|e| self.map_err("MFCreateMemoryBuffer", e))?
                     };
                     unsafe {
                         let mut dst: *mut u8 = ptr::null_mut();
                         buf.Lock(&mut dst, None, None)
-                            .map_err(|e| map_mf_err("IMFMediaBuffer::Lock", e))?;
+                            .map_err(|e| self.map_err("IMFMediaBuffer::Lock", e))?;
                         ptr::copy_nonoverlapping(bytes.as_ptr(), dst, expected);
                         let unlock_res = buf.Unlock();
-                        unlock_res.map_err(|e| map_mf_err("IMFMediaBuffer::Unlock", e))?;
+                        unlock_res.map_err(|e| self.map_err("IMFMediaBuffer::Unlock", e))?;
                         buf.SetCurrentLength(expected as u32)
-                            .map_err(|e| map_mf_err("IMFMediaBuffer::SetCurrentLength", e))?;
+                            .map_err(|e| self.map_err("IMFMediaBuffer::SetCurrentLength", e))?;
                     }
-                    buf
+                    (buf, false)
                 }
                 FrameSurface::Synthetic => {
                     return Err(RetraceError::InvalidArgument(
@@ -722,7 +837,8 @@ mod win_impl {
                 }
             };
 
-            let sample = unsafe { MFCreateSample().map_err(|e| map_mf_err("MFCreateSample", e))? };
+            let sample =
+                unsafe { MFCreateSample().map_err(|e| self.map_err("MFCreateSample", e))? };
             let duration_us = if frame.duration_us == 0 {
                 self.nominal_duration_us
             } else {
@@ -731,22 +847,23 @@ mod win_impl {
             unsafe {
                 sample
                     .AddBuffer(&buffer)
-                    .map_err(|e| map_mf_err("IMFSample::AddBuffer", e))?;
+                    .map_err(|e| self.map_err("IMFSample::AddBuffer", e))?;
                 sample
                     .SetSampleTime(clock_us_to_hns(frame.pts_us))
-                    .map_err(|e| map_mf_err("IMFSample::SetSampleTime", e))?;
+                    .map_err(|e| self.map_err("IMFSample::SetSampleTime", e))?;
                 sample
                     .SetSampleDuration(duration_us_to_hns(duration_us))
-                    .map_err(|e| map_mf_err("IMFSample::SetSampleDuration", e))?;
+                    .map_err(|e| self.map_err("IMFSample::SetSampleDuration", e))?;
             }
-            Ok(sample)
+            Ok((sample, used_ring_slot))
         }
 
-        fn apply_force_keyframe_if_needed(&mut self, force_keyframe: bool) {
+        /// Applies `CODECAPI_AVEncVideoForceKeyFrame` immediately prior to `ProcessInput`
+        /// without clearing `self.pending_keyframe` until `ProcessInput` succeeds.
+        fn apply_force_keyframe_property(&self, force_keyframe: bool) {
             if !(force_keyframe || self.pending_keyframe) {
                 return;
             }
-            self.pending_keyframe = false;
             if let Some(ref api) = self.codec_api {
                 let val = variant_u32(1);
                 if let Err(err) = unsafe { api.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &val) } {
@@ -761,15 +878,15 @@ mod win_impl {
                     None
                 } else {
                     let sample =
-                        unsafe { MFCreateSample().map_err(|e| map_mf_err("MFCreateSample", e))? };
+                        unsafe { MFCreateSample().map_err(|e| self.map_err("MFCreateSample", e))? };
                     let buf = unsafe {
                         MFCreateMemoryBuffer(self.min_output_buffer_size)
-                            .map_err(|e| map_mf_err("MFCreateMemoryBuffer(output)", e))?
+                            .map_err(|e| self.map_err("MFCreateMemoryBuffer(output)", e))?
                     };
                     unsafe {
                         sample
                             .AddBuffer(&buf)
-                            .map_err(|e| map_mf_err("IMFSample::AddBuffer(output)", e))?;
+                            .map_err(|e| self.map_err("IMFSample::AddBuffer(output)", e))?;
                     }
                     Some(sample)
                 };
@@ -782,7 +899,7 @@ mod win_impl {
                 }];
                 let mut status = 0u32;
 
-                let res = unsafe { self.transform.ProcessOutput(0, &mut out_buf, &mut status) };
+                let res = unsafe { self.transform().ProcessOutput(0, &mut out_buf, &mut status) };
 
                 // Always reclaim ManuallyDrop COM interfaces so neither success nor error leaks.
                 let sample_out = unsafe { ManuallyDrop::take(&mut out_buf[0].pSample) };
@@ -800,7 +917,7 @@ mod win_impl {
                         self.handle_stream_change()?;
                         continue;
                     }
-                    Err(e) => return Err(map_mf_err("IMFTransform::ProcessOutput", e)),
+                    Err(e) => return Err(self.map_err("IMFTransform::ProcessOutput", e)),
                 }
             }
             Err(RetraceError::Encoder(
@@ -810,16 +927,17 @@ mod win_impl {
 
         fn handle_stream_change(&mut self) -> Result<(), RetraceError> {
             let new_type = unsafe {
-                self.transform
+                self.transform()
                     .GetOutputAvailableType(self.output_stream_id, 0)
-                    .map_err(|e| map_mf_err("IMFTransform::GetOutputAvailableType", e))?
+                    .map_err(|e| self.map_err("IMFTransform::GetOutputAvailableType", e))?
             };
             unsafe {
-                self.transform
+                self.transform()
                     .SetOutputType(self.output_stream_id, &new_type, 0)
-                    .map_err(|e| map_mf_err("IMFTransform::SetOutputType(stream_change)", e))?;
+                    .map_err(|e| self.map_err("IMFTransform::SetOutputType(stream_change)", e))?;
             }
-            if let Ok(info) = unsafe { self.transform.GetOutputStreamInfo(self.output_stream_id) } {
+            if let Ok(info) = unsafe { self.transform().GetOutputStreamInfo(self.output_stream_id) }
+            {
                 let provides_mask = (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0
                     | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0)
                     as u32;
@@ -827,7 +945,7 @@ mod win_impl {
                 self.min_output_buffer_size = info.cbSize.max(64 * 1024);
             }
             if let Some(header) =
-                read_sequence_header_from_mft(&self.transform, self.output_stream_id)
+                read_sequence_header_from_mft(self.transform(), self.output_stream_id)
                 && !header.is_empty()
             {
                 self.extradata.header_bytes = Arc::from(header);
@@ -842,14 +960,14 @@ mod win_impl {
             let buffer = unsafe {
                 sample
                     .ConvertToContiguousBuffer()
-                    .map_err(|e| map_mf_err("IMFSample::ConvertToContiguousBuffer", e))?
+                    .map_err(|e| self.map_err("IMFSample::ConvertToContiguousBuffer", e))?
             };
             let bytes: Arc<[u8]> = unsafe {
                 let mut ptr_data: *mut u8 = ptr::null_mut();
                 let mut cur_len: u32 = 0;
                 buffer
                     .Lock(&mut ptr_data, None, Some(&mut cur_len))
-                    .map_err(|e| map_mf_err("IMFMediaBuffer::Lock(output)", e))?;
+                    .map_err(|e| self.map_err("IMFMediaBuffer::Lock(output)", e))?;
                 let slice_bytes = if cur_len == 0 || ptr_data.is_null() {
                     &[][..]
                 } else {
@@ -857,7 +975,7 @@ mod win_impl {
                 };
                 let owned: Arc<[u8]> = Arc::from(slice_bytes);
                 let unlock_res = buffer.Unlock();
-                unlock_res.map_err(|e| map_mf_err("IMFMediaBuffer::Unlock(output)", e))?;
+                unlock_res.map_err(|e| self.map_err("IMFMediaBuffer::Unlock(output)", e))?;
                 owned
             };
 
@@ -900,13 +1018,14 @@ mod win_impl {
                 let event = match unsafe { eg.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
                     Ok(ev) => ev,
                     Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => break,
-                    Err(e) => return Err(map_mf_err("IMFMediaEventGenerator::GetEvent", e)),
+                    Err(e) => return Err(self.map_err("IMFMediaEventGenerator::GetEvent", e)),
                 };
                 let ev_type = unsafe {
                     event
                         .GetType()
-                        .map_err(|e| map_mf_err("IMFMediaEvent::GetType", e))?
+                        .map_err(|e| self.map_err("IMFMediaEvent::GetType", e))?
                 };
+                self.check_event_health(&event, ev_type, "HMFT async output drain")?;
                 if ev_type == METransformHaveOutput.0 as u32 {
                     if let Some(pkt) = self.drain_one_output_sample()? {
                         packets.push(pkt);
@@ -944,28 +1063,39 @@ mod win_impl {
             frame: &VideoFrame,
             force_keyframe: bool,
         ) -> Result<Vec<EncodedVideoPacket>, RetraceError> {
-            let sample = self.build_input_sample(frame)?;
-            self.apply_force_keyframe_if_needed(force_keyframe);
-            self.dts_tracker.record_input_pts(frame.pts_us);
+            let (sample, used_ring_slot) = self.build_input_sample(frame)?;
+
+            if self.stream_drained {
+                unsafe {
+                    self.transform()
+                        .ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)
+                        .map_err(|e| {
+                            self.map_err("IMFTransform::ProcessMessage(START_OF_STREAM)", e)
+                        })?;
+                }
+                self.stream_drained = false;
+            }
 
             let mut packets = Vec::new();
 
             if let Some(eg) = self.event_gen.clone() {
                 // Async MFT protocol: consume a cached METransformNeedInput token if we already
                 // received one during an earlier drain; otherwise pump events until one arrives,
-                // draining any METransformHaveOutput first so the driver cannot stall.
+                // draining any METransformHaveOutput first and checking MEError/GetStatus so
+                // DeviceLost/TDR never blocks indefinitely.
                 let mut pumps = 0usize;
                 while self.pending_need_input_tokens == 0 && pumps < MAX_ASYNC_EVENT_PUMPS {
                     pumps += 1;
                     let event = unsafe {
                         eg.GetEvent(MF_EVENT_FLAG_NONE)
-                            .map_err(|e| map_mf_err("IMFMediaEventGenerator::GetEvent", e))?
+                            .map_err(|e| self.map_err("IMFMediaEventGenerator::GetEvent", e))?
                     };
                     let ev_type = unsafe {
                         event
                             .GetType()
-                            .map_err(|e| map_mf_err("IMFMediaEvent::GetType", e))?
+                            .map_err(|e| self.map_err("IMFMediaEvent::GetType", e))?
                     };
+                    self.check_event_health(&event, ev_type, "HMFT async encode wait")?;
                     if ev_type == METransformNeedInput.0 as u32 {
                         self.pending_need_input_tokens =
                             self.pending_need_input_tokens.saturating_add(1);
@@ -976,21 +1106,33 @@ mod win_impl {
                     }
                 }
                 if self.pending_need_input_tokens == 0 {
+                    if self.is_device_lost() {
+                        return Err(RetraceError::DeviceLost);
+                    }
                     return Err(RetraceError::Encoder(
                         "async HMFT did not signal METransformNeedInput within event budget".into(),
                     ));
                 }
                 self.pending_need_input_tokens -= 1;
+                self.apply_force_keyframe_property(force_keyframe);
                 unsafe {
-                    self.transform
+                    self.transform()
                         .ProcessInput(self.input_stream_id, &sample, 0)
-                        .map_err(|e| map_mf_err("IMFTransform::ProcessInput", e))?;
+                        .map_err(|e| self.map_err("IMFTransform::ProcessInput", e))?;
+                }
+                // Mutate stream state only AFTER ProcessInput succeeds.
+                self.pending_keyframe = false;
+                self.has_unflushed_frames = true;
+                self.dts_tracker.record_input_pts(frame.pts_us);
+                if used_ring_slot {
+                    self.next_ring_slot = (self.next_ring_slot + 1) % self.input_ring.len();
                 }
                 self.drain_async_available_outputs(&mut packets)?;
             } else {
                 // Synchronous MFT protocol.
+                self.apply_force_keyframe_property(force_keyframe);
                 let input_res = unsafe {
-                    self.transform
+                    self.transform()
                         .ProcessInput(self.input_stream_id, &sample, 0)
                 };
                 match input_res {
@@ -999,15 +1141,24 @@ mod win_impl {
                         while let Some(pkt) = self.drain_one_output_sample()? {
                             packets.push(pkt);
                         }
+                        self.apply_force_keyframe_property(force_keyframe);
                         unsafe {
-                            self.transform
+                            self.transform()
                                 .ProcessInput(self.input_stream_id, &sample, 0)
                                 .map_err(|e2| {
-                                    map_mf_err("IMFTransform::ProcessInput(retry)", e2)
+                                    self.map_err("IMFTransform::ProcessInput(retry)", e2)
                                 })?;
                         }
                     }
-                    Err(e) => return Err(map_mf_err("IMFTransform::ProcessInput", e)),
+                    Err(e) => return Err(self.map_err("IMFTransform::ProcessInput", e)),
+                }
+
+                // Mutate stream state only AFTER ProcessInput succeeds.
+                self.pending_keyframe = false;
+                self.has_unflushed_frames = true;
+                self.dts_tracker.record_input_pts(frame.pts_us);
+                if used_ring_slot {
+                    self.next_ring_slot = (self.next_ring_slot + 1) % self.input_ring.len();
                 }
 
                 while let Some(pkt) = self.drain_one_output_sample()? {
@@ -1019,13 +1170,20 @@ mod win_impl {
         }
 
         fn flush(&mut self) -> Result<Vec<EncodedVideoPacket>, RetraceError> {
+            // Idempotent flush: never block on MFT_MESSAGE_COMMAND_DRAIN when no frames were
+            // submitted since initialization or the previous flush.
+            if !self.has_unflushed_frames {
+                self.dts_tracker.reset();
+                return Ok(Vec::new());
+            }
+
             unsafe {
                 let _ = self
-                    .transform
+                    .transform()
                     .ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
-                self.transform
+                self.transform()
                     .ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0)
-                    .map_err(|e| map_mf_err("IMFTransform::ProcessMessage(DRAIN)", e))?;
+                    .map_err(|e| self.map_err("IMFTransform::ProcessMessage(DRAIN)", e))?;
             }
 
             let mut packets = Vec::new();
@@ -1035,14 +1193,15 @@ mod win_impl {
                         Ok(ev) => ev,
                         Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => break,
                         Err(e) => {
-                            return Err(map_mf_err("IMFMediaEventGenerator::GetEvent(drain)", e));
+                            return Err(self.map_err("IMFMediaEventGenerator::GetEvent(drain)", e));
                         }
                     };
                     let ev_type = unsafe {
                         event
                             .GetType()
-                            .map_err(|e| map_mf_err("IMFMediaEvent::GetType(drain)", e))?
+                            .map_err(|e| self.map_err("IMFMediaEvent::GetType(drain)", e))?
                     };
+                    self.check_event_health(&event, ev_type, "HMFT async flush drain")?;
                     if ev_type == METransformHaveOutput.0 as u32 {
                         if let Some(pkt) = self.drain_one_output_sample()? {
                             packets.push(pkt);
@@ -1058,19 +1217,193 @@ mod win_impl {
             }
 
             self.pending_need_input_tokens = 0;
+            self.has_unflushed_frames = false;
+            self.stream_drained = true;
             self.dts_tracker.reset();
             Ok(packets)
         }
     }
 
-    impl Drop for MfHmftEncoder {
-        fn drop(&mut self) {
-            unsafe {
-                let _ = self
-                    .transform
-                    .ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
-            }
+    struct InitializedHmft {
+        input_stream_id: u32,
+        output_stream_id: u32,
+        mft_provides_samples: bool,
+        min_output_buffer_size: u32,
+        extradata: CodecExtradata,
+        event_gen: Option<IMFMediaEventGenerator>,
+        codec_api: Option<ICodecAPI>,
+        mft_guard: HmftShutdownGuard,
+        dxgi_manager: IMFDXGIDeviceManager,
+    }
+
+    fn init_hmft_candidate(
+        activate: &IMFActivate,
+        device: &ID3D11Device,
+        cfg: &EncoderConfig,
+        params: &EncoderInitParams,
+        effective_b_frames: u8,
+        gop_frames: u32,
+    ) -> Result<InitializedHmft, RetraceError> {
+        let transform: IMFTransform = unsafe {
+            activate.ActivateObject().map_err(|e| {
+                map_mf_err_with_device(device, "IMFActivate::ActivateObject(IMFTransform)", e)
+            })?
+        };
+        // Wrap immediately in RAII shutdown guard so any error below calls
+        // IMFShutdown::Shutdown() and IMFActivate::ShutdownObject() before unwinding.
+        let mut mft_guard = HmftShutdownGuard {
+            activate: activate.clone(),
+            transform,
+            streaming_started: false,
+        };
+
+        let event_gen = unlock_async_mft(device, &mft_guard.transform)?;
+
+        let mut reset_token = 0u32;
+        let mut manager_opt: Option<IMFDXGIDeviceManager> = None;
+        unsafe {
+            MFCreateDXGIDeviceManager(&mut reset_token, &mut manager_opt)
+                .map_err(|e| map_mf_err_with_device(device, "MFCreateDXGIDeviceManager", e))?;
         }
+        let dxgi_manager = manager_opt.ok_or_else(|| {
+            RetraceError::Encoder("MFCreateDXGIDeviceManager returned null".into())
+        })?;
+        unsafe {
+            dxgi_manager.ResetDevice(device, reset_token).map_err(|e| {
+                map_mf_err_with_device(device, "IMFDXGIDeviceManager::ResetDevice", e)
+            })?;
+            mft_guard
+                .transform
+                .ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, dxgi_manager.as_raw() as usize)
+                .map_err(|e| {
+                    map_mf_err_with_device(
+                        device,
+                        "IMFTransform::ProcessMessage(SET_D3D_MANAGER)",
+                        e,
+                    )
+                })?;
+        }
+
+        let (input_stream_id, output_stream_id) = resolve_stream_ids(device, &mft_guard.transform)?;
+
+        // Configure ICodecAPI properties before setting output/input media types.
+        let codec_api: Option<ICodecAPI> = mft_guard.transform.cast().ok();
+        if let Some(ref api) = codec_api {
+            configure_codec_api(api, cfg, gop_frames, effective_b_frames);
+        }
+
+        // Media Foundation video encoders require setting output type BEFORE input type.
+        let out_type = build_output_media_type(cfg, params)?;
+        unsafe {
+            mft_guard
+                .transform
+                .SetOutputType(output_stream_id, &out_type, 0)
+                .map_err(|e| map_mf_err_with_device(device, "IMFTransform::SetOutputType", e))?;
+        }
+
+        let in_type = build_input_media_type(params)?;
+        unsafe {
+            mft_guard
+                .transform
+                .SetInputType(input_stream_id, &in_type, 0)
+                .map_err(|e| map_mf_err_with_device(device, "IMFTransform::SetInputType", e))?;
+        }
+
+        // Re-apply ICodecAPI settings after media types in case driver resets defaults.
+        if let Some(ref api) = codec_api {
+            configure_codec_api(api, cfg, gop_frames, effective_b_frames);
+        }
+
+        let out_info = unsafe {
+            mft_guard
+                .transform
+                .GetOutputStreamInfo(output_stream_id)
+                .map_err(|e| {
+                    map_mf_err_with_device(device, "IMFTransform::GetOutputStreamInfo", e)
+                })?
+        };
+        let provides_mask =
+            (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0) as u32;
+        let mft_provides_samples = (out_info.dwFlags & provides_mask) != 0;
+        let min_output_buffer_size = out_info.cbSize.max(64 * 1024);
+
+        unsafe {
+            mft_guard
+                .transform
+                .ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)
+                .map_err(|e| {
+                    map_mf_err_with_device(
+                        device,
+                        "IMFTransform::ProcessMessage(BEGIN_STREAMING)",
+                        e,
+                    )
+                })?;
+            mft_guard.streaming_started = true;
+            mft_guard
+                .transform
+                .ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)
+                .map_err(|e| {
+                    map_mf_err_with_device(
+                        device,
+                        "IMFTransform::ProcessMessage(START_OF_STREAM)",
+                        e,
+                    )
+                })?;
+        }
+
+        let initial_header = read_sequence_header_from_mft(&mft_guard.transform, output_stream_id)
+            .unwrap_or_default();
+        let extradata = CodecExtradata::new(
+            cfg.codec,
+            params.width,
+            params.height,
+            params.fps_num,
+            params.fps_den,
+            initial_header,
+        );
+
+        Ok(InitializedHmft {
+            input_stream_id,
+            output_stream_id,
+            mft_provides_samples,
+            min_output_buffer_size,
+            extradata,
+            event_gen,
+            codec_api,
+            mft_guard,
+            dxgi_manager,
+        })
+    }
+
+    fn create_hmft_nv12_texture(
+        device: &ID3D11Device,
+        width: u32,
+        height: u32,
+    ) -> Result<ID3D11Texture2D, RetraceError> {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: width,
+            Height: height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_NV12,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let mut tex: Option<ID3D11Texture2D> = None;
+        unsafe {
+            device
+                .CreateTexture2D(&desc, None, Some(&mut tex))
+                .map_err(|e| {
+                    map_mf_err_with_device(device, "CreateTexture2D(HMFT NV12 ring slot)", e)
+                })?;
+        }
+        tex.ok_or_else(|| RetraceError::Encoder("CreateTexture2D(HMFT NV12) returned null".into()))
     }
 
     fn query_d3d11_device_vendor(device: &ID3D11Device) -> GpuVendor {
@@ -1089,35 +1422,48 @@ mod win_impl {
         GpuVendor::from_pci_vendor_id(desc.VendorId)
     }
 
-    fn select_matching_activate(
+    fn activate_vendor(act: &IMFActivate) -> GpuVendor {
+        let Ok(attrs) = act.cast::<IMFAttributes>() else {
+            return GpuVendor::Unknown;
+        };
+        read_mf_string_attr(&attrs, &MFT_ENUM_HARDWARE_VENDOR_ID_Attribute)
+            .map(|s| parse_hmft_vendor_id(&s))
+            .filter(|&v| v != GpuVendor::Unknown)
+            .or_else(|| {
+                read_mf_string_attr(&attrs, &MFT_FRIENDLY_NAME_Attribute)
+                    .map(|s| infer_vendor_from_mft_name(&s))
+            })
+            .unwrap_or(GpuVendor::Unknown)
+    }
+
+    /// Returns HMFT activation candidates compatible with `device_vendor` in priority order.
+    ///
+    /// When `device_vendor` is known, strictly excludes HMFTs explicitly tagged for a
+    /// different GPU vendor (placing vendor-matched HMFTs first, followed only by untagged
+    /// generic HMFTs) so multi-GPU/Optimus systems never attempt to bind an NVIDIA HMFT to
+    /// an Intel iGPU device or vice versa.
+    fn ordered_matching_activates(
         activates: &[IMFActivate],
-        preferred_vendor: GpuVendor,
-    ) -> Option<&IMFActivate> {
-        if activates.is_empty() {
-            return None;
+        device_vendor: GpuVendor,
+    ) -> Vec<&IMFActivate> {
+        if device_vendor == GpuVendor::Unknown {
+            return activates.iter().collect();
         }
-        if preferred_vendor != GpuVendor::Unknown {
-            for act in activates {
-                if let Ok(attrs) = act.cast::<IMFAttributes>() {
-                    let vendor =
-                        read_mf_string_attr(&attrs, &MFT_ENUM_HARDWARE_VENDOR_ID_Attribute)
-                            .map(|s| parse_hmft_vendor_id(&s))
-                            .filter(|&v| v != GpuVendor::Unknown)
-                            .or_else(|| {
-                                read_mf_string_attr(&attrs, &MFT_FRIENDLY_NAME_Attribute)
-                                    .map(|s| infer_vendor_from_mft_name(&s))
-                            })
-                            .unwrap_or(GpuVendor::Unknown);
-                    if vendor == preferred_vendor {
-                        return Some(act);
-                    }
-                }
+        let mut exact = Vec::new();
+        let mut generic = Vec::new();
+        for act in activates {
+            match activate_vendor(act) {
+                v if v == device_vendor => exact.push(act),
+                GpuVendor::Unknown => generic.push(act),
+                _ => {}
             }
         }
-        activates.first()
+        exact.extend(generic);
+        exact
     }
 
     fn unlock_async_mft(
+        device: &ID3D11Device,
         transform: &IMFTransform,
     ) -> Result<Option<IMFMediaEventGenerator>, RetraceError> {
         let Ok(attrs) = (unsafe { transform.GetAttributes() }) else {
@@ -1131,22 +1477,33 @@ mod win_impl {
             attrs
                 .SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)
                 .map_err(|e| {
-                    map_mf_err("IMFAttributes::SetUINT32(MF_TRANSFORM_ASYNC_UNLOCK)", e)
+                    map_mf_err_with_device(
+                        device,
+                        "IMFAttributes::SetUINT32(MF_TRANSFORM_ASYNC_UNLOCK)",
+                        e,
+                    )
                 })?;
         }
-        let eg: IMFMediaEventGenerator = transform
-            .cast()
-            .map_err(|e| map_mf_err("IMFTransform::cast::<IMFMediaEventGenerator>", e))?;
+        let eg: IMFMediaEventGenerator = transform.cast().map_err(|e| {
+            map_mf_err_with_device(device, "IMFTransform::cast::<IMFMediaEventGenerator>", e)
+        })?;
         Ok(Some(eg))
     }
 
-    fn resolve_stream_ids(transform: &IMFTransform) -> Result<(u32, u32), RetraceError> {
+    fn resolve_stream_ids(
+        device: &ID3D11Device,
+        transform: &IMFTransform,
+    ) -> Result<(u32, u32), RetraceError> {
         let mut in_ids = [0u32; 1];
         let mut out_ids = [0u32; 1];
         match unsafe { transform.GetStreamIDs(&mut in_ids, &mut out_ids) } {
             Ok(()) => Ok((in_ids[0], out_ids[0])),
             Err(e) if e.code() == E_NOTIMPL => Ok((0, 0)),
-            Err(e) => Err(map_mf_err("IMFTransform::GetStreamIDs", e)),
+            Err(e) => Err(map_mf_err_with_device(
+                device,
+                "IMFTransform::GetStreamIDs",
+                e,
+            )),
         }
     }
 
@@ -1308,7 +1665,11 @@ mod win_impl {
                 Some(eAVEncH264VProfile_High.0 as u32)
             }
             (VideoCodec::Hevc, VideoProfile::Main10) => {
-                Some(eAVEncH265VProfile_Main_420_10.0 as u32)
+                tracing::warn!(
+                    "HMFT V1 encodes 8-bit NV12 surfaces (10-bit P010 is planned for V2); \
+                     downgrading HEVC profile Main10 to Main (4:2:0 8-bit)"
+                );
+                Some(eAVEncH265VProfile_Main_420_8.0 as u32)
             }
             (VideoCodec::Hevc, VideoProfile::Main | VideoProfile::High | VideoProfile::Auto) => {
                 Some(eAVEncH265VProfile_Main_420_8.0 as u32)
@@ -1430,5 +1791,53 @@ mod tests {
         let d1 = tracker.next_dts(ClockUs(100), None);
         assert_eq!(d0, ClockUs(100));
         assert!(d1 > d0);
+    }
+
+    #[test]
+    fn monotonic_dts_tracker_preserves_dts_le_pts_on_vfr_hitches_and_b_pyramid() {
+        // Hierarchical B-pyramid with R = 3 (display: I0 b1 B2 b3 P4 b5 B6 b7 P8)
+        // under severe VFR hitches (1ms bursts mixed with 500ms & 700ms stalls).
+        let input_pts = [
+            0i64, 1_000, 2_000, 502_000, // 500ms hitch before b3
+            503_000, 504_000, 1_204_000, // 700ms hitch before B6
+            1_205_000, 1_206_000,
+        ];
+        // Decode order for R = 3 B-pyramid: I0, P4, B2, b1, b3, P8, B6, b5, b7
+        let decode_indices = [0usize, 4, 2, 1, 3, 8, 6, 5, 7];
+
+        let mut tracker = MonotonicDtsTracker::new(3, 16_666);
+        for &pts in &input_pts {
+            tracker.record_input_pts(ClockUs(pts));
+        }
+
+        let mut prev_dts: Option<ClockUs> = None;
+        for idx in decode_indices {
+            let pts = ClockUs(input_pts[idx]);
+            let dts = tracker.next_dts(pts, None);
+            assert!(
+                dts <= pts,
+                "VFR B-pyramid invariant broken: dts ({dts}) > pts ({pts}) at display frame {idx}"
+            );
+            if let Some(prev) = prev_dts {
+                assert!(
+                    dts > prev,
+                    "DTS must remain strictly monotonic: prev={prev}, cur={dts}"
+                );
+            }
+            prev_dts = Some(dts);
+        }
+
+        // Verify reset() allows clean reuse across streams.
+        tracker.reset();
+        tracker.record_input_pts(ClockUs(10_000));
+        let d0 = tracker.next_dts(ClockUs(10_000), None);
+        assert!(d0 <= ClockUs(10_000));
+    }
+
+    #[test]
+    fn hmft_input_pool_size_always_exceeds_b_frames_plus_four() {
+        for bf in 0..=4u8 {
+            assert!(hmft_input_pool_size(bf) >= usize::from(bf) + 4);
+        }
     }
 }

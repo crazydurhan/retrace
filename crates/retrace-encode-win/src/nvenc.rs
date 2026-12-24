@@ -439,7 +439,7 @@ mod win_impl {
         NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS, NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER,
         NV_ENC_OUTPUT_PTR, NV_ENC_PIC_FLAG_EOS, NV_ENC_PIC_FLAG_FORCEIDR,
         NV_ENC_PIC_FLAG_OUTPUT_SPSPPS, NV_ENC_PIC_PARAMS, NV_ENC_PIC_PARAMS_VER,
-        NV_ENC_PIC_STRUCT_FRAME, NV_ENC_PIC_TYPE_I, NV_ENC_PIC_TYPE_IDR, NV_ENC_PRESET_CONFIG,
+        NV_ENC_PIC_STRUCT_FRAME, NV_ENC_PIC_TYPE_IDR, NV_ENC_PRESET_CONFIG,
         NV_ENC_PRESET_CONFIG_VER, NV_ENC_REGISTER_RESOURCE, NV_ENC_REGISTER_RESOURCE_VER,
         NV_ENC_REGISTERED_PTR, NV_ENC_SEQUENCE_PARAM_PAYLOAD, NV_ENC_SEQUENCE_PARAM_PAYLOAD_VER,
         NV_ENC_SUCCESS, NV_MAX_SEQ_HDR_LEN, NVENCAPI_VERSION, NvEncGuid, NvencApi,
@@ -468,7 +468,13 @@ mod win_impl {
             let mut handle: *mut c_void = ptr::null_mut();
             let status = unsafe { open_fn(&mut params, &mut handle) };
             if status != NV_ENC_SUCCESS || handle.is_null() {
-                return Err(api.status_err("nvEncOpenEncodeSessionEx", status, None));
+                return Err(map_nvenc_err_with_device(
+                    device,
+                    api,
+                    "nvEncOpenEncodeSessionEx",
+                    status,
+                    None,
+                ));
             }
             Ok(Self { api, handle })
         }
@@ -591,6 +597,10 @@ mod win_impl {
         ) -> Result<Self, RetraceError> {
             params.validate()?;
 
+            if unsafe { device.GetDeviceRemovedReason() }.is_err() {
+                return Err(RetraceError::DeviceLost);
+            }
+
             if let Ok(mt) = device.cast::<ID3D11Multithread>() {
                 unsafe {
                     let _ = mt.SetMultithreadProtected(true);
@@ -599,7 +609,7 @@ mod win_impl {
             let context = unsafe {
                 device
                     .GetImmediateContext()
-                    .map_err(|e| map_d3d_err("ID3D11Device::GetImmediateContext", e))?
+                    .map_err(|e| map_d3d_err(&device, "ID3D11Device::GetImmediateContext", e))?
             };
 
             let api = NvencApi::load()?;
@@ -607,7 +617,13 @@ mod win_impl {
 
             // Verify requested codec GUID is exposed by this NVIDIA GPU.
             let codec_guid = crate::nvenc::codec_to_nvenc_guid(cfg.codec);
-            let supported_guids = raw_session.query_supported_guids()?;
+            let supported_guids = raw_session.query_supported_guids().map_err(|err| {
+                if unsafe { device.GetDeviceRemovedReason() }.is_err() {
+                    RetraceError::DeviceLost
+                } else {
+                    err
+                }
+            })?;
             if !supported_guids.contains(&codec_guid) {
                 return Err(RetraceError::Unsupported(format!(
                     "NVIDIA NVENC hardware on this GPU does not support {}",
@@ -663,7 +679,9 @@ mod win_impl {
                 )
             };
             if st != NV_ENC_SUCCESS {
-                return Err(api.status_err(
+                return Err(map_nvenc_err_with_device(
+                    &device,
+                    &api,
                     "nvEncGetEncodePresetConfigEx",
                     st,
                     Some(raw_session.as_ptr()),
@@ -695,7 +713,9 @@ mod win_impl {
             })?;
             let st = unsafe { init_fn(raw_session.as_ptr(), &mut init_params) };
             if st != NV_ENC_SUCCESS {
-                return Err(api.status_err(
+                return Err(map_nvenc_err_with_device(
+                    &device,
+                    &api,
                     "nvEncInitializeEncoder",
                     st,
                     Some(raw_session.as_ptr()),
@@ -760,6 +780,10 @@ mod win_impl {
                 device,
                 api,
             })
+        }
+
+        fn map_nvenc_err(&self, op: &str, status: u32) -> RetraceError {
+            map_nvenc_err_with_device(&self.device, &self.api, op, status, Some(self.session))
         }
 
         fn upload_surface_into_slot(
@@ -835,7 +859,9 @@ mod win_impl {
                         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
                         self.context
                             .Map(staging, 0, D3D11_MAP_WRITE, 0, Some(&mut mapped))
-                            .map_err(|e| map_d3d_err("ID3D11DeviceContext::Map(staging)", e))?;
+                            .map_err(|e| {
+                                map_d3d_err(&self.device, "ID3D11DeviceContext::Map(staging)", e)
+                            })?;
                         let dst_base = mapped.pData.cast::<u8>();
                         let pitch = mapped.RowPitch as usize;
                         let width_usize = self.width as usize;
@@ -899,14 +925,11 @@ mod win_impl {
 
                 let unlock_status = unsafe { unlock_fn(self.session, bitstream) };
                 if unlock_status != NV_ENC_SUCCESS {
-                    Err(self.api.status_err(
-                        "nvEncUnlockBitstream",
-                        unlock_status,
-                        Some(self.session),
-                    ))
+                    Err(self.map_nvenc_err("nvEncUnlockBitstream", unlock_status))
                 } else {
-                    let is_keyframe = lock_params.picture_type == NV_ENC_PIC_TYPE_IDR
-                        || lock_params.picture_type == NV_ENC_PIC_TYPE_I;
+                    // Strictly mark IDR pictures as random-access keyframes (never non-IDR I
+                    // frames, which may reference pre-I frames in open GOPs), matching FFmpeg/OBS.
+                    let is_keyframe = lock_params.picture_type == NV_ENC_PIC_TYPE_IDR;
                     let pts_us = ClockUs(lock_params.output_time_stamp as i64);
                     let duration_us = if lock_params.output_duration == 0 {
                         self.nominal_duration_us
@@ -937,9 +960,7 @@ mod win_impl {
                     ))
                 }
             } else {
-                Err(self
-                    .api
-                    .status_err("nvEncLockBitstream", lock_status, Some(self.session)))
+                Err(self.map_nvenc_err("nvEncLockBitstream", lock_status))
             };
 
             // Always unmap input resource and return the ring slot even if lock/unlock failed.
@@ -1006,16 +1027,11 @@ mod win_impl {
             let map_status = unsafe { map_fn(self.session, &mut map_params) };
             if map_status != NV_ENC_SUCCESS || map_params.mapped_resource.is_null() {
                 self.free_slots.push_back(slot_idx);
-                return Err(self.api.status_err(
-                    "nvEncMapInputResource",
-                    map_status,
-                    Some(self.session),
-                ));
+                return Err(self.map_nvenc_err("nvEncMapInputResource", map_status));
             }
             let mapped_input = map_params.mapped_resource;
 
             let want_idr = force_keyframe || self.pending_keyframe;
-            self.pending_keyframe = false;
 
             let mut pic_params: NV_ENC_PIC_PARAMS = unsafe { zeroed() };
             pic_params.version = NV_ENC_PIC_PARAMS_VER;
@@ -1037,7 +1053,6 @@ mod win_impl {
                 pic_params.encode_pic_flags =
                     NV_ENC_PIC_FLAG_FORCEIDR | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS;
             }
-            self.frame_counter = self.frame_counter.wrapping_add(1);
 
             let encode_fn = self.api.fns.nv_enc_encode_picture.ok_or_else(|| {
                 if let Some(unmap_fn) = self.api.fns.nv_enc_unmap_input_resource {
@@ -1052,6 +1067,8 @@ mod win_impl {
             let status = unsafe { encode_fn(self.session, &mut pic_params) };
             match status {
                 NV_ENC_SUCCESS | NV_ENC_ERR_NEED_MORE_INPUT => {
+                    self.pending_keyframe = false;
+                    self.frame_counter = self.frame_counter.wrapping_add(1);
                     self.dts_tracker.record_input_pts(frame.pts_us);
                     self.pending_queue.push_back(PendingEncode {
                         slot_index: slot_idx,
@@ -1076,9 +1093,7 @@ mod win_impl {
                         }
                     }
                     self.free_slots.push_back(slot_idx);
-                    Err(self
-                        .api
-                        .status_err("nvEncEncodePicture", err_status, Some(self.session)))
+                    Err(self.map_nvenc_err("nvEncEncodePicture", err_status))
                 }
             }
         }
@@ -1098,9 +1113,7 @@ mod win_impl {
 
             let st = unsafe { encode_fn(self.session, &mut eos) };
             if st != NV_ENC_SUCCESS && st != NV_ENC_ERR_NEED_MORE_INPUT {
-                return Err(self
-                    .api
-                    .status_err("nvEncEncodePicture(EOS)", st, Some(self.session)));
+                return Err(self.map_nvenc_err("nvEncEncodePicture(EOS)", st));
             }
 
             let mut packets = Vec::with_capacity(self.pending_queue.len());
@@ -1114,7 +1127,20 @@ mod win_impl {
 
     impl Drop for NvencNativeEncoder {
         fn drop(&mut self) {
-            // 1. Unmap any in-flight mapped input resources.
+            // 1. Best-effort EOS flush before unmapping/destroying resources when frames are
+            // still buffered inside NVENC (B-frames / lookahead), matching OBS/NVIDIA guidance.
+            if !self.session.is_null()
+                && !self.pending_queue.is_empty()
+                && let Some(encode_fn) = self.api.fns.nv_enc_encode_picture
+            {
+                let mut eos: NV_ENC_PIC_PARAMS = unsafe { zeroed() };
+                eos.version = NV_ENC_PIC_PARAMS_VER;
+                eos.encode_pic_flags = NV_ENC_PIC_FLAG_EOS;
+                unsafe {
+                    let _ = encode_fn(self.session, &mut eos);
+                }
+            }
+            // 2. Unmap any in-flight mapped input resources.
             if let Some(unmap_fn) = self.api.fns.nv_enc_unmap_input_resource {
                 while let Some(pending) = self.pending_queue.pop_front() {
                     unsafe {
@@ -1122,9 +1148,9 @@ mod win_impl {
                     }
                 }
             }
-            // 2. Destroy bitstream buffers and unregister D3D11 textures.
+            // 3. Destroy bitstream buffers and unregister D3D11 textures.
             destroy_ring_slots(&self.api, self.session, &mut self.ring);
-            // 3. Destroy the NVENC session BEFORE dropping D3D11 device & nvEncodeAPI64.dll.
+            // 4. Destroy the NVENC session BEFORE dropping D3D11 device & nvEncodeAPI64.dll.
             if !self.session.is_null()
                 && let Some(destroy_fn) = self.api.fns.nv_enc_destroy_encoder
             {
@@ -1181,7 +1207,13 @@ mod win_impl {
 
         let st = unsafe { reg_fn(session, &mut reg_params) };
         if st != NV_ENC_SUCCESS || reg_params.registered_resource.is_null() {
-            return Err(api.status_err("nvEncRegisterResource", st, Some(session)));
+            return Err(map_nvenc_err_with_device(
+                device,
+                api,
+                "nvEncRegisterResource",
+                st,
+                Some(session),
+            ));
         }
         let registered = reg_params.registered_resource;
 
@@ -1203,7 +1235,13 @@ mod win_impl {
                     let _ = unreg(session, registered);
                 }
             }
-            return Err(api.status_err("nvEncCreateBitstreamBuffer", st, Some(session)));
+            return Err(map_nvenc_err_with_device(
+                device,
+                api,
+                "nvEncCreateBitstreamBuffer",
+                st,
+                Some(session),
+            ));
         }
 
         Ok(RingSlot {
@@ -1256,7 +1294,7 @@ mod win_impl {
         unsafe {
             device
                 .CreateTexture2D(&desc, None, Some(&mut tex))
-                .map_err(|e| map_d3d_err("CreateTexture2D(NV12 ring slot)", e))?;
+                .map_err(|e| map_d3d_err(device, "CreateTexture2D(NV12 ring slot)", e))?;
         }
         tex.ok_or_else(|| RetraceError::Encoder("CreateTexture2D(NV12) returned null".into()))
     }
@@ -1285,14 +1323,30 @@ mod win_impl {
         unsafe {
             device
                 .CreateTexture2D(&desc, None, Some(&mut tex))
-                .map_err(|e| map_d3d_err("CreateTexture2D(NV12 staging)", e))?;
+                .map_err(|e| map_d3d_err(device, "CreateTexture2D(NV12 staging)", e))?;
         }
         tex.ok_or_else(|| {
             RetraceError::Encoder("CreateTexture2D(NV12 staging) returned null".into())
         })
     }
 
-    fn map_d3d_err(op: &str, err: WinError) -> RetraceError {
+    fn map_nvenc_err_with_device(
+        device: &ID3D11Device,
+        api: &NvencApi,
+        op: &str,
+        status: u32,
+        session: Option<*mut c_void>,
+    ) -> RetraceError {
+        if unsafe { device.GetDeviceRemovedReason() }.is_err() {
+            return RetraceError::DeviceLost;
+        }
+        api.status_err(op, status, session)
+    }
+
+    fn map_d3d_err(device: &ID3D11Device, op: &str, err: WinError) -> RetraceError {
+        if unsafe { device.GetDeviceRemovedReason() }.is_err() {
+            return RetraceError::DeviceLost;
+        }
         let code = err.code();
         if code == DXGI_ERROR_DEVICE_REMOVED || code == DXGI_ERROR_DEVICE_RESET {
             return RetraceError::DeviceLost;
