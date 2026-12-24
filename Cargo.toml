@@ -8,6 +8,7 @@ members = [
     "crates/retrace-media",
     "crates/retrace-gallery",
     "crates/retrace-capture-win",
+    "crates/retrace-encode-win",
 ]
 
 [workspace.package]
