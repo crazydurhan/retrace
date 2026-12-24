@@ -21,7 +21,7 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16G16B16A16_FLOAT;
 use windows::Win32::Graphics::Dxgi::{
-    DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, IDXGIDevice,
+    DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, IDXGIDevice, IDXGIFactory1,
 };
 use windows::Win32::Graphics::Gdi::HMONITOR;
 use windows::Win32::System::WinRT::Direct3D11::{
@@ -29,12 +29,15 @@ use windows::Win32::System::WinRT::Direct3D11::{
 };
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
-use windows::core::{Interface, factory};
+use windows::core::{Error as WinError, Interface, factory};
 
 use crate::CaptureSessionConfig;
 use crate::dda::{EncodeDeviceTarget, create_capture_d3d11_device};
 use crate::hdr_tonemap::{HdrToneMapper, SCRGB_REFERENCE_WHITE_NITS};
-use crate::monitor::{qpc_now_us, query_sdr_white_level_nits, resolve_dxgi_output};
+use crate::monitor::{
+    map_d3d_err, qpc_now_us, query_monitor_is_hdr_fresh, query_monitor_is_hdr_with_factory,
+    query_sdr_white_level_nits, resolve_dxgi_output,
+};
 use crate::optimus::{
     AdapterTopology, OptimusBridge, TransferMode, enable_d3d11_multithread, wrap_d3d11_texture,
 };
@@ -54,6 +57,7 @@ pub struct WgcMonitorCapture {
     config: CaptureSessionConfig,
     encode_target: Option<EncodeDeviceTarget>,
     monitor: MonitorInfo,
+    dxgi_factory: IDXGIFactory1,
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     winrt_device: IDirect3DDevice,
@@ -90,7 +94,7 @@ impl WgcMonitorCapture {
         encode_target: Option<EncodeDeviceTarget>,
     ) -> Result<Self, RetraceError> {
         ensure_winrt_initialized()?;
-        let instance = Self::build_session(config, encode_target)?;
+        let instance = Self::build_session(config, encode_target, None)?;
         tracing::info!(
             monitor_id = %instance.monitor.id,
             monitor_name = %instance.monitor.name,
@@ -106,8 +110,9 @@ impl WgcMonitorCapture {
     fn build_session(
         config: CaptureSessionConfig,
         encode_target: Option<EncodeDeviceTarget>,
+        hdr_hint: Option<bool>,
     ) -> Result<Self, RetraceError> {
-        let resolved = resolve_dxgi_output(&config.target)?;
+        let mut resolved = resolve_dxgi_output(&config.target)?;
         let capture_luid = resolved.info.adapter_luid;
 
         let (device, context, bridge) = match &encode_target {
@@ -138,24 +143,24 @@ impl WgcMonitorCapture {
             }
         };
 
-        let dxgi_device: IDXGIDevice = device.cast().map_err(|e| {
-            RetraceError::Capture(format!("ID3D11Device::cast::<IDXGIDevice> failed: {e}"))
-        })?;
+        let dxgi_device: IDXGIDevice = device
+            .cast()
+            .map_err(|e| map_d3d_err("ID3D11Device::cast::<IDXGIDevice>", e))?;
         let inspectable = unsafe {
-            CreateDirect3D11DeviceFromDXGIDevice(&dxgi_device).map_err(|e| {
-                RetraceError::Capture(format!("CreateDirect3D11DeviceFromDXGIDevice failed: {e}"))
-            })?
+            CreateDirect3D11DeviceFromDXGIDevice(&dxgi_device)
+                .map_err(|e| map_d3d_err("CreateDirect3D11DeviceFromDXGIDevice", e))?
         };
-        let winrt_device: IDirect3DDevice = inspectable.cast().map_err(|e| {
-            RetraceError::Capture(format!("IInspectable::cast::<IDirect3DDevice> failed: {e}"))
-        })?;
+        let winrt_device: IDirect3DDevice = inspectable
+            .cast()
+            .map_err(|e| map_d3d_err("IInspectable::cast::<IDirect3DDevice>", e))?;
 
         let item = create_capture_item_for_monitor(resolved.hmonitor)?;
         let item_size = item
             .Size()
-            .map_err(|e| RetraceError::Capture(format!("GraphicsCaptureItem::Size failed: {e}")))?;
+            .map_err(|e| map_d3d_err("GraphicsCaptureItem::Size", e))?;
 
-        let is_hdr_active = resolved.info.is_hdr;
+        let is_hdr_active = hdr_hint.unwrap_or(resolved.info.is_hdr);
+        resolved.info.is_hdr = is_hdr_active;
         let pixel_format = if is_hdr_active {
             DirectXPixelFormat::R16G16B16A16Float
         } else {
@@ -168,22 +173,18 @@ impl WgcMonitorCapture {
             2,
             item_size,
         )
-        .map_err(|e| {
-            RetraceError::Capture(format!(
-                "Direct3D11CaptureFramePool::CreateFreeThreaded failed: {e}"
-            ))
-        })?;
+        .map_err(|e| map_d3d_err("Direct3D11CaptureFramePool::CreateFreeThreaded", e))?;
 
         let session = frame_pool
             .CreateCaptureSession(&item)
-            .map_err(|e| RetraceError::Capture(format!("CreateCaptureSession failed: {e}")))?;
+            .map_err(|e| map_d3d_err("CreateCaptureSession", e))?;
 
         // Best-effort border suppression on Windows 11 / 10 21H1+ (ignored on older builds).
         let _ = session.SetIsBorderRequired(false);
 
-        session.StartCapture().map_err(|e| {
-            RetraceError::Capture(format!("GraphicsCaptureSession::StartCapture failed: {e}"))
-        })?;
+        session
+            .StartCapture()
+            .map_err(|e| map_d3d_err("GraphicsCaptureSession::StartCapture", e))?;
 
         let in_width = (item_size.Width.max(2)) as u32;
         let in_height = (item_size.Height.max(2)) as u32;
@@ -215,6 +216,7 @@ impl WgcMonitorCapture {
             config,
             encode_target,
             monitor: resolved.info,
+            dxgi_factory: resolved.factory,
             device,
             context,
             winrt_device,
@@ -253,30 +255,48 @@ impl WgcMonitorCapture {
         })
     }
 
+    /// Checks whether the DXGI factory became stale (e.g. runtime HDR on/off toggle or
+    /// display topology change) and returns [`CaptureError::ModeOrHdrChanged`] when HDR
+    /// state flipped so the WGC frame pool is rebuilt with the matching pixel format.
+    fn check_hdr_or_topology_change(&mut self) -> Result<(), CaptureError> {
+        if unsafe { self.dxgi_factory.IsCurrent().as_bool() } {
+            return Ok(());
+        }
+
+        match query_monitor_is_hdr_with_factory(&self.monitor.id) {
+            Some((fresh_factory, Some(now_hdr))) => {
+                self.dxgi_factory = fresh_factory;
+                if now_hdr != self.is_hdr_active {
+                    return Err(CaptureError::ModeOrHdrChanged { now_hdr });
+                }
+                if self.is_hdr_active {
+                    self.sdr_white_level_nits = query_sdr_white_level_nits(&self.monitor.id);
+                }
+                Ok(())
+            }
+            Some((fresh_factory, None)) => {
+                self.dxgi_factory = fresh_factory;
+                Err(CaptureError::AccessLost)
+            }
+            None => Ok(()),
+        }
+    }
+
     /// Polls the WGC frame pool for the latest captured frame without blocking.
     pub fn try_acquire_frame(&mut self) -> Result<VideoFrame, CaptureError> {
+        self.check_hdr_or_topology_change()?;
+
         let frame = match self.frame_pool.TryGetNextFrame() {
             Ok(f) => f,
             // WinRT returns S_OK + null when no new frame has arrived yet.
             Err(err) if err.code() == S_OK => return Err(CaptureError::Timeout),
-            Err(err)
-                if err.code() == DXGI_ERROR_DEVICE_REMOVED
-                    || err.code() == DXGI_ERROR_DEVICE_RESET =>
-            {
-                return Err(CaptureError::DeviceRemoved);
-            }
-            Err(err) if err.code() == RO_E_CLOSED => return Err(CaptureError::AccessLost),
-            Err(err) => {
-                return Err(CaptureError::Transient(format!(
-                    "WGC TryGetNextFrame failed: {err}"
-                )));
-            }
+            Err(err) => return Err(classify_wgc_error("WGC TryGetNextFrame", err)),
         };
         let _frame_guard = FrameCloseGuard(&frame);
 
         let content_size = frame
             .ContentSize()
-            .map_err(|e| CaptureError::Transient(format!("WGC ContentSize failed: {e}")))?;
+            .map_err(|e| classify_wgc_error("WGC ContentSize", e))?;
 
         if content_size.Width != self.pool_size.Width
             || content_size.Height != self.pool_size.Height
@@ -284,29 +304,26 @@ impl WgcMonitorCapture {
             if content_size.Width > 0 && content_size.Height > 0 {
                 self.frame_pool
                     .Recreate(&self.winrt_device, self.pixel_format, 2, content_size)
-                    .map_err(|e| {
-                        CaptureError::Transient(format!("WGC frame pool Recreate failed: {e}"))
-                    })?;
+                    .map_err(|e| classify_wgc_error("WGC frame pool Recreate", e))?;
                 self.pool_size = content_size;
             }
-            return Err(CaptureError::ModeOrHdrChanged {
-                now_hdr: self.is_hdr_active,
-            });
+            let now_hdr =
+                query_monitor_is_hdr_fresh(&self.monitor.id).unwrap_or(self.is_hdr_active);
+            return Err(CaptureError::ModeOrHdrChanged { now_hdr });
         }
 
         let surface = frame
             .Surface()
-            .map_err(|e| CaptureError::Transient(format!("WGC frame.Surface failed: {e}")))?;
+            .map_err(|e| classify_wgc_error("WGC frame.Surface", e))?;
         let access: IDirect3DDxgiInterfaceAccess = surface.cast().map_err(|e| {
-            CaptureError::Transient(format!(
-                "WGC Surface cast to IDirect3DDxgiInterfaceAccess failed: {e}"
-            ))
+            classify_wgc_error("WGC Surface cast to IDirect3DDxgiInterfaceAccess", e)
         })?;
         let src_tex: ID3D11Texture2D = unsafe {
             access.GetInterface().map_err(|e| {
-                CaptureError::Transient(format!(
-                    "IDirect3DDxgiInterfaceAccess::GetInterface::<ID3D11Texture2D> failed: {e}"
-                ))
+                classify_wgc_error(
+                    "IDirect3DDxgiInterfaceAccess::GetInterface::<ID3D11Texture2D>",
+                    e,
+                )
             })?
         };
 
@@ -379,12 +396,9 @@ impl CaptureBackend for WgcMonitorCapture {
         let _ = self.session.Close();
         let _ = self.frame_pool.Close();
 
-        let mut rebuilt = Self::build_session(self.config.clone(), self.encode_target.clone())
-            .map_err(retrace_to_capture_error)?;
-        if let Some(now_hdr) = hdr_hint {
-            rebuilt.is_hdr_active = now_hdr;
-            rebuilt.monitor.is_hdr = now_hdr;
-        }
+        let rebuilt =
+            Self::build_session(self.config.clone(), self.encode_target.clone(), hdr_hint)
+                .map_err(retrace_to_capture_error)?;
         *self = rebuilt;
         Ok(())
     }
@@ -417,8 +431,10 @@ impl FrameSource for WgcMonitorCapture {
     }
 
     fn reconfigure(&mut self) -> Result<(), RetraceError> {
-        self.reinitialize(None)
-            .map_err(|e| RetraceError::Capture(e.to_string()))
+        self.reinitialize(None).map_err(|err| match err {
+            CaptureError::DeviceRemoved => RetraceError::DeviceLost,
+            other => RetraceError::Capture(other.to_string()),
+        })
     }
 
     fn is_hdr_active(&self) -> bool {
@@ -450,6 +466,17 @@ fn create_capture_item_for_monitor(
                 "IGraphicsCaptureItemInterop::CreateForMonitor failed: {e}"
             ))
         })
+    }
+}
+
+fn classify_wgc_error(op: &str, err: WinError) -> CaptureError {
+    let code = err.code();
+    if code == DXGI_ERROR_DEVICE_REMOVED || code == DXGI_ERROR_DEVICE_RESET {
+        CaptureError::DeviceRemoved
+    } else if code == RO_E_CLOSED {
+        CaptureError::AccessLost
+    } else {
+        CaptureError::Transient(format!("{op} failed: {err}"))
     }
 }
 

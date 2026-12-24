@@ -17,14 +17,15 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_COLOR_SPACE_TYPE,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, DXGI_ADAPTER_DESC1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_NOT_FOUND,
-    DXGI_OUTPUT_DESC, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput, IDXGIOutput6,
+    CreateDXGIFactory1, DXGI_ADAPTER_DESC1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_DEVICE_REMOVED,
+    DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_NOT_FOUND, DXGI_OUTPUT_DESC, IDXGIAdapter1, IDXGIFactory1,
+    IDXGIOutput, IDXGIOutput6,
 };
 use windows::Win32::Graphics::Gdi::{
     DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW, HMONITOR, MONITORINFO,
 };
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
-use windows::core::{Interface, PCWSTR};
+use windows::core::{Error as WinError, Interface, PCWSTR};
 
 use crate::hdr_tonemap::{SCRGB_REFERENCE_WHITE_NITS, sdr_white_level_nits_from_raw};
 
@@ -194,10 +195,78 @@ pub fn query_output_is_hdr(output: &IDXGIOutput) -> bool {
     is_hdr_color_space(desc1.ColorSpace)
 }
 
-/// Resolved DXGI adapter + output pair for initializing a single-monitor capture backend.
+/// Maps a Windows D3D11/DXGI error into [`RetraceError`], promoting
+/// `DXGI_ERROR_DEVICE_REMOVED` and `DXGI_ERROR_DEVICE_RESET` to [`RetraceError::DeviceLost`].
+pub(crate) fn map_d3d_err(op: &str, err: WinError) -> RetraceError {
+    let code = err.code();
+    if code == DXGI_ERROR_DEVICE_REMOVED || code == DXGI_ERROR_DEVICE_RESET {
+        RetraceError::DeviceLost
+    } else {
+        RetraceError::Capture(format!("{op} failed: {err}"))
+    }
+}
+
+/// Queries the live HDR status of `monitor_id` (e.g. `\\.\DISPLAY1`) using a freshly created
+/// `IDXGIFactory1` so stale `IDXGIOutput6` descriptors after a mode/HDR switch are avoided.
+pub fn query_monitor_is_hdr_fresh(monitor_id: &str) -> Option<bool> {
+    query_monitor_is_hdr_with_factory(monitor_id).and_then(|(_, is_hdr)| is_hdr)
+}
+
+/// Creates a fresh `IDXGIFactory1` and queries the live HDR status of `monitor_id`
+/// (e.g. `\\.\DISPLAY1`).
+///
+/// Returns `Some((factory, Some(is_hdr)))` when the monitor is attached, `Some((factory, None))`
+/// when the factory was created but the monitor is no longer attached, or `None` if DXGI
+/// factory creation failed.
+pub fn query_monitor_is_hdr_with_factory(
+    monitor_id: &str,
+) -> Option<(IDXGIFactory1, Option<bool>)> {
+    let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1().ok()? };
+    let mut adapter_idx = 0u32;
+    loop {
+        let adapter = match unsafe { factory.EnumAdapters1(adapter_idx) } {
+            Ok(a) => a,
+            Err(_) => break,
+        };
+        adapter_idx = adapter_idx.saturating_add(1);
+
+        let Ok(adapter_desc) = (unsafe { adapter.GetDesc1() }) else {
+            continue;
+        };
+        if is_software_adapter(&adapter_desc) {
+            continue;
+        }
+
+        let mut output_idx = 0u32;
+        loop {
+            let output = match unsafe { adapter.EnumOutputs(output_idx) } {
+                Ok(o) => o,
+                Err(_) => break,
+            };
+            output_idx = output_idx.saturating_add(1);
+
+            let Ok(desc) = (unsafe { output.GetDesc() }) else {
+                continue;
+            };
+            if !desc.AttachedToDesktop.as_bool() {
+                continue;
+            }
+            let device_name = utf16_z_to_string(&desc.DeviceName);
+            if device_name.eq_ignore_ascii_case(monitor_id) {
+                return Some((factory, Some(query_output_is_hdr(&output))));
+            }
+        }
+    }
+    Some((factory, None))
+}
+
+/// Resolved DXGI factory, adapter, and output bundle for initializing a single-monitor
+/// capture backend.
 pub struct ResolvedMonitorOutput {
     /// Canonical monitor metadata.
     pub info: MonitorInfo,
+    /// Fresh DXGI factory used to resolve the output (supports `IsCurrent()` staleness checks).
+    pub factory: IDXGIFactory1,
     /// Owning DXGI hardware adapter.
     pub adapter: IDXGIAdapter1,
     /// Target DXGI output interface.
@@ -271,6 +340,7 @@ pub fn resolve_dxgi_output(target: &CaptureTarget) -> Result<ResolvedMonitorOutp
 
             let candidate = ResolvedMonitorOutput {
                 info,
+                factory: factory.clone(),
                 adapter: adapter.clone(),
                 output,
                 hmonitor: desc.Monitor,

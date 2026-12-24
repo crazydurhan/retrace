@@ -28,7 +28,8 @@ use windows::core::{Error as WinError, Interface};
 use crate::CaptureSessionConfig;
 use crate::hdr_tonemap::{HdrToneMapper, SCRGB_REFERENCE_WHITE_NITS};
 use crate::monitor::{
-    qpc_now_us, query_output_is_hdr, query_sdr_white_level_nits, resolve_dxgi_output,
+    map_d3d_err, qpc_now_us, query_monitor_is_hdr_fresh, query_output_is_hdr,
+    query_sdr_white_level_nits, resolve_dxgi_output,
 };
 use crate::optimus::{
     AdapterTopology, OptimusBridge, TransferMode, enable_d3d11_multithread, wrap_d3d11_texture,
@@ -90,7 +91,7 @@ pub fn create_capture_d3d11_device(
                 Some(&mut achieved),
                 Some(&mut context),
             )
-            .map_err(|e| RetraceError::Capture(format!("D3D11CreateDevice failed: {e}")))?;
+            .map_err(|e| map_d3d_err("D3D11CreateDevice", e))?;
         }
     }
 
@@ -151,7 +152,7 @@ impl DxgiDda1Capture {
         config: CaptureSessionConfig,
         encode_target: Option<EncodeDeviceTarget>,
     ) -> Result<Self, RetraceError> {
-        let mut instance = Self::build_session(config, encode_target)?;
+        let mut instance = Self::build_session(config, encode_target, None)?;
         tracing::info!(
             monitor_id = %instance.monitor.id,
             monitor_name = %instance.monitor.name,
@@ -169,8 +170,9 @@ impl DxgiDda1Capture {
     fn build_session(
         config: CaptureSessionConfig,
         encode_target: Option<EncodeDeviceTarget>,
+        hdr_hint: Option<bool>,
     ) -> Result<Self, RetraceError> {
-        let resolved = resolve_dxgi_output(&config.target)?;
+        let mut resolved = resolve_dxgi_output(&config.target)?;
         let capture_luid = resolved.info.adapter_luid;
 
         let (device, context, bridge) = match &encode_target {
@@ -214,7 +216,8 @@ impl DxgiDda1Capture {
             out_height,
         )?;
 
-        let is_hdr_active = resolved.info.is_hdr;
+        let is_hdr_active = hdr_hint.unwrap_or(resolved.info.is_hdr);
+        resolved.info.is_hdr = is_hdr_active;
         let sdr_white_level_nits = if is_hdr_active {
             query_sdr_white_level_nits(&resolved.info.id)
         } else {
@@ -287,7 +290,12 @@ impl DxgiDda1Capture {
         };
 
         if let Err(err) = acquire_res {
-            return Err(classify_dxgi_error(&err, &self.output, self.is_hdr_active));
+            return Err(classify_dxgi_error(
+                &err,
+                &self.monitor.id,
+                &self.output,
+                self.is_hdr_active,
+            ));
         }
 
         // Guarantee ReleaseFrame() is invoked on every exit path from here on.
@@ -303,9 +311,7 @@ impl DxgiDda1Capture {
             CaptureError::Transient("AcquireNextFrame succeeded with null desktop resource".into())
         })?;
         let desktop_tex: ID3D11Texture2D = resource.cast().map_err(|e| {
-            CaptureError::Transient(format!(
-                "failed to cast IDXGIResource to ID3D11Texture2D: {e}"
-            ))
+            retrace_to_capture_error(map_d3d_err("cast IDXGIResource to ID3D11Texture2D", e))
         })?;
 
         let mut tex_desc = D3D11_TEXTURE2D_DESC::default();
@@ -382,19 +388,9 @@ impl CaptureBackend for DxgiDda1Capture {
         // so Windows does not reject the new session with DXGI_ERROR_NOT_CURRENTLY_AVAILABLE.
         self.duplication = None;
 
-        let mut rebuilt = Self::build_session(self.config.clone(), self.encode_target.clone())
-            .map_err(retrace_to_capture_error)?;
-        if let Some(now_hdr) = hdr_hint {
-            rebuilt.is_hdr_active = now_hdr;
-            rebuilt.monitor.is_hdr = now_hdr;
-            if now_hdr && rebuilt.tone_mapper.is_none() {
-                rebuilt.tone_mapper = Some(
-                    HdrToneMapper::new(rebuilt.device.clone(), rebuilt.context.clone())
-                        .map_err(retrace_to_capture_error)?,
-                );
-                rebuilt.sdr_white_level_nits = query_sdr_white_level_nits(&rebuilt.monitor.id);
-            }
-        }
+        let rebuilt =
+            Self::build_session(self.config.clone(), self.encode_target.clone(), hdr_hint)
+                .map_err(retrace_to_capture_error)?;
         *self = rebuilt;
         Ok(())
     }
@@ -428,8 +424,10 @@ impl FrameSource for DxgiDda1Capture {
     }
 
     fn reconfigure(&mut self) -> Result<(), RetraceError> {
-        self.reinitialize(None)
-            .map_err(|e| RetraceError::Capture(e.to_string()))
+        self.reinitialize(None).map_err(|err| match err {
+            CaptureError::DeviceRemoved => RetraceError::DeviceLost,
+            other => RetraceError::Capture(other.to_string()),
+        })
     }
 
     fn is_hdr_active(&self) -> bool {
@@ -446,6 +444,12 @@ fn create_output_duplication(
     if let Ok(output5) = output.cast::<IDXGIOutput5>() {
         match unsafe { output5.DuplicateOutput1(device, 0, &supported_formats) } {
             Ok(dupl) => return Ok(dupl),
+            Err(err)
+                if err.code() == DXGI_ERROR_DEVICE_REMOVED
+                    || err.code() == DXGI_ERROR_DEVICE_RESET =>
+            {
+                return Err(RetraceError::DeviceLost);
+            }
             Err(err) => {
                 tracing::warn!(
                     error = %err,
@@ -455,17 +459,22 @@ fn create_output_duplication(
         }
     }
 
-    let output1: IDXGIOutput1 = output.cast().map_err(|e| {
-        RetraceError::Capture(format!("IDXGIOutput::cast::<IDXGIOutput1> failed: {e}"))
-    })?;
+    let output1: IDXGIOutput1 = output
+        .cast()
+        .map_err(|e| map_d3d_err("IDXGIOutput::cast::<IDXGIOutput1>", e))?;
     unsafe {
-        output1.DuplicateOutput(device).map_err(|e| {
-            RetraceError::Capture(format!("IDXGIOutput1::DuplicateOutput failed: {e}"))
-        })
+        output1
+            .DuplicateOutput(device)
+            .map_err(|e| map_d3d_err("IDXGIOutput1::DuplicateOutput", e))
     }
 }
 
-fn classify_dxgi_error(err: &WinError, output: &IDXGIOutput, was_hdr: bool) -> CaptureError {
+fn classify_dxgi_error(
+    err: &WinError,
+    monitor_id: &str,
+    stale_output: &IDXGIOutput,
+    was_hdr: bool,
+) -> CaptureError {
     let code = err.code();
     if code == DXGI_ERROR_WAIT_TIMEOUT {
         return CaptureError::Timeout;
@@ -477,7 +486,10 @@ fn classify_dxgi_error(err: &WinError, output: &IDXGIOutput, was_hdr: bool) -> C
         || code == DXGI_ERROR_SESSION_DISCONNECTED
         || code == DXGI_ERROR_INVALID_CALL
     {
-        let now_hdr = query_output_is_hdr(output);
+        // Query HDR state through a freshly created IDXGIFactory1 because the cached
+        // `IDXGIOutput` descriptor becomes stale after a display mode or HDR toggle.
+        let now_hdr = query_monitor_is_hdr_fresh(monitor_id)
+            .unwrap_or_else(|| query_output_is_hdr(stale_output));
         if now_hdr != was_hdr {
             return CaptureError::ModeOrHdrChanged { now_hdr };
         }
