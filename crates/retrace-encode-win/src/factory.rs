@@ -378,6 +378,19 @@ fn caps_support_backend(
         .any(|c| c.backend == backend && c.codec == codec)
 }
 
+/// Filters probed [`EncoderCapability`] entries strictly to those belonging to
+/// `adapter_luid`, preventing multi-GPU / Optimus hybrid setups (e.g., Intel iGPU +
+/// NVIDIA dGPU) from attempting a backend exposed only on another adapter.
+pub fn filter_capabilities_for_adapter(
+    caps: &[EncoderCapability],
+    adapter_luid: u64,
+) -> Vec<EncoderCapability> {
+    caps.iter()
+        .filter(|cap| cap.adapter_luid == adapter_luid)
+        .cloned()
+        .collect()
+}
+
 #[cfg(windows)]
 mod win_provider {
     use retrace_config::EncoderConfig;
@@ -385,11 +398,11 @@ mod win_provider {
     use windows::Win32::Graphics::Direct3D11::ID3D11Device;
 
     use crate::amf::AmfStubEncoder;
-    use crate::factory::{EncoderInitParams, EncoderProvider};
+    use crate::factory::{EncoderInitParams, EncoderProvider, filter_capabilities_for_adapter};
     use crate::hmft::MfHmftEncoder;
     use crate::nvenc::NvencNativeEncoder;
     use crate::onevpl::OneVplStubEncoder;
-    use crate::probe::probe_encoder_capabilities;
+    use crate::probe::{probe_gpu_encoders, query_d3d11_device_luid};
 
     /// Concrete Windows [`EncoderProvider`] binding [`super::EncoderFactory`] to real hardware
     /// NVENC, Media Foundation HMFT, and V1.1 AMF/oneVPL stubs on an `ID3D11Device`.
@@ -407,9 +420,15 @@ mod win_provider {
             }
         }
 
-        /// Probes hardware encoder capabilities on the system and binds to `device`.
+        /// Probes hardware encoder capabilities on the system and scopes them strictly to the
+        /// DXGI adapter LUID backing `device` so hybrid-GPU / Optimus iGPU devices never
+        /// trigger spurious `NvencNative` attempts.
         pub fn with_probed_capabilities(device: ID3D11Device) -> Result<Self, RetraceError> {
-            let capabilities = probe_encoder_capabilities()?;
+            let all_caps = probe_gpu_encoders()?;
+            let capabilities = match query_d3d11_device_luid(&device) {
+                Some(luid) => filter_capabilities_for_adapter(&all_caps, luid),
+                None => all_caps,
+            };
             Ok(Self {
                 device,
                 capabilities,
@@ -511,6 +530,19 @@ mod tests {
         assert_eq!(
             select_best_backend_for_adapter(None, &caps, VideoCodec::Hevc, Some(2)),
             Some(EncoderBackendKind::NvencNative)
+        );
+
+        // Filtering strictly to adapter 1 (Intel iGPU) strips dGPU NVENC so an iGPU device
+        // never triggers a spurious NvencNative attempt or fallback.
+        let igpu_caps = filter_capabilities_for_adapter(&caps, 1);
+        assert_eq!(igpu_caps.len(), 1);
+        assert_eq!(
+            igpu_caps[0].backend,
+            EncoderBackendKind::MediaFoundationHmft
+        );
+        assert_eq!(
+            select_best_backend(None, &igpu_caps, VideoCodec::Hevc),
+            Some(EncoderBackendKind::MediaFoundationHmft)
         );
     }
 }

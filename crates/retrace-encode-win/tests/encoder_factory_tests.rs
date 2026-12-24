@@ -608,3 +608,99 @@ fn monotonic_dts_tracker_and_hmft_and_probe_helpers_are_exact() {
         Vec::<u64>::new()
     );
 }
+
+#[test]
+fn dts_tracker_handles_vfr_hitches_b_pyramid_and_duplicate_pts_with_bframes() {
+    // Severe VFR hitches (500ms + 300ms) + 1ms micro-frames with B-pyramid (R = 3)
+    let pts_stream = [
+        10_000i64, 11_000, 12_000, 512_000, 513_000, 514_000, 814_000, 815_000, 816_000,
+    ];
+    let b_pyramid_decode = [0usize, 4, 2, 1, 3, 8, 6, 5, 7];
+
+    let mut tracker = MonotonicDtsTracker::new(3, 16_666);
+    for &p in &pts_stream {
+        tracker.record_input_pts(ClockUs(p));
+    }
+    let mut prev: Option<ClockUs> = None;
+    for idx in b_pyramid_decode {
+        let pts = ClockUs(pts_stream[idx]);
+        let dts = tracker.next_dts(pts, None);
+        assert!(dts <= pts, "dts ({dts}) must be <= pts ({pts})");
+        if let Some(p) = prev {
+            assert!(dts > p, "dts must strictly increase: {p} -> {dts}");
+        }
+        prev = Some(dts);
+    }
+
+    // Duplicate PTS within a B-frame stream (R = 2) still produces strictly monotonic DTS
+    // with dts <= pts on every non-degenerate frame.
+    let mut dup_tracker = MonotonicDtsTracker::new(2, 16_666);
+    let dup_pts = [0i64, 16_666, 16_666, 33_333, 50_000];
+    for &p in &dup_pts {
+        dup_tracker.record_input_pts(ClockUs(p));
+    }
+    let dup_decode = [0usize, 3, 1, 2, 4];
+    let mut prev_dup: Option<ClockUs> = None;
+    for idx in dup_decode {
+        let pts = ClockUs(dup_pts[idx]);
+        let dts = dup_tracker.next_dts(pts, None);
+        assert!(dts <= pts, "dup stream: dts ({dts}) must be <= pts ({pts})");
+        if let Some(p) = prev_dup {
+            assert!(dts > p, "dup stream: dts must strictly increase");
+        }
+        prev_dup = Some(dts);
+    }
+}
+
+#[test]
+fn optimus_igpu_luid_filtering_avoids_spurious_nvenc_fallback() {
+    use retrace_encode_win::filter_capabilities_for_adapter;
+
+    let all_caps = vec![
+        EncoderCapability {
+            adapter_luid: 100, // Intel iGPU
+            backend: EncoderBackendKind::MediaFoundationHmft,
+            codec: VideoCodec::H264,
+            max_width: 4096,
+            max_height: 2160,
+            supports_b_frames: true,
+            supports_lookahead: false,
+        },
+        EncoderCapability {
+            adapter_luid: 200, // NVIDIA dGPU
+            backend: EncoderBackendKind::NvencNative,
+            codec: VideoCodec::H264,
+            max_width: 8192,
+            max_height: 8192,
+            supports_b_frames: true,
+            supports_lookahead: true,
+        },
+    ];
+
+    let igpu_caps = filter_capabilities_for_adapter(&all_caps, 100);
+    let mut provider = MockEncoderProviders::new()
+        .with_capabilities(igpu_caps)
+        .succeed_backend(EncoderBackendKind::MediaFoundationHmft)
+        .fail_backend(
+            EncoderBackendKind::NvencNative,
+            "NVENC must never be attempted on Intel iGPU LUID",
+        );
+    let cfg = EncoderConfig {
+        codec: VideoCodec::H264,
+        backend: None,
+        ..EncoderConfig::default()
+    };
+
+    let (enc, report) =
+        EncoderFactory::build_with_fallback(&mut provider, &cfg).expect("iGPU HMFT must init");
+    assert_eq!(enc.backend(), EncoderBackendKind::MediaFoundationHmft);
+    assert_eq!(
+        report.active_backend,
+        EncoderBackendKind::MediaFoundationHmft
+    );
+    assert!(report.fallback_reason.is_none());
+    assert_eq!(
+        provider.attempts,
+        vec![EncoderBackendKind::MediaFoundationHmft]
+    );
+}

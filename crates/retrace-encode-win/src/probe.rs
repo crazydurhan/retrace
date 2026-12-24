@@ -93,7 +93,7 @@ mod win_impl {
     };
     use windows::Win32::Graphics::Dxgi::{
         CreateDXGIFactory1, DXGI_ADAPTER_DESC1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_NOT_FOUND,
-        IDXGIAdapter1, IDXGIFactory1,
+        IDXGIAdapter1, IDXGIDevice, IDXGIFactory1,
     };
     use windows::Win32::Media::MediaFoundation::{
         IMFAttributes, MFT_ENUM_HARDWARE_VENDOR_ID_Attribute, MFT_FRIENDLY_NAME_Attribute,
@@ -110,6 +110,14 @@ mod win_impl {
     use crate::probe::{infer_vendor_from_mft_name, match_mft_to_adapters, parse_hmft_vendor_id};
 
     const ALL_CODECS: [VideoCodec; 3] = [VideoCodec::H264, VideoCodec::Hevc, VideoCodec::Av1];
+
+    /// Queries the DXGI adapter LUID backing an `ID3D11Device`, returning `None` if unavailable.
+    pub(crate) fn query_d3d11_device_luid(device: &ID3D11Device) -> Option<u64> {
+        let dxgi_dev: IDXGIDevice = device.cast().ok()?;
+        let adapter = unsafe { dxgi_dev.GetAdapter().ok()? };
+        let desc = unsafe { adapter.GetDesc().ok()? };
+        Some(luid_to_u64(desc.AdapterLuid))
+    }
 
     /// RAII COM initializer that balances `CoInitializeEx` with `CoUninitialize` only when
     /// COM was initialized in this apartment (`S_OK` / `S_FALSE`).
@@ -151,7 +159,7 @@ mod win_impl {
     /// Enumerates all hardware DXGI GPU adapters and probes all available V1 hardware video
     /// encoder capabilities (native NVENC via `nvEncodeAPI64.dll` + universal Media Foundation
     /// HMFT across NVIDIA, AMD, and Intel for H.264, HEVC, and AV1).
-    pub fn probe_gpu_encoders()
+    pub fn probe_gpu_encoders_with_adapters()
     -> Result<(Vec<GpuAdapterInfo>, Vec<EncoderCapability>), RetraceError> {
         let _com = ComInitGuard::init_mta()?;
         let _mf = MfStartupGuard::new()?;
@@ -189,7 +197,8 @@ mod win_impl {
             }
         }
 
-        // Tier 2: Enumerate hardware Media Foundation encoder MFTs across H.264, HEVC, and AV1.
+        // Tier 2: Enumerate strictly hardware Media Foundation encoder MFTs across H.264,
+        // HEVC, and AV1 (`MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER`).
         for codec in ALL_CODECS {
             match EnumeratedMfts::enumerate_hardware_encoders(codec) {
                 Ok(mfts) => {
@@ -245,10 +254,16 @@ mod win_impl {
         Ok((adapter_infos, capabilities))
     }
 
-    /// Convenience wrapper around [`probe_gpu_encoders`] returning only the discovered
-    /// hardware [`EncoderCapability`] list.
+    /// Probes all available V1 hardware video encoder capabilities across hardware DXGI
+    /// adapters (native NVENC via `nvEncodeAPI64.dll` + universal Media Foundation HMFT for
+    /// NVIDIA, AMD, and Intel).
+    pub fn probe_gpu_encoders() -> Result<Vec<EncoderCapability>, RetraceError> {
+        probe_gpu_encoders_with_adapters().map(|(_, caps)| caps)
+    }
+
+    /// Backwards-compatible alias for [`probe_gpu_encoders`].
     pub fn probe_encoder_capabilities() -> Result<Vec<EncoderCapability>, RetraceError> {
-        probe_gpu_encoders().map(|(_, caps)| caps)
+        probe_gpu_encoders()
     }
 
     fn probe_nvenc_for_adapter(
@@ -422,7 +437,11 @@ mod win_impl {
 }
 
 #[cfg(windows)]
-pub use win_impl::{probe_encoder_capabilities, probe_gpu_encoders};
+pub(crate) use win_impl::query_d3d11_device_luid;
+#[cfg(windows)]
+pub use win_impl::{
+    probe_encoder_capabilities, probe_gpu_encoders, probe_gpu_encoders_with_adapters,
+};
 
 #[cfg(test)]
 mod tests {
