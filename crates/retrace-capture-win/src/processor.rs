@@ -20,6 +20,8 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 use windows::core::Interface;
 
+use crate::monitor::map_d3d_err;
+
 /// Number of output NV12 textures kept in a small ring so callers can hand a surface to an
 /// encoder without immediately overwriting an in-flight GPU frame.
 const OUTPUT_POOL_SIZE: usize = 3;
@@ -63,15 +65,14 @@ impl D3d11VideoProcessor {
         validate_dimensions(input_width, input_height, output_width, output_height)?;
 
         let video_device: ID3D11VideoDevice = device.cast().map_err(|e| {
-            RetraceError::Capture(format!(
-                "ID3D11Device does not support ID3D11VideoDevice (ensure D3D11_CREATE_DEVICE_VIDEO_SUPPORT): {e}"
-            ))
+            map_d3d_err(
+                "ID3D11Device::cast::<ID3D11VideoDevice> (ensure D3D11_CREATE_DEVICE_VIDEO_SUPPORT)",
+                e,
+            )
         })?;
-        let video_context: ID3D11VideoContext = context.cast().map_err(|e| {
-            RetraceError::Capture(format!(
-                "ID3D11DeviceContext does not support ID3D11VideoContext: {e}"
-            ))
-        })?;
+        let video_context: ID3D11VideoContext = context
+            .cast()
+            .map_err(|e| map_d3d_err("ID3D11DeviceContext::cast::<ID3D11VideoContext>", e))?;
         let video_context1: Option<ID3D11VideoContext1> = context.cast().ok();
 
         let (enumerator, processor) = create_processor(
@@ -153,9 +154,7 @@ impl D3d11VideoProcessor {
                     &input_view_desc,
                     Some(&mut view),
                 )
-                .map_err(|e| {
-                    RetraceError::Capture(format!("CreateVideoProcessorInputView failed: {e}"))
-                })?;
+                .map_err(|e| map_d3d_err("CreateVideoProcessorInputView", e))?;
             view.ok_or_else(|| {
                 RetraceError::Capture("CreateVideoProcessorInputView returned null".into())
             })?
@@ -217,16 +216,7 @@ impl D3d11VideoProcessor {
             res
         };
 
-        blt_result.map_err(|e| {
-            let code = e.code();
-            if code == windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED
-                || code == windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_RESET
-            {
-                RetraceError::DeviceLost
-            } else {
-                RetraceError::Capture(format!("VideoProcessorBlt failed: {e}"))
-            }
-        })?;
+        blt_result.map_err(|e| map_d3d_err("VideoProcessorBlt", e))?;
 
         Ok(slot.texture.clone())
     }
@@ -320,15 +310,13 @@ fn create_processor(
     let enumerator = unsafe {
         video_device
             .CreateVideoProcessorEnumerator(&content_desc)
-            .map_err(|e| {
-                RetraceError::Capture(format!("CreateVideoProcessorEnumerator failed: {e}"))
-            })?
+            .map_err(|e| map_d3d_err("CreateVideoProcessorEnumerator", e))?
     };
 
     let processor = unsafe {
         video_device
             .CreateVideoProcessor(&enumerator, 0)
-            .map_err(|e| RetraceError::Capture(format!("CreateVideoProcessor failed: {e}")))?
+            .map_err(|e| map_d3d_err("CreateVideoProcessor", e))?
     };
 
     unsafe {
@@ -401,9 +389,10 @@ fn create_output_pool(
             device
                 .CreateTexture2D(&tex_desc, None, Some(&mut tex))
                 .map_err(|e| {
-                    RetraceError::Capture(format!(
-                        "CreateTexture2D(NV12 {output_width}x{output_height}) failed: {e}"
-                    ))
+                    map_d3d_err(
+                        &format!("CreateTexture2D(NV12 {output_width}x{output_height})"),
+                        e,
+                    )
                 })?;
             tex.ok_or_else(|| RetraceError::Capture("CreateTexture2D(NV12) returned null".into()))?
         };
@@ -417,9 +406,7 @@ fn create_output_pool(
                     &output_view_desc,
                     Some(&mut v),
                 )
-                .map_err(|e| {
-                    RetraceError::Capture(format!("CreateVideoProcessorOutputView failed: {e}"))
-                })?;
+                .map_err(|e| map_d3d_err("CreateVideoProcessorOutputView", e))?;
             v.ok_or_else(|| {
                 RetraceError::Capture("CreateVideoProcessorOutputView returned null".into())
             })?

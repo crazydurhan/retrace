@@ -37,6 +37,25 @@ impl AdapterTopology {
     ) -> TransferMode {
         Self::resolve(capture_adapter.luid, encode_adapter.luid)
     }
+
+    /// Resolves the required transfer mode from DXGI adapter LUIDs and whether capture and
+    /// encode share the exact same D3D11 device COM identity.
+    ///
+    /// Zero-copy pass-through is only valid when **both** adapter LUID and `ID3D11Device`
+    /// identity match; two distinct `ID3D11Device`s on the same adapter still require
+    /// cross-device bridging so textures are owned by the encoder's device.
+    #[inline]
+    pub const fn resolve_with_device_identity(
+        capture_adapter_luid: u64,
+        encode_adapter_luid: u64,
+        same_device: bool,
+    ) -> TransferMode {
+        if capture_adapter_luid == encode_adapter_luid && same_device {
+            TransferMode::SameAdapterZeroCopy
+        } else {
+            TransferMode::CrossAdapterSharedTexture
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -61,9 +80,10 @@ mod win_impl {
         DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_SHARED_RESOURCE_READ,
         DXGI_SHARED_RESOURCE_WRITE, IDXGIKeyedMutex, IDXGIResource1,
     };
-    use windows::core::{Error as WinError, HRESULT, Interface};
+    use windows::core::{HRESULT, Interface};
 
     use super::{AdapterTopology, TransferMode};
+    use crate::monitor::map_d3d_err;
 
     /// Number of encode-side output textures cycled to prevent overwriting an in-flight frame.
     const ENCODE_OUTPUT_POOL_SIZE: usize = 3;
@@ -90,11 +110,9 @@ mod win_impl {
     /// Enables D3D11 device multithread protection so textures can be safely transferred
     /// between capture, tone-mapping, and encoder threads.
     pub fn enable_d3d11_multithread(device: &ID3D11Device) -> Result<(), RetraceError> {
-        let mt: ID3D11Multithread = device.cast().map_err(|e| {
-            RetraceError::Capture(format!(
-                "ID3D11Device::cast::<ID3D11Multithread> failed: {e}"
-            ))
-        })?;
+        let mt: ID3D11Multithread = device
+            .cast()
+            .map_err(|e| map_d3d_err("ID3D11Device::cast::<ID3D11Multithread>", e))?;
         unsafe {
             let _ = mt.SetMultithreadProtected(true);
         }
@@ -154,10 +172,11 @@ mod win_impl {
     ///
     /// - When [`TransferMode::SameAdapterZeroCopy`] is active, returns the input texture
     ///   directly via COM `AddRef` with zero GPU copies and zero CPU readback.
-    /// - When [`TransferMode::CrossAdapterSharedTexture`] is active (Optimus laptops), tries
-    ///   an NT shared keyed-mutex texture (`D3D11_RESOURCE_MISC_SHARED_NTHANDLE`) first and
-    ///   automatically falls back to a double-buffered staging transfer if the iGPU/dGPU
-    ///   driver rejects cross-adapter sharing for the texture format (common for `NV12`).
+    /// - When [`TransferMode::CrossAdapterSharedTexture`] is active (Optimus laptops or
+    ///   distinct D3D11 devices on the same adapter), tries an NT shared keyed-mutex texture
+    ///   (`D3D11_RESOURCE_MISC_SHARED_NTHANDLE`) first and automatically falls back to a
+    ///   double-buffered staging transfer if creation fails or a non-`DeviceLost` runtime
+    ///   keyed-mutex sync failure occurs.
     pub struct OptimusBridge {
         mode: TransferMode,
         capture_device: ID3D11Device,
@@ -165,6 +184,7 @@ mod win_impl {
         encode_device: Option<ID3D11Device>,
         encode_context: Option<ID3D11DeviceContext>,
         backend: CrossAdapterBackend,
+        shared_nt_disabled: bool,
         width: u32,
         height: u32,
         format: DXGI_FORMAT,
@@ -184,6 +204,7 @@ mod win_impl {
                 encode_device: None,
                 encode_context: None,
                 backend: CrossAdapterBackend::Uninitialized,
+                shared_nt_disabled: false,
                 width: 0,
                 height: 0,
                 format: DXGI_FORMAT_NV12,
@@ -191,6 +212,12 @@ mod win_impl {
         }
 
         /// Creates a bridge configured from capture and encode adapter LUIDs and devices.
+        ///
+        /// Selects [`TransferMode::SameAdapterZeroCopy`] only when both the adapter LUID
+        /// **and** the COM `ID3D11Device` identity match. When two distinct `ID3D11Device`
+        /// instances exist (even on the same adapter), uses
+        /// [`TransferMode::CrossAdapterSharedTexture`] so returned textures are always owned
+        /// by `encode_device`.
         pub fn new(
             capture_adapter_luid: u64,
             capture_device: ID3D11Device,
@@ -202,7 +229,11 @@ mod win_impl {
             enable_d3d11_multithread(&capture_device)?;
             enable_d3d11_multithread(&encode_device)?;
 
-            let mode = AdapterTopology::resolve(capture_adapter_luid, encode_adapter_luid);
+            let mode = AdapterTopology::resolve_with_device_identity(
+                capture_adapter_luid,
+                encode_adapter_luid,
+                capture_device == encode_device,
+            );
             match mode {
                 TransferMode::SameAdapterZeroCopy => {
                     Self::same_adapter(capture_device, capture_context)
@@ -214,6 +245,7 @@ mod win_impl {
                     encode_device: Some(encode_device),
                     encode_context: Some(encode_context),
                     backend: CrossAdapterBackend::Uninitialized,
+                    shared_nt_disabled: false,
                     width: 0,
                     height: 0,
                     format: DXGI_FORMAT_NV12,
@@ -249,106 +281,63 @@ mod win_impl {
 
             self.ensure_cross_adapter_resources(desc.Width, desc.Height, desc.Format)?;
 
+            if matches!(self.backend, CrossAdapterBackend::SharedNtHandle(_)) {
+                let encode_ctx = self.encode_context.as_ref().ok_or_else(|| {
+                    RetraceError::Capture("OptimusBridge missing encode context".into())
+                })?;
+                let transfer_res = match &mut self.backend {
+                    CrossAdapterBackend::SharedNtHandle(state) => transfer_via_shared_nt(
+                        &self.capture_context,
+                        encode_ctx,
+                        state,
+                        src_texture,
+                    ),
+                    _ => unreachable!(),
+                };
+
+                match transfer_res {
+                    Ok(tex) => return Ok(tex),
+                    Err(RetraceError::DeviceLost) => {
+                        // Invalidate keyed-mutex resources so a device reset never reuses
+                        // abandoned handles.
+                        self.backend = CrossAdapterBackend::Uninitialized;
+                        return Err(RetraceError::DeviceLost);
+                    }
+                    Err(sync_err) => {
+                        // Permanently disable SharedNtHandle on this bridge after a
+                        // non-DeviceLost runtime sync failure and immediately fall back to
+                        // DoubleBufferedStaging so subsequent frames never retry indefinitely.
+                        tracing::warn!(
+                            error = %sync_err,
+                            width = desc.Width,
+                            height = desc.Height,
+                            format = desc.Format.0,
+                            "OptimusBridge SharedNtHandle sync failed; disabling shared NT path and falling back to double-buffered staging"
+                        );
+                        self.backend = CrossAdapterBackend::Uninitialized;
+                        self.shared_nt_disabled = true;
+                        self.ensure_cross_adapter_resources(desc.Width, desc.Height, desc.Format)?;
+                    }
+                }
+            }
+
             let encode_ctx = self.encode_context.as_ref().ok_or_else(|| {
                 RetraceError::Capture("OptimusBridge missing encode context".into())
             })?;
 
             match &mut self.backend {
-                CrossAdapterBackend::SharedNtHandle(state) => {
-                    const KEY_CAPTURE: u64 = 0;
-                    const KEY_ENCODE: u64 = 1;
-                    const SYNC_TIMEOUT_MS: u32 = 100;
-
-                    let transfer_res = (|| -> Result<ID3D11Texture2D, RetraceError> {
-                        // AcquireSync returns positive WAIT_TIMEOUT / WAIT_ABANDONED values
-                        // that satisfy SUCCEEDED(hr); we must verify exact S_OK.
-                        acquire_keyed_mutex_exact(&state.src_mutex, KEY_CAPTURE, SYNC_TIMEOUT_MS)?;
-                        unsafe {
-                            self.capture_context
-                                .CopyResource(&state.src_shared, src_texture);
-                            self.capture_context.Flush();
-                            state
-                                .src_mutex
-                                .ReleaseSync(KEY_ENCODE)
-                                .map_err(|e| map_d3d_err("OptimusBridge src ReleaseSync", e))?;
-                        }
-
-                        acquire_keyed_mutex_exact(&state.dst_mutex, KEY_ENCODE, SYNC_TIMEOUT_MS)?;
-                        let out_idx = state.output_cursor;
-                        state.output_cursor = (state.output_cursor + 1) % state.dst_outputs.len();
-                        let dst_out = &state.dst_outputs[out_idx];
-                        unsafe {
-                            encode_ctx.CopyResource(dst_out, &state.dst_shared);
-                            state
-                                .dst_mutex
-                                .ReleaseSync(KEY_CAPTURE)
-                                .map_err(|e| map_d3d_err("OptimusBridge dst ReleaseSync", e))?;
-                        }
-                        Ok(dst_out.clone())
-                    })();
-
-                    if transfer_res.is_err() {
-                        // Invalidate keyed-mutex resources so a key mismatch or abandoned mutex
-                        // never deadlocks subsequent frames.
-                        self.backend = CrossAdapterBackend::Uninitialized;
-                    }
-                    transfer_res
+                CrossAdapterBackend::DoubleBufferedStaging(state) => transfer_via_staging(
+                    &self.capture_context,
+                    encode_ctx,
+                    state,
+                    src_texture,
+                    &desc,
+                ),
+                CrossAdapterBackend::SharedNtHandle(_) | CrossAdapterBackend::Uninitialized => {
+                    Err(RetraceError::Capture(
+                        "OptimusBridge cross-adapter resources were not initialized".into(),
+                    ))
                 }
-                CrossAdapterBackend::DoubleBufferedStaging(state) => {
-                    let slot = state.slot_index;
-                    state.slot_index = (state.slot_index + 1) % state.capture_staging.len();
-                    let staging_tex = &state.capture_staging[slot];
-
-                    let out_idx = state.output_cursor;
-                    state.output_cursor = (state.output_cursor + 1) % state.encode_outputs.len();
-                    let encode_output = &state.encode_outputs[out_idx];
-
-                    unsafe {
-                        self.capture_context.CopyResource(staging_tex, src_texture);
-                        self.capture_context.Flush();
-
-                        let mut src_map = D3D11_MAPPED_SUBRESOURCE::default();
-                        self.capture_context
-                            .Map(staging_tex, 0, D3D11_MAP_READ, 0, Some(&mut src_map))
-                            .map_err(|e| map_d3d_err("OptimusBridge staging Map(READ)", e))?;
-
-                        let mut dst_map = D3D11_MAPPED_SUBRESOURCE::default();
-                        let map_dst_res = encode_ctx.Map(
-                            &state.encode_upload,
-                            0,
-                            D3D11_MAP_WRITE,
-                            0,
-                            Some(&mut dst_map),
-                        );
-
-                        if let Err(err) = map_dst_res {
-                            self.capture_context.Unmap(staging_tex, 0);
-                            return Err(map_d3d_err(
-                                "OptimusBridge encode staging Map(WRITE)",
-                                err,
-                            ));
-                        }
-
-                        let copy_res = copy_mapped_surface(
-                            desc.Format,
-                            desc.Width,
-                            desc.Height,
-                            &src_map,
-                            &dst_map,
-                        );
-
-                        encode_ctx.Unmap(&state.encode_upload, 0);
-                        self.capture_context.Unmap(staging_tex, 0);
-                        copy_res?;
-
-                        encode_ctx.CopyResource(encode_output, &state.encode_upload);
-                    }
-
-                    Ok(encode_output.clone())
-                }
-                CrossAdapterBackend::Uninitialized => Err(RetraceError::Capture(
-                    "OptimusBridge cross-adapter resources were not initialized".into(),
-                )),
             }
         }
 
@@ -370,39 +359,50 @@ mod win_impl {
                 RetraceError::Capture("OptimusBridge missing encode device".into())
             })?;
 
-            match try_init_shared_nt_handle(
-                &self.capture_device,
-                encode_device,
-                width,
-                height,
-                format,
-            ) {
-                Ok(shared) => {
-                    tracing::info!(
-                        width,
-                        height,
-                        format = format.0,
-                        "OptimusBridge initialized cross-adapter NT shared texture path"
-                    );
-                    self.backend = CrossAdapterBackend::SharedNtHandle(shared);
-                }
-                Err(RetraceError::DeviceLost) => return Err(RetraceError::DeviceLost),
-                Err(shared_err) => {
-                    tracing::warn!(
-                        error = %shared_err,
-                        width,
-                        height,
-                        format = format.0,
-                        "cross-adapter NT shared texture unavailable for format; falling back to double-buffered staging"
-                    );
-                    let staging = init_double_buffered_staging(
-                        &self.capture_device,
-                        encode_device,
-                        width,
-                        height,
-                        format,
-                    )?;
-                    self.backend = CrossAdapterBackend::DoubleBufferedStaging(staging);
+            if self.shared_nt_disabled {
+                let staging = init_double_buffered_staging(
+                    &self.capture_device,
+                    encode_device,
+                    width,
+                    height,
+                    format,
+                )?;
+                self.backend = CrossAdapterBackend::DoubleBufferedStaging(staging);
+            } else {
+                match try_init_shared_nt_handle(
+                    &self.capture_device,
+                    encode_device,
+                    width,
+                    height,
+                    format,
+                ) {
+                    Ok(shared) => {
+                        tracing::info!(
+                            width,
+                            height,
+                            format = format.0,
+                            "OptimusBridge initialized cross-adapter NT shared texture path"
+                        );
+                        self.backend = CrossAdapterBackend::SharedNtHandle(shared);
+                    }
+                    Err(RetraceError::DeviceLost) => return Err(RetraceError::DeviceLost),
+                    Err(shared_err) => {
+                        tracing::warn!(
+                            error = %shared_err,
+                            width,
+                            height,
+                            format = format.0,
+                            "cross-adapter NT shared texture unavailable for format; falling back to double-buffered staging"
+                        );
+                        let staging = init_double_buffered_staging(
+                            &self.capture_device,
+                            encode_device,
+                            width,
+                            height,
+                            format,
+                        )?;
+                        self.backend = CrossAdapterBackend::DoubleBufferedStaging(staging);
+                    }
                 }
             }
 
@@ -411,6 +411,93 @@ mod win_impl {
             self.format = format;
             Ok(())
         }
+    }
+
+    fn transfer_via_shared_nt(
+        capture_context: &ID3D11DeviceContext,
+        encode_ctx: &ID3D11DeviceContext,
+        state: &mut SharedHandleState,
+        src_texture: &ID3D11Texture2D,
+    ) -> Result<ID3D11Texture2D, RetraceError> {
+        const KEY_CAPTURE: u64 = 0;
+        const KEY_ENCODE: u64 = 1;
+        const SYNC_TIMEOUT_MS: u32 = 100;
+
+        // AcquireSync returns positive WAIT_TIMEOUT / WAIT_ABANDONED values that satisfy
+        // SUCCEEDED(hr); we must verify exact S_OK.
+        acquire_keyed_mutex_exact(&state.src_mutex, KEY_CAPTURE, SYNC_TIMEOUT_MS)?;
+        unsafe {
+            capture_context.CopyResource(&state.src_shared, src_texture);
+            capture_context.Flush();
+            state
+                .src_mutex
+                .ReleaseSync(KEY_ENCODE)
+                .map_err(|e| map_d3d_err("OptimusBridge src ReleaseSync", e))?;
+        }
+
+        acquire_keyed_mutex_exact(&state.dst_mutex, KEY_ENCODE, SYNC_TIMEOUT_MS)?;
+        let out_idx = state.output_cursor;
+        state.output_cursor = (state.output_cursor + 1) % state.dst_outputs.len();
+        let dst_out = &state.dst_outputs[out_idx];
+        unsafe {
+            encode_ctx.CopyResource(dst_out, &state.dst_shared);
+            state
+                .dst_mutex
+                .ReleaseSync(KEY_CAPTURE)
+                .map_err(|e| map_d3d_err("OptimusBridge dst ReleaseSync", e))?;
+        }
+        Ok(dst_out.clone())
+    }
+
+    fn transfer_via_staging(
+        capture_context: &ID3D11DeviceContext,
+        encode_ctx: &ID3D11DeviceContext,
+        state: &mut DoubleBufferedStagingState,
+        src_texture: &ID3D11Texture2D,
+        desc: &D3D11_TEXTURE2D_DESC,
+    ) -> Result<ID3D11Texture2D, RetraceError> {
+        let slot = state.slot_index;
+        state.slot_index = (state.slot_index + 1) % state.capture_staging.len();
+        let staging_tex = &state.capture_staging[slot];
+
+        let out_idx = state.output_cursor;
+        state.output_cursor = (state.output_cursor + 1) % state.encode_outputs.len();
+        let encode_output = &state.encode_outputs[out_idx];
+
+        unsafe {
+            capture_context.CopyResource(staging_tex, src_texture);
+            capture_context.Flush();
+
+            let mut src_map = D3D11_MAPPED_SUBRESOURCE::default();
+            capture_context
+                .Map(staging_tex, 0, D3D11_MAP_READ, 0, Some(&mut src_map))
+                .map_err(|e| map_d3d_err("OptimusBridge staging Map(READ)", e))?;
+
+            let mut dst_map = D3D11_MAPPED_SUBRESOURCE::default();
+            let map_dst_res = encode_ctx.Map(
+                &state.encode_upload,
+                0,
+                D3D11_MAP_WRITE,
+                0,
+                Some(&mut dst_map),
+            );
+
+            if let Err(err) = map_dst_res {
+                capture_context.Unmap(staging_tex, 0);
+                return Err(map_d3d_err("OptimusBridge encode staging Map(WRITE)", err));
+            }
+
+            let copy_res =
+                copy_mapped_surface(desc.Format, desc.Width, desc.Height, &src_map, &dst_map);
+
+            encode_ctx.Unmap(&state.encode_upload, 0);
+            capture_context.Unmap(staging_tex, 0);
+            copy_res?;
+
+            encode_ctx.CopyResource(encode_output, &state.encode_upload);
+        }
+
+        Ok(encode_output.clone())
     }
 
     fn acquire_keyed_mutex_exact(
@@ -434,15 +521,6 @@ mod win_impl {
             Err(RetraceError::Capture(format!(
                 "IDXGIKeyedMutex::AcquireSync(key={key}) failed: {hr:?}"
             )))
-        }
-    }
-
-    fn map_d3d_err(op: &str, err: WinError) -> RetraceError {
-        let code = err.code();
-        if code == DXGI_ERROR_DEVICE_REMOVED || code == DXGI_ERROR_DEVICE_RESET {
-            RetraceError::DeviceLost
-        } else {
-            RetraceError::Capture(format!("{op} failed: {err}"))
         }
     }
 
@@ -474,17 +552,15 @@ mod win_impl {
             let mut tex: Option<ID3D11Texture2D> = None;
             capture_device
                 .CreateTexture2D(&shared_desc, None, Some(&mut tex))
-                .map_err(|e| {
-                    RetraceError::Capture(format!("CreateTexture2D(SHARED_NTHANDLE) failed: {e}"))
-                })?;
+                .map_err(|e| map_d3d_err("CreateTexture2D(SHARED_NTHANDLE)", e))?;
             tex.ok_or_else(|| {
                 RetraceError::Capture("CreateTexture2D(SHARED_NTHANDLE) returned null".into())
             })?
         };
 
-        let dxgi_res: IDXGIResource1 = src_shared.cast().map_err(|e| {
-            RetraceError::Capture(format!("cast shared texture to IDXGIResource1 failed: {e}"))
-        })?;
+        let dxgi_res: IDXGIResource1 = src_shared
+            .cast()
+            .map_err(|e| map_d3d_err("cast shared texture to IDXGIResource1", e))?;
         let raw_handle = unsafe {
             dxgi_res
                 .CreateSharedHandle(
@@ -492,29 +568,25 @@ mod win_impl {
                     DXGI_SHARED_RESOURCE_READ.0 | DXGI_SHARED_RESOURCE_WRITE.0,
                     None,
                 )
-                .map_err(|e| {
-                    RetraceError::Capture(format!("IDXGIResource1::CreateSharedHandle failed: {e}"))
-                })?
+                .map_err(|e| map_d3d_err("IDXGIResource1::CreateSharedHandle", e))?
         };
         let _handle_guard = OwnedNtHandle(raw_handle);
 
-        let encode_dev1: ID3D11Device1 = encode_device.cast().map_err(|e| {
-            RetraceError::Capture(format!(
-                "encode ID3D11Device::cast::<ID3D11Device1> failed: {e}"
-            ))
-        })?;
+        let encode_dev1: ID3D11Device1 = encode_device
+            .cast()
+            .map_err(|e| map_d3d_err("encode ID3D11Device::cast::<ID3D11Device1>", e))?;
         let dst_shared: ID3D11Texture2D = unsafe {
-            encode_dev1.OpenSharedResource1(raw_handle).map_err(|e| {
-                RetraceError::Capture(format!("ID3D11Device1::OpenSharedResource1 failed: {e}"))
-            })?
+            encode_dev1
+                .OpenSharedResource1(raw_handle)
+                .map_err(|e| map_d3d_err("ID3D11Device1::OpenSharedResource1", e))?
         };
 
-        let src_mutex: IDXGIKeyedMutex = src_shared.cast().map_err(|e| {
-            RetraceError::Capture(format!("src shared IDXGIKeyedMutex cast failed: {e}"))
-        })?;
-        let dst_mutex: IDXGIKeyedMutex = dst_shared.cast().map_err(|e| {
-            RetraceError::Capture(format!("dst shared IDXGIKeyedMutex cast failed: {e}"))
-        })?;
+        let src_mutex: IDXGIKeyedMutex = src_shared
+            .cast()
+            .map_err(|e| map_d3d_err("src shared IDXGIKeyedMutex cast", e))?;
+        let dst_mutex: IDXGIKeyedMutex = dst_shared
+            .cast()
+            .map_err(|e| map_d3d_err("dst shared IDXGIKeyedMutex cast", e))?;
 
         let dst_outputs = create_output_pool(encode_device, width, height, format)?;
 

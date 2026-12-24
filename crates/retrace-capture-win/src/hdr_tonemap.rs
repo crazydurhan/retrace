@@ -108,6 +108,7 @@ mod win_impl {
     use windows::core::PCSTR;
 
     use super::{HDR_TO_SDR_HLSL, compute_sdr_white_scale};
+    use crate::monitor::map_d3d_err;
 
     #[repr(C)]
     #[derive(Debug, Clone, Copy)]
@@ -143,11 +144,7 @@ mod win_impl {
                 let mut cs: Option<ID3D11ComputeShader> = None;
                 device
                     .CreateComputeShader(&bytecode, None, Some(&mut cs))
-                    .map_err(|e| {
-                        RetraceError::Capture(format!(
-                            "CreateComputeShader for HDR tone-mapper failed: {e}"
-                        ))
-                    })?;
+                    .map_err(|e| map_d3d_err("CreateComputeShader for HDR tone-mapper", e))?;
                 cs.ok_or_else(|| {
                     RetraceError::Capture("CreateComputeShader returned null shader".into())
                 })?
@@ -165,11 +162,7 @@ mod win_impl {
                 let mut buf: Option<ID3D11Buffer> = None;
                 device
                     .CreateBuffer(&cbuffer_desc, None, Some(&mut buf))
-                    .map_err(|e| {
-                        RetraceError::Capture(format!(
-                            "CreateBuffer for HDR tone-mapper cbuffer failed: {e}"
-                        ))
-                    })?;
+                    .map_err(|e| map_d3d_err("CreateBuffer for HDR tone-mapper cbuffer", e))?;
                 buf.ok_or_else(|| {
                     RetraceError::Capture("CreateBuffer returned null constant buffer".into())
                 })?
@@ -230,7 +223,7 @@ mod win_impl {
                 let mut view: Option<ID3D11ShaderResourceView> = None;
                 self.device
                     .CreateShaderResourceView(input_fp16, Some(&srv_desc), Some(&mut view))
-                    .map_err(|e| map_tonemap_d3d_err("CreateShaderResourceView", e))?;
+                    .map_err(|e| map_d3d_err("CreateShaderResourceView", e))?;
                 view.ok_or_else(|| {
                     RetraceError::Capture("CreateShaderResourceView returned null SRV".into())
                 })?
@@ -253,7 +246,7 @@ mod win_impl {
                         0,
                         Some(&mut mapped),
                     )
-                    .map_err(|e| map_tonemap_d3d_err("Map HDR tone-mapper cbuffer", e))?;
+                    .map_err(|e| map_d3d_err("Map HDR tone-mapper cbuffer", e))?;
                 ptr::copy_nonoverlapping(
                     (&params as *const ToneMapConstantBuffer).cast::<u8>(),
                     mapped.pData.cast::<u8>(),
@@ -317,9 +310,10 @@ mod win_impl {
                 self.device
                     .CreateTexture2D(&tex_desc, None, Some(&mut tex))
                     .map_err(|e| {
-                        RetraceError::Capture(format!(
-                            "CreateTexture2D for HDR tone-map output ({width}x{height}) failed: {e}"
-                        ))
+                        map_d3d_err(
+                            &format!("CreateTexture2D for HDR tone-map output ({width}x{height})"),
+                            e,
+                        )
                     })?;
                 tex.ok_or_else(|| {
                     RetraceError::Capture("CreateTexture2D returned null output texture".into())
@@ -339,9 +333,7 @@ mod win_impl {
                 self.device
                     .CreateUnorderedAccessView(&texture, Some(&uav_desc), Some(&mut view))
                     .map_err(|e| {
-                        RetraceError::Capture(format!(
-                            "CreateUnorderedAccessView for HDR tone-map output failed: {e}"
-                        ))
+                        map_d3d_err("CreateUnorderedAccessView for HDR tone-map output", e)
                     })?;
                 view.ok_or_else(|| {
                     RetraceError::Capture("CreateUnorderedAccessView returned null UAV".into())
@@ -411,17 +403,6 @@ mod win_impl {
                 .to_vec()
         };
         Ok(bytes)
-    }
-
-    fn map_tonemap_d3d_err(op: &str, err: windows::core::Error) -> RetraceError {
-        let code = err.code();
-        if code == windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED
-            || code == windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_RESET
-        {
-            RetraceError::DeviceLost
-        } else {
-            RetraceError::Capture(format!("{op} failed: {err}"))
-        }
     }
 }
 

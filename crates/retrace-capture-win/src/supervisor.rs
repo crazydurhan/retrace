@@ -112,6 +112,7 @@ pub struct CaptureSupervisor {
     consecutive_failures: u32,
     state: ReplayState,
     is_hdr_active: bool,
+    hdr_initialized: bool,
     pending_idr: bool,
     needs_reinit: bool,
     pending_hdr_hint: Option<bool>,
@@ -129,6 +130,7 @@ impl CaptureSupervisor {
             consecutive_failures: 0,
             state: ReplayState::Buffering,
             is_hdr_active: false,
+            hdr_initialized: false,
             pending_idr: false,
             needs_reinit: false,
             pending_hdr_hint: None,
@@ -156,12 +158,18 @@ impl CaptureSupervisor {
 
     /// Polls `backend` once and advances the recovery state machine.
     pub fn poll_next<B: CaptureBackend>(&mut self, backend: &mut B) -> SupervisorStep<B::Frame> {
+        if !self.hdr_initialized {
+            self.is_hdr_active = backend.is_hdr_active();
+            self.hdr_initialized = true;
+        }
+
         let mut reconfigured_hdr = false;
 
         // If a previous reinitialization attempt failed, complete reinitialization first
         // before attempting to acquire frames from an uninitialized backend.
         if self.needs_reinit {
             let hdr_hint = self.pending_hdr_hint;
+            let prev_hdr = self.is_hdr_active;
             match backend.reinitialize(hdr_hint) {
                 Ok(()) => {
                     self.needs_reinit = false;
@@ -170,7 +178,11 @@ impl CaptureSupervisor {
                         self.is_hdr_active = now_hdr;
                         reconfigured_hdr = true;
                     } else {
-                        self.is_hdr_active = backend.is_hdr_active();
+                        let new_hdr = backend.is_hdr_active();
+                        self.is_hdr_active = new_hdr;
+                        if new_hdr != prev_hdr {
+                            reconfigured_hdr = true;
+                        }
                     }
                 }
                 Err(reinit_err) => {
@@ -249,6 +261,7 @@ impl CaptureSupervisor {
                     CaptureError::ModeOrHdrChanged { now_hdr } => Some(*now_hdr),
                     _ => None,
                 };
+                let prev_hdr = self.is_hdr_active;
 
                 tracing::warn!(
                     error = %err,
@@ -265,7 +278,11 @@ impl CaptureSupervisor {
                             self.is_hdr_active = now_hdr;
                             reconfigured_hdr = true;
                         } else {
-                            self.is_hdr_active = backend.is_hdr_active();
+                            let new_hdr = backend.is_hdr_active();
+                            self.is_hdr_active = new_hdr;
+                            if new_hdr != prev_hdr {
+                                reconfigured_hdr = true;
+                            }
                         }
                     }
                     Err(reinit_err) => {

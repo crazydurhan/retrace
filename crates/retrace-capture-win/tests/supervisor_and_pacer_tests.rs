@@ -19,6 +19,7 @@ struct FakeFrame {
 struct MockCaptureBackend {
     events: VecDeque<Result<FakeFrame, CaptureError>>,
     reinit_results: VecDeque<Result<(), CaptureError>>,
+    reinit_hdr_states: VecDeque<bool>,
     reinit_calls: Vec<Option<bool>>,
     hdr_active: bool,
 }
@@ -28,13 +29,24 @@ impl MockCaptureBackend {
         Self {
             events: events.into(),
             reinit_results: VecDeque::new(),
+            reinit_hdr_states: VecDeque::new(),
             reinit_calls: Vec::new(),
             hdr_active: false,
         }
     }
 
+    fn with_initial_hdr(mut self, hdr_active: bool) -> Self {
+        self.hdr_active = hdr_active;
+        self
+    }
+
     fn with_reinit_results(mut self, results: Vec<Result<(), CaptureError>>) -> Self {
         self.reinit_results = results.into();
+        self
+    }
+
+    fn with_reinit_hdr_states(mut self, states: Vec<bool>) -> Self {
+        self.reinit_hdr_states = states.into();
         self
     }
 }
@@ -55,6 +67,8 @@ impl CaptureBackend for MockCaptureBackend {
         }
         if let Some(now_hdr) = hdr_hint {
             self.hdr_active = now_hdr;
+        } else if let Some(next_hdr) = self.reinit_hdr_states.pop_front() {
+            self.hdr_active = next_hdr;
         }
         Ok(())
     }
@@ -482,6 +496,8 @@ fn frame_source_backend_adapter_integrates_with_supervisor() {
     let s1 = sup.poll_next(&mut adapter);
     assert_eq!(s1.state, ReplayState::Recovering);
     assert_eq!(s1.backoff_ms, 100);
+    assert!(s1.reconfigured_hdr);
+    assert!(s1.is_hdr_active);
     assert_eq!(adapter.source().reconfig_count, 1);
 
     let s2 = sup.poll_next(&mut adapter);
@@ -489,6 +505,92 @@ fn frame_source_backend_adapter_integrates_with_supervisor() {
     assert!(s2.request_idr_keyframe);
     assert!(s2.is_hdr_active);
     assert_eq!(s2.frame.as_ref().unwrap().width, 1920);
+}
+
+#[test]
+fn supervisor_detects_hdr_flip_when_access_lost_triggers_reinitialize_without_hint() {
+    // Immediate reinit path: AccessLost -> reinitialize(None) flips SDR -> HDR.
+    // Deferred retry path: AccessLost -> first reinitialize(None) fails, retry flips HDR -> SDR.
+    let mut mock = MockCaptureBackend::scripted(vec![
+        Err(CaptureError::AccessLost),
+        Ok(FakeFrame {
+            pts_us: ClockUs(16_666),
+        }),
+        Err(CaptureError::AccessLost),
+        Ok(FakeFrame {
+            pts_us: ClockUs(33_333),
+        }),
+    ])
+    .with_reinit_results(vec![Ok(()), Err(CaptureError::DeviceRemoved), Ok(())])
+    .with_reinit_hdr_states(vec![true, false]);
+
+    let mut sup = CaptureSupervisor::new(100, 500);
+
+    // Step 1: AccessLost -> reinitialize(None) succeeds and backend flips is_hdr_active to true.
+    let s1 = sup.poll_next(&mut mock);
+    assert_eq!(s1.state, ReplayState::Recovering);
+    assert_eq!(s1.backoff_ms, 100);
+    assert!(s1.reconfigured_hdr);
+    assert!(s1.is_hdr_active);
+
+    // Step 2: Frame acquired -> Buffering + IDR.
+    let s2 = sup.poll_next(&mut mock);
+    assert_eq!(s2.state, ReplayState::Buffering);
+    assert!(s2.request_idr_keyframe);
+    assert!(!s2.reconfigured_hdr);
+    assert!(s2.is_hdr_active);
+
+    // Step 3: AccessLost -> initial reinitialize(None) fails; needs_reinit deferred.
+    let s3 = sup.poll_next(&mut mock);
+    assert_eq!(s3.state, ReplayState::Recovering);
+    assert!(!s3.reconfigured_hdr);
+    assert!(s3.is_hdr_active);
+
+    // Step 4: needs_reinit retries reinitialize(None), succeeds, and flips HDR -> SDR.
+    let s4 = sup.poll_next(&mut mock);
+    assert_eq!(s4.state, ReplayState::Buffering);
+    assert!(s4.reconfigured_hdr);
+    assert!(!s4.is_hdr_active);
+    assert!(s4.request_idr_keyframe);
+    assert_eq!(mock.reinit_calls, vec![None, None, None]);
+
+    // Also verify a backend starting in HDR detects an HDR -> SDR flip on the very first
+    // poll (and does NOT emit false-positive reconfigured_hdr when HDR stays true).
+    let mut initial_hdr_stays = MockCaptureBackend::scripted(vec![Err(CaptureError::AccessLost)])
+        .with_initial_hdr(true)
+        .with_reinit_hdr_states(vec![true]);
+    let mut sup_stay = CaptureSupervisor::new(100, 500);
+    let stay_step = sup_stay.poll_next(&mut initial_hdr_stays);
+    assert!(!stay_step.reconfigured_hdr);
+    assert!(stay_step.is_hdr_active);
+
+    let mut initial_hdr_flips = MockCaptureBackend::scripted(vec![Err(CaptureError::AccessLost)])
+        .with_initial_hdr(true)
+        .with_reinit_hdr_states(vec![false]);
+    let mut sup_flip = CaptureSupervisor::new(100, 500);
+    let flip_step = sup_flip.poll_next(&mut initial_hdr_flips);
+    assert!(flip_step.reconfigured_hdr);
+    assert!(!flip_step.is_hdr_active);
+}
+
+#[test]
+fn optimus_topology_requires_both_same_adapter_and_same_device_for_zero_copy() {
+    assert_eq!(
+        AdapterTopology::resolve_with_device_identity(0x1001, 0x1001, true),
+        TransferMode::SameAdapterZeroCopy
+    );
+    assert_eq!(
+        AdapterTopology::resolve_with_device_identity(0x1001, 0x1001, false),
+        TransferMode::CrossAdapterSharedTexture
+    );
+    assert_eq!(
+        AdapterTopology::resolve_with_device_identity(0x1001, 0x2002, true),
+        TransferMode::CrossAdapterSharedTexture
+    );
+    assert_eq!(
+        AdapterTopology::resolve_with_device_identity(0x1001, 0x2002, false),
+        TransferMode::CrossAdapterSharedTexture
+    );
 }
 
 #[test]

@@ -41,7 +41,8 @@ pub use hdr_tonemap::HdrToneMapper;
 #[cfg(windows)]
 pub use monitor::{
     ResolvedMonitorOutput, enumerate_adapters, enumerate_monitors, is_hdr_color_space, luid_to_u64,
-    qpc_now_us, query_output_is_hdr, query_sdr_white_level_nits, resolve_dxgi_output,
+    qpc_now_us, query_monitor_is_hdr_fresh, query_monitor_is_hdr_with_factory, query_output_is_hdr,
+    query_sdr_white_level_nits, resolve_dxgi_output,
 };
 #[cfg(windows)]
 pub use optimus::{OptimusBridge, enable_d3d11_multithread, wrap_d3d11_texture};
