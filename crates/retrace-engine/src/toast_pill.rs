@@ -172,21 +172,21 @@ mod win_impl {
         COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
     };
     use windows::Win32::Graphics::Gdi::{
-        AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
-        CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateDIBSection, CreateFontW,
+        AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER,
+        BLENDFUNCTION, CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateDIBSection, CreateFontW,
         DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE,
-        DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, FF_DONTCARE, FW_SEMIBOLD, GetMonitorInfoW,
-        HBITMAP, HDC, HFONT, HGDIOBJ, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
-        OUT_DEFAULT_PRECIS, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+        DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, FF_DONTCARE, FW_SEMIBOLD, GdiFlush,
+        GetMonitorInfoW, HBITMAP, HDC, HFONT, HGDIOBJ, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
+        MonitorFromPoint, OUT_DEFAULT_PRECIS, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-        GWLP_USERDATA, GetMessageW, GetWindowLongPtrW, HWND_TOPMOST, KillTimer, MSG, PostMessageW,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
+        GetMessageW, GetWindowLongPtrW, HWND_TOPMOST, KillTimer, MSG, PostMessageW,
         PostQuitMessage, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
         SWP_NOSIZE, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
-        ULW_ALPHA, UnregisterClassW, UpdateLayeredWindow, WM_DESTROY, WM_NCCREATE, WM_TIMER,
-        WM_USER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+        ULW_ALPHA, UnregisterClassW, UpdateLayeredWindow, WM_DESTROY, WM_TIMER, WM_USER,
+        WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
         WS_EX_TRANSPARENT, WS_POPUP,
     };
     use windows::core::PCWSTR;
@@ -379,7 +379,7 @@ mod win_impl {
                     DEFAULT_CHARSET,
                     OUT_DEFAULT_PRECIS,
                     CLIP_DEFAULT_PRECIS,
-                    CLEARTYPE_QUALITY,
+                    ANTIALIASED_QUALITY,
                     u32::from(DEFAULT_PITCH.0) | u32::from(FF_DONTCARE.0),
                     PCWSTR(font_face.as_ptr()),
                 );
@@ -405,6 +405,8 @@ mod win_impl {
                     &mut rect,
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
                 );
+                // Flush batched GDI commands before reading the DIB section memory from the CPU.
+                let _ = GdiFlush();
 
                 // Composite white text coverage over the premultiplied pill BGRA buffer.
                 let total_bytes = (PILL_WIDTH as usize) * (PILL_HEIGHT as usize) * 4;
@@ -496,16 +498,6 @@ mod win_impl {
         lparam: LPARAM,
     ) -> LRESULT {
         match msg {
-            WM_NCCREATE => {
-                let cs = lparam.0 as *const CREATESTRUCTW;
-                if !cs.is_null() {
-                    let state_ptr = unsafe { (*cs).lpCreateParams };
-                    unsafe {
-                        SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
-                    }
-                }
-                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-            }
             WM_APP_SHOW => {
                 let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut PillWindowState;
                 if !ptr.is_null() {
@@ -682,7 +674,6 @@ mod win_impl {
             active: None,
             fade_start: None,
         });
-        let state_ptr = Box::into_raw(state);
 
         let ex_style =
             WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
@@ -700,13 +691,12 @@ mod win_impl {
                 None,
                 None,
                 Some(hinstance),
-                Some(state_ptr.cast()),
+                None,
             )
         } {
             Ok(h) => h,
             Err(err) => {
                 unsafe {
-                    drop(Box::from_raw(state_ptr));
                     let _ = UnregisterClassW(PCWSTR(class_name.as_ptr()), Some(hinstance));
                 }
                 let _ = ready_tx.send(Err(RetraceError::Unsupported(format!(
@@ -715,6 +705,13 @@ mod win_impl {
                 return;
             }
         };
+
+        // Transfer state ownership to GWLP_USERDATA strictly after window creation succeeds so
+        // WM_DESTROY frees it exactly once and failed CreateWindowExW never causes a double-free.
+        let state_ptr = Box::into_raw(state);
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
+        }
 
         let _ = ready_tx.send(Ok(hwnd.0 as usize));
 

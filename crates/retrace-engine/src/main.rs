@@ -180,7 +180,7 @@ mod win_main {
     use std::os::windows::ffi::OsStrExt;
     use std::path::Path;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Mutex, OnceLock, RwLock};
+    use std::sync::{Arc, Mutex, RwLock};
     use std::thread::{self, JoinHandle};
     use std::time::Duration;
 
@@ -213,6 +213,7 @@ mod win_main {
         spawn_retrace_ui,
     };
     use retrace_ipc::EngineEvent;
+    use tokio::sync::broadcast;
     use windows::Win32::Foundation::{
         CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, RPC_E_CHANGED_MODE, S_FALSE, S_OK,
     };
@@ -433,7 +434,7 @@ mod win_main {
 
     struct WindowsHardwareRuntime {
         shared_config: Arc<RwLock<RetraceConfig>>,
-        engine_handle: OnceLock<EngineHandle>,
+        engine_handle: Mutex<Option<EngineHandle>>,
         hotkey_service: Mutex<Option<Arc<GlobalHotkeyService>>>,
         worker: Mutex<Option<ActiveCaptureWorker>>,
         mic_muted: Arc<AtomicBool>,
@@ -443,7 +444,7 @@ mod win_main {
         fn new(shared_config: Arc<RwLock<RetraceConfig>>) -> Self {
             Self {
                 shared_config,
-                engine_handle: OnceLock::new(),
+                engine_handle: Mutex::new(None),
                 hotkey_service: Mutex::new(None),
                 worker: Mutex::new(None),
                 mic_muted: Arc::new(AtomicBool::new(false)),
@@ -451,7 +452,8 @@ mod win_main {
         }
 
         fn attach_engine_handle(&self, handle: EngineHandle) {
-            let _ = self.engine_handle.set(handle);
+            let mut guard = self.engine_handle.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Some(handle);
         }
 
         fn attach_hotkey_service(&self, svc: Arc<GlobalHotkeyService>) {
@@ -460,6 +462,29 @@ mod win_main {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             *guard = Some(svc);
+        }
+
+        fn current_engine_handle(&self) -> Option<EngineHandle> {
+            self.engine_handle
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        }
+
+        /// Clears cyclic `EngineHandle` and `GlobalHotkeyService` references on shutdown so all
+        /// `Arc`s (including `GlobalHotkeyService`, `ToastPillOverlay`, `ChimePlayer`, and
+        /// `GalleryStore`) drop deterministically.
+        fn detach(&self) {
+            let _ = self
+                .engine_handle
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            let _ = self
+                .hotkey_service
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
         }
     }
 
@@ -486,7 +511,7 @@ mod win_main {
         }
 
         fn start_buffer(&self) -> Result<(), RetraceError> {
-            let Some(handle) = self.engine_handle.get().cloned() else {
+            let Some(handle) = self.current_engine_handle() else {
                 return Err(RetraceError::Capture(
                     "engine handle not yet attached".to_string(),
                 ));
@@ -548,7 +573,7 @@ mod win_main {
                     .unwrap_or_else(|e| e.into_inner())
                     .clone()
             {
-                if let Some(handle) = self.engine_handle.get() {
+                if let Some(handle) = self.current_engine_handle() {
                     handle.clear_hotkey_conflict();
                 }
                 svc.update_config(&config.hotkeys);
@@ -585,9 +610,14 @@ mod win_main {
         }
     }
 
-    enum WinCaptureBackend {
+    enum WinCaptureInner {
         Dda(DxgiDda1Capture),
         Wgc(WgcMonitorCapture),
+    }
+
+    struct WinCaptureBackend {
+        inner: WinCaptureInner,
+        next_timeout_ms: u32,
     }
 
     impl WinCaptureBackend {
@@ -595,30 +625,46 @@ mod win_main {
             session_cfg: CaptureSessionConfig,
             encode_target: EncodeDeviceTarget,
         ) -> Result<Self, RetraceError> {
-            match DxgiDda1Capture::new(session_cfg.clone(), Some(encode_target.clone())) {
-                Ok(dda) => Ok(Self::Dda(dda)),
+            let default_timeout = session_cfg.acquire_timeout_ms;
+            let inner = match DxgiDda1Capture::new(session_cfg.clone(), Some(encode_target.clone()))
+            {
+                Ok(dda) => WinCaptureInner::Dda(dda),
                 Err(dda_err) => {
                     tracing::warn!(
                         error = %dda_err,
                         "DxgiDda1Capture initialization failed; falling back to WgcMonitorCapture"
                     );
                     let wgc = WgcMonitorCapture::new(session_cfg, Some(encode_target))?;
-                    Ok(Self::Wgc(wgc))
+                    WinCaptureInner::Wgc(wgc)
                 }
-            }
+            };
+            Ok(Self {
+                inner,
+                next_timeout_ms: default_timeout,
+            })
+        }
+
+        #[inline]
+        fn set_acquire_timeout_ms(&mut self, timeout_ms: u32) {
+            self.next_timeout_ms = timeout_ms;
+        }
+
+        #[inline]
+        fn is_wgc(&self) -> bool {
+            matches!(self.inner, WinCaptureInner::Wgc(_))
         }
 
         fn monitor(&self) -> &MonitorInfo {
-            match self {
-                Self::Dda(c) => c.monitor(),
-                Self::Wgc(c) => c.monitor(),
+            match &self.inner {
+                WinCaptureInner::Dda(c) => c.monitor(),
+                WinCaptureInner::Wgc(c) => c.monitor(),
             }
         }
 
         fn repeat_last_frame(&self, pts_us: ClockUs) -> Option<VideoFrame> {
-            match self {
-                Self::Dda(c) => c.repeat_last_frame(pts_us),
-                Self::Wgc(c) => c.repeat_last_frame(pts_us),
+            match &self.inner {
+                WinCaptureInner::Dda(c) => c.repeat_last_frame(pts_us),
+                WinCaptureInner::Wgc(c) => c.repeat_last_frame(pts_us),
             }
         }
     }
@@ -627,23 +673,23 @@ mod win_main {
         type Frame = VideoFrame;
 
         fn acquire_next(&mut self) -> Result<Self::Frame, CaptureError> {
-            match self {
-                Self::Dda(c) => c.acquire_next(),
-                Self::Wgc(c) => c.acquire_next(),
+            match &mut self.inner {
+                WinCaptureInner::Dda(c) => c.acquire_with_timeout(self.next_timeout_ms),
+                WinCaptureInner::Wgc(c) => c.try_acquire_frame(),
             }
         }
 
         fn reinitialize(&mut self, hdr_hint: Option<bool>) -> Result<(), CaptureError> {
-            match self {
-                Self::Dda(c) => c.reinitialize(hdr_hint),
-                Self::Wgc(c) => c.reinitialize(hdr_hint),
+            match &mut self.inner {
+                WinCaptureInner::Dda(c) => c.reinitialize(hdr_hint),
+                WinCaptureInner::Wgc(c) => c.reinitialize(hdr_hint),
             }
         }
 
         fn is_hdr_active(&self) -> bool {
-            match self {
-                Self::Dda(c) => c.is_hdr_active(),
-                Self::Wgc(c) => c.is_hdr_active(),
+            match &self.inner {
+                WinCaptureInner::Dda(c) => c.is_hdr_active(),
+                WinCaptureInner::Wgc(c) => c.is_hdr_active(),
             }
         }
     }
@@ -824,11 +870,13 @@ mod win_main {
                 }
                 Err(err) => {
                     tracing::warn!(error = %err, "WASAPI audio start failed; continuing video-only");
+                    handle.update_audio_tracks(Vec::new());
                     None
                 }
             },
             Err(err) => {
                 tracing::warn!(error = %err, "WASAPI audio init failed; continuing video-only");
+                handle.update_audio_tracks(Vec::new());
                 None
             }
         };
@@ -841,6 +889,7 @@ mod win_main {
         let mut last_resyncs = 0u64;
         let mut pending_idr = true;
         let mut last_idr_pts: Option<ClockUs> = None;
+        let mut pending_frame: Option<VideoFrame> = None;
         let gop_interval_us = i64::from(cfg.encoder.keyframe_interval_secs.max(1)) * 1_000_000;
 
         while !stop_flag.load(Ordering::Acquire) {
@@ -862,41 +911,55 @@ mod win_main {
                 }
             }
 
-            let step = supervisor.poll_next(&mut capture);
-            if step.state != last_state {
-                last_state = step.state;
-                let detail = step.last_error.as_ref().map(ToString::to_string);
-                handle.set_replay_state(step.state, detail);
-            }
-            if step.is_hdr_active != last_hdr {
-                last_hdr = step.is_hdr_active;
-                handle.update_pipeline_telemetry(
-                    Some(gpu_name.clone()),
-                    Some(encoder.backend()),
-                    Some(encoder.codec()),
-                    out_width,
-                    out_height,
-                    fps,
-                    last_hdr,
-                    optimus_active,
-                );
-            }
-
-            if step.request_idr_keyframe {
-                encoder.request_keyframe();
-                pending_idr = true;
-            }
-
-            if step.backoff_ms > 0 {
-                sleep_interruptible(Duration::from_millis(step.backoff_ms), stop_flag);
-                continue;
-            }
-
             let now_us = qpc_now_us();
             let emit_pts = match pacer.next_tick_due(now_us) {
-                TickAction::Wait(wait_dur) => {
-                    if step.frame.is_none() {
-                        sleep_interruptible(wait_dur.min(Duration::from_millis(8)), stop_flag);
+                TickAction::Wait(rem) => {
+                    if pending_frame.is_some() {
+                        // A fresh frame is already staged for the upcoming pacer slot; sleep the
+                        // remaining interval instead of burning GPU converting surplus frames.
+                        sleep_interruptible(rem.min(Duration::from_millis(8)), stop_flag);
+                        continue;
+                    }
+
+                    let bounded_ms = (rem.as_millis() as u32).clamp(1, 16);
+                    capture.set_acquire_timeout_ms(bounded_ms);
+                    let step = supervisor.poll_next(&mut capture);
+                    if matches!(step.last_error, Some(CaptureError::DeviceRemoved)) {
+                        if let Some(mut audio) = audio_pipeline.take() {
+                            let _ = audio.stop();
+                        }
+                        return Err(RetraceError::DeviceLost);
+                    }
+                    if step.state != last_state {
+                        last_state = step.state;
+                        let detail = step.last_error.as_ref().map(ToString::to_string);
+                        handle.set_replay_state(step.state, detail);
+                    }
+                    if step.is_hdr_active != last_hdr {
+                        last_hdr = step.is_hdr_active;
+                        handle.update_pipeline_telemetry(
+                            Some(gpu_name.clone()),
+                            Some(encoder.backend()),
+                            Some(encoder.codec()),
+                            out_width,
+                            out_height,
+                            fps,
+                            last_hdr,
+                            optimus_active,
+                        );
+                    }
+                    if step.request_idr_keyframe {
+                        encoder.request_keyframe();
+                        pending_idr = true;
+                    }
+                    if step.backoff_ms > 0 {
+                        sleep_interruptible(Duration::from_millis(step.backoff_ms), stop_flag);
+                        continue;
+                    }
+                    if let Some(frame) = step.frame {
+                        pending_frame = Some(frame);
+                    } else if capture.is_wgc() {
+                        sleep_interruptible(rem.min(Duration::from_millis(4)), stop_flag);
                     }
                     continue;
                 }
@@ -909,7 +972,47 @@ mod win_main {
                 last_resyncs = resyncs;
             }
 
-            let frame_opt = match step.frame {
+            if pending_frame.is_none() {
+                capture.set_acquire_timeout_ms(0);
+                let step = supervisor.poll_next(&mut capture);
+                if matches!(step.last_error, Some(CaptureError::DeviceRemoved)) {
+                    if let Some(mut audio) = audio_pipeline.take() {
+                        let _ = audio.stop();
+                    }
+                    return Err(RetraceError::DeviceLost);
+                }
+                if step.state != last_state {
+                    last_state = step.state;
+                    let detail = step.last_error.as_ref().map(ToString::to_string);
+                    handle.set_replay_state(step.state, detail);
+                }
+                if step.is_hdr_active != last_hdr {
+                    last_hdr = step.is_hdr_active;
+                    handle.update_pipeline_telemetry(
+                        Some(gpu_name.clone()),
+                        Some(encoder.backend()),
+                        Some(encoder.codec()),
+                        out_width,
+                        out_height,
+                        fps,
+                        last_hdr,
+                        optimus_active,
+                    );
+                }
+                if step.request_idr_keyframe {
+                    encoder.request_keyframe();
+                    pending_idr = true;
+                }
+                if step.backoff_ms > 0 {
+                    sleep_interruptible(Duration::from_millis(step.backoff_ms), stop_flag);
+                    continue;
+                }
+                if let Some(frame) = step.frame {
+                    pending_frame = Some(frame);
+                }
+            }
+
+            let frame_opt = match pending_frame.take() {
                 Some(mut f) => {
                     f.pts_us = emit_pts;
                     Some(f)
@@ -1087,11 +1190,13 @@ mod win_main {
 
         // Background initial gallery sync.
         let sync_handle = handle.clone();
-        tokio::task::spawn_blocking(move || {
+        let sync_task = tokio::task::spawn_blocking(move || {
             if let Err(err) = sync_handle.sync_gallery() {
                 tracing::debug!(error = %err, "initial gallery sync skipped");
             }
         });
+
+        let mut background_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
 
         // Start Global Hotkey listener (RegisterHotKey + optional WM_INPUT fallback).
         let hotkey_guard = match GlobalHotkeyService::start(&hotkey_cfg) {
@@ -1100,33 +1205,57 @@ mod win_main {
                 hardware.attach_hotkey_service(Arc::clone(&svc));
                 let hk_handle = handle.clone();
                 let hk_hw = Arc::clone(&hardware);
-                tokio::spawn(async move {
-                    while let Some(evt) = hk_rx.recv().await {
-                        match evt {
-                            HotkeyEvent::Triggered(HotkeyAction::SaveReplay) => {
-                                let save_h = hk_handle.clone();
-                                tokio::spawn(async move {
-                                    if let Err(err) = save_h.trigger_save_replay(None).await {
-                                        tracing::warn!(error = %err, "hotkey SaveReplay failed");
+                let mut hk_shutdown = handle.subscribe_shutdown();
+                let task = tokio::spawn(async move {
+                    loop {
+                        if *hk_shutdown.borrow() {
+                            break;
+                        }
+                        tokio::select! {
+                            changed = hk_shutdown.changed() => {
+                                if changed.is_err() || *hk_shutdown.borrow() {
+                                    break;
+                                }
+                            }
+                            maybe_evt = hk_rx.recv() => {
+                                let Some(evt) = maybe_evt else {
+                                    break;
+                                };
+                                match evt {
+                                    HotkeyEvent::Triggered(HotkeyAction::SaveReplay) => {
+                                        let save_h = hk_handle.clone();
+                                        tokio::spawn(async move {
+                                            if let Err(err) = save_h.trigger_save_replay(None).await {
+                                                tracing::warn!(error = %err, "hotkey SaveReplay failed");
+                                            }
+                                        });
                                     }
-                                });
-                            }
-                            HotkeyEvent::Triggered(HotkeyAction::ToggleBuffer) => {
-                                if let Err(err) = hk_handle.toggle_buffer() {
-                                    tracing::warn!(error = %err, "hotkey ToggleBuffer failed");
+                                    HotkeyEvent::Triggered(HotkeyAction::ToggleBuffer) => {
+                                        let toggle_h = hk_handle.clone();
+                                        tokio::spawn(async move {
+                                            if let Err(err) = toggle_h.toggle_buffer_async().await {
+                                                tracing::warn!(error = %err, "hotkey ToggleBuffer failed");
+                                                toggle_h.notify_error(
+                                                    "Tampon Değiştirilemedi",
+                                                    &err.to_string(),
+                                                );
+                                            }
+                                        });
+                                    }
+                                    HotkeyEvent::Triggered(HotkeyAction::ToggleMicMute) => {
+                                        if let Err(err) = hk_hw.toggle_mic_mute() {
+                                            tracing::warn!(error = %err, "hotkey ToggleMicMute failed");
+                                        }
+                                    }
+                                    HotkeyEvent::Conflict { hotkey, reason, .. } => {
+                                        hk_handle.report_hotkey_conflict(hotkey, reason);
+                                    }
                                 }
-                            }
-                            HotkeyEvent::Triggered(HotkeyAction::ToggleMicMute) => {
-                                if let Err(err) = hk_hw.toggle_mic_mute() {
-                                    tracing::warn!(error = %err, "hotkey ToggleMicMute failed");
-                                }
-                            }
-                            HotkeyEvent::Conflict { hotkey, reason, .. } => {
-                                hk_handle.report_hotkey_conflict(hotkey, reason);
                             }
                         }
                     }
                 });
+                background_tasks.push(task);
                 Some(svc)
             }
             Err(err) => {
@@ -1146,73 +1275,149 @@ mod win_main {
                 let tray = Arc::new(tray);
                 let tray_handle = handle.clone();
                 let tray_hw = Arc::clone(&hardware);
-                tokio::spawn(async move {
-                    while let Some(action) = tray_rx.recv().await {
-                        match action {
-                            TrayAction::OpenUi => {
-                                if let Err(err) = spawn_retrace_ui() {
-                                    tracing::warn!(error = %err, "failed to launch retrace-ui.exe");
+                let mut action_shutdown = handle.subscribe_shutdown();
+                let action_task = tokio::spawn(async move {
+                    loop {
+                        if *action_shutdown.borrow() {
+                            break;
+                        }
+                        tokio::select! {
+                            changed = action_shutdown.changed() => {
+                                if changed.is_err() || *action_shutdown.borrow() {
+                                    break;
                                 }
                             }
-                            TrayAction::SaveReplay => {
-                                let save_h = tray_handle.clone();
-                                tokio::spawn(async move {
-                                    if let Err(err) = save_h.trigger_save_replay(None).await {
-                                        tracing::warn!(error = %err, "tray SaveReplay failed");
+                            maybe_action = tray_rx.recv() => {
+                                let Some(action) = maybe_action else {
+                                    break;
+                                };
+                                match action {
+                                    TrayAction::OpenUi => {
+                                        let err_h = tray_handle.clone();
+                                        tokio::spawn(async move {
+                                            match tokio::task::spawn_blocking(spawn_retrace_ui).await {
+                                                Ok(Ok(())) => {}
+                                                Ok(Err(err)) => {
+                                                    tracing::warn!(error = %err, "failed to launch retrace-ui.exe");
+                                                    err_h.notify_error("Retrace UI Açılamadı", &err.to_string());
+                                                }
+                                                Err(err) => {
+                                                    tracing::warn!(error = %err, "spawn_retrace_ui task failed");
+                                                }
+                                            }
+                                        });
                                     }
-                                });
-                            }
-                            TrayAction::ToggleBuffer => {
-                                if let Err(err) = tray_handle.toggle_buffer() {
-                                    tracing::warn!(error = %err, "tray ToggleBuffer failed");
+                                    TrayAction::SaveReplay => {
+                                        let save_h = tray_handle.clone();
+                                        tokio::spawn(async move {
+                                            if let Err(err) = save_h.trigger_save_replay(None).await {
+                                                tracing::warn!(error = %err, "tray SaveReplay failed");
+                                            }
+                                        });
+                                    }
+                                    TrayAction::ToggleBuffer => {
+                                        let toggle_h = tray_handle.clone();
+                                        tokio::spawn(async move {
+                                            if let Err(err) = toggle_h.toggle_buffer_async().await {
+                                                tracing::warn!(error = %err, "tray ToggleBuffer failed");
+                                                toggle_h.notify_error(
+                                                    "Tampon Değiştirilemedi",
+                                                    &err.to_string(),
+                                                );
+                                            }
+                                        });
+                                    }
+                                    TrayAction::OpenClipsFolder => {
+                                        let dir = tray_handle.get_config().replay.output_dir;
+                                        let hw = Arc::clone(&tray_hw);
+                                        let err_h = tray_handle.clone();
+                                        tokio::spawn(async move {
+                                            match tokio::task::spawn_blocking(move || hw.open_clips_folder(&dir)).await {
+                                                Ok(Ok(())) => {}
+                                                Ok(Err(err)) => {
+                                                    tracing::warn!(error = %err, "tray OpenClipsFolder failed");
+                                                    err_h.notify_error("Klasör Açılamadı", &err.to_string());
+                                                }
+                                                Err(err) => {
+                                                    tracing::warn!(error = %err, "open_clips_folder task failed");
+                                                }
+                                            }
+                                        });
+                                    }
+                                    TrayAction::Exit => {
+                                        let _ = tray_handle.stop_buffer_async().await;
+                                        tray_handle.request_shutdown();
+                                        break;
+                                    }
                                 }
-                            }
-                            TrayAction::OpenClipsFolder => {
-                                let dir = tray_handle.get_config().replay.output_dir;
-                                if let Err(err) = tray_hw.open_clips_folder(&dir) {
-                                    tracing::warn!(error = %err, "tray OpenClipsFolder failed");
-                                }
-                            }
-                            TrayAction::Exit => {
-                                let _ = tray_handle.stop_buffer();
-                                tray_handle.request_shutdown();
-                                break;
                             }
                         }
                     }
                 });
+                background_tasks.push(action_task);
 
                 // Keep tray status dot and tooltip synchronized with live EngineEvents.
                 let tray_sync = Arc::clone(&tray);
                 let sync_h = handle.clone();
                 let mut ev_rx = handle.subscribe_events();
-                tokio::spawn(async move {
-                    while let Ok(evt) = ev_rx.recv().await {
-                        match evt {
-                            EngineEvent::TelemetryTick(tel) => {
-                                let hk = sync_h.get_config().hotkeys.save_replay;
-                                tray_sync.update_status(
-                                    TrayStatus::from_telemetry(&tel),
-                                    format_tray_tooltip(&tel),
-                                    tel.state != ReplayState::Stopped,
-                                    hk,
-                                );
+                let mut sync_shutdown = handle.subscribe_shutdown();
+                let tray_sync_task = tokio::spawn(async move {
+                    loop {
+                        if *sync_shutdown.borrow() {
+                            break;
+                        }
+                        tokio::select! {
+                            changed = sync_shutdown.changed() => {
+                                if changed.is_err() || *sync_shutdown.borrow() {
+                                    break;
+                                }
                             }
-                            EngineEvent::RecoveryStateChanged { .. }
-                            | EngineEvent::HotkeyConflict { .. } => {
-                                let tel = sync_h.get_status();
-                                let hk = sync_h.get_config().hotkeys.save_replay;
-                                tray_sync.update_status(
-                                    TrayStatus::from_telemetry(&tel),
-                                    format_tray_tooltip(&tel),
-                                    tel.state != ReplayState::Stopped,
-                                    hk,
-                                );
+                            evt_res = ev_rx.recv() => {
+                                match evt_res {
+                                    Ok(EngineEvent::TelemetryTick(tel)) => {
+                                        let hk = sync_h.get_config().hotkeys.save_replay;
+                                        tray_sync.update_status(
+                                            TrayStatus::from_telemetry(&tel),
+                                            format_tray_tooltip(&tel),
+                                            tel.state != ReplayState::Stopped,
+                                            hk,
+                                        );
+                                    }
+                                    Ok(
+                                        EngineEvent::RecoveryStateChanged { .. }
+                                        | EngineEvent::HotkeyConflict { .. },
+                                    ) => {
+                                        let tel = sync_h.get_status();
+                                        let hk = sync_h.get_config().hotkeys.save_replay;
+                                        tray_sync.update_status(
+                                            TrayStatus::from_telemetry(&tel),
+                                            format_tray_tooltip(&tel),
+                                            tel.state != ReplayState::Stopped,
+                                            hk,
+                                        );
+                                    }
+                                    Ok(_) => {}
+                                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                                        tracing::debug!(
+                                            skipped,
+                                            "tray sync lagged behind engine event stream"
+                                        );
+                                        let tel = sync_h.get_status();
+                                        let hk = sync_h.get_config().hotkeys.save_replay;
+                                        tray_sync.update_status(
+                                            TrayStatus::from_telemetry(&tel),
+                                            format_tray_tooltip(&tel),
+                                            tel.state != ReplayState::Stopped,
+                                            hk,
+                                        );
+                                    }
+                                    Err(broadcast::error::RecvError::Closed) => break,
+                                }
                             }
-                            _ => {}
                         }
                     }
                 });
+                background_tasks.push(tray_sync_task);
 
                 Some(tray)
             }
@@ -1222,16 +1427,39 @@ mod win_main {
             }
         };
 
-        if auto_start && let Err(err) = handle.start_buffer() {
+        if auto_start && let Err(err) = handle.start_buffer_async().await {
             tracing::error!(error = %err, "failed to auto-start replay buffer");
         }
 
         tracing::info!(endpoint = %endpoint, "retrace-engine listening");
         let run_result = orchestrator.run().await;
 
-        let _ = hardware.stop_buffer();
+        // Deterministic teardown order:
+        // 1. Signal shutdown so hotkey/tray tasks exit promptly.
+        // 2. Stop capture worker on blocking pool so its EngineHandle drops cleanly.
+        // 3. Join (or abort on timeout) all background tasks so all Arc<TrayController> &
+        //    Arc<EngineState> references held by tasks are released.
+        // 4. Detach hardware cyclic references before dropping tray/hotkey guards and state.
+        handle.request_shutdown();
+        let stop_hw = Arc::clone(&hardware);
+        let _ = tokio::task::spawn_blocking(move || stop_hw.stop_buffer()).await;
+
+        for mut task in background_tasks {
+            if tokio::time::timeout(Duration::from_secs(2), &mut task)
+                .await
+                .is_err()
+            {
+                task.abort();
+                let _ = task.await;
+            }
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(2), sync_task).await;
+
+        hardware.detach();
+        drop(handle);
         drop(tray_guard);
         drop(hotkey_guard);
+        drop(hardware);
         run_result
     }
 }

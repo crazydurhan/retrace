@@ -270,11 +270,10 @@ mod win_impl {
         RID_INPUT, RIDEV_INPUTSINK, RIDEV_REMOVE, RIM_TYPEKEYBOARD, RegisterRawInputDevices,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-        GWLP_USERDATA, GetMessageW, GetWindowLongPtrW, HWND_MESSAGE, MSG, PostMessageW,
-        PostQuitMessage, RegisterClassExW, SetWindowLongPtrW, TranslateMessage, UnregisterClassW,
-        WINDOW_EX_STYLE, WINDOW_STYLE, WM_DESTROY, WM_HOTKEY, WM_INPUT, WM_NCCREATE, WM_USER,
-        WNDCLASSEXW,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
+        GetMessageW, GetWindowLongPtrW, HWND_MESSAGE, MSG, PostMessageW, PostQuitMessage,
+        RegisterClassExW, SetWindowLongPtrW, TranslateMessage, UnregisterClassW, WINDOW_EX_STYLE,
+        WINDOW_STYLE, WM_DESTROY, WM_HOTKEY, WM_INPUT, WM_USER, WNDCLASSEXW,
     };
     use windows::core::PCWSTR;
 
@@ -588,16 +587,6 @@ mod win_impl {
         lparam: LPARAM,
     ) -> LRESULT {
         match msg {
-            WM_NCCREATE => {
-                let cs = lparam.0 as *const CREATESTRUCTW;
-                if !cs.is_null() {
-                    let state_ptr = unsafe { (*cs).lpCreateParams };
-                    unsafe {
-                        SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
-                    }
-                }
-                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-            }
             WM_HOTKEY => {
                 let ptr =
                     unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut HotkeyWindowState;
@@ -767,7 +756,6 @@ mod win_impl {
             pressed_vkeys: HashSet::new(),
             last_triggered: HashMap::new(),
         });
-        let state_ptr = Box::into_raw(state);
 
         let hwnd = match unsafe {
             CreateWindowExW(
@@ -782,13 +770,12 @@ mod win_impl {
                 Some(HWND_MESSAGE),
                 None,
                 Some(hinstance),
-                Some(state_ptr.cast()),
+                None,
             )
         } {
             Ok(h) => h,
             Err(err) => {
                 unsafe {
-                    drop(Box::from_raw(state_ptr));
                     let _ = UnregisterClassW(PCWSTR(class_name.as_ptr()), Some(hinstance));
                 }
                 let _ = ready_tx.send(Err(RetraceError::Unsupported(format!(
@@ -798,8 +785,12 @@ mod win_impl {
             }
         };
 
-        // Perform initial hotkey registration on the owning Win32 thread before signaling ready.
+        // Transfer state ownership to GWLP_USERDATA strictly after window creation succeeds so
+        // WM_DESTROY frees it exactly once and failed CreateWindowExW never causes a double-free.
+        let state_ptr = Box::into_raw(state);
         unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
+            // Perform initial hotkey registration on the owning Win32 thread before signaling ready.
             (*state_ptr).apply_config(hwnd);
         }
 
