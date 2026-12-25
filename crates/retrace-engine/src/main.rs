@@ -1,0 +1,1237 @@
+//! `retrace-engine` background daemon executable.
+//!
+//! - On Windows (`#[cfg(windows)]`): acquires `Local\RetraceEngineSingleton` single-instance mutex,
+//!   wires DXGI DDA1 / WGC monitor capture, NVENC / Media Foundation HMFT hardware video encoding,
+//!   WASAPI multi-source audio + MF AAC encoding, global `RegisterHotKey` + `WM_INPUT` listener,
+//!   anti-cheat-safe layered toast pill overlay, WASAPI chime player, and system tray icon into
+//!   [`retrace_engine::EngineOrchestrator`].
+//! - On Unix/Linux (`#[cfg(not(windows))]`): runs a headless IPC daemon over Unix Domain Socket
+//!   handling `Ctrl-C` and `ShutdownEngine` gracefully.
+
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+use std::path::{Path, PathBuf};
+
+use retrace_config::{ConfigLoadStatus, ConfigStore, RetraceConfig, default_config_path};
+use retrace_core::CodecExtradata;
+use retrace_ipc::default_endpoint;
+
+fn init_tracing() {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_target(true)
+        .try_init();
+}
+
+fn default_data_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(appdata) = std::env::var_os("APPDATA")
+            && !appdata.is_empty()
+        {
+            return PathBuf::from(appdata).join("Retrace");
+        }
+        PathBuf::from("Retrace")
+    }
+
+    #[cfg(not(windows))]
+    {
+        if let Some(xdg_data) = std::env::var_os("XDG_DATA_HOME")
+            && !xdg_data.is_empty()
+        {
+            return PathBuf::from(xdg_data).join("retrace");
+        }
+        if let Some(home) = std::env::var_os("HOME")
+            && !home.is_empty()
+        {
+            return PathBuf::from(home)
+                .join(".local")
+                .join("share")
+                .join("retrace");
+        }
+        PathBuf::from(".retrace")
+    }
+}
+
+fn load_initial_config(config_path: &Path) -> RetraceConfig {
+    match ConfigStore::load_or_default(config_path) {
+        Ok((cfg, ConfigLoadStatus::Loaded)) => {
+            tracing::info!(path = %config_path.display(), "loaded Retrace configuration");
+            cfg
+        }
+        Ok((cfg, ConfigLoadStatus::Defaulted)) => {
+            tracing::info!(
+                path = %config_path.display(),
+                "no config.toml found; using defaults"
+            );
+            cfg
+        }
+        Ok((cfg, ConfigLoadStatus::RecoveredFromCorrupt)) => {
+            tracing::warn!(
+                path = %config_path.display(),
+                "corrupt config.toml was backed up and restored to defaults"
+            );
+            cfg
+        }
+        Err(err) => {
+            tracing::error!(
+                path = %config_path.display(),
+                error = %err,
+                "failed to load config.toml; falling back to defaults"
+            );
+            RetraceConfig::default()
+        }
+    }
+}
+
+fn placeholder_video_extradata(cfg: &RetraceConfig) -> CodecExtradata {
+    CodecExtradata::new(
+        cfg.encoder.codec,
+        cfg.video.output_width.unwrap_or(1920),
+        cfg.video.output_height.unwrap_or(1080),
+        cfg.video.fps.max(1),
+        1,
+        Vec::<u8>::new(),
+    )
+}
+
+#[tokio::main]
+async fn main() {
+    init_tracing();
+
+    #[cfg(windows)]
+    {
+        if let Err(err) = win_main::run().await {
+            tracing::error!(error = %err, "retrace-engine exited with error");
+            std::process::exit(1);
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        if let Err(err) = unix_main::run().await {
+            tracing::error!(error = %err, "retrace-engine exited with error");
+            std::process::exit(1);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod unix_main {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use retrace_core::{RetraceError, TracingNotifier};
+    use retrace_engine::{EngineOrchestrator, EngineOrchestratorOptions, NullHardwareProvider};
+
+    use super::{
+        default_config_path, default_data_dir, default_endpoint, load_initial_config,
+        placeholder_video_extradata,
+    };
+
+    pub async fn run() -> Result<(), RetraceError> {
+        let config_path = default_config_path();
+        let config = load_initial_config(&config_path);
+        let data_dir = default_data_dir();
+        let gallery_db_path = data_dir.join("gallery.db");
+        let thumb_cache_dir = data_dir.join("thumbs");
+        let endpoint = default_endpoint();
+
+        let orchestrator = EngineOrchestrator::bind(EngineOrchestratorOptions {
+            initial_video_extradata: placeholder_video_extradata(&config),
+            initial_audio_tracks: Vec::new(),
+            config,
+            config_path,
+            ipc_endpoint: endpoint.clone(),
+            gallery_db_path,
+            thumb_cache_dir,
+            notifier: Arc::new(TracingNotifier),
+            hardware: Arc::new(NullHardwareProvider::new()),
+            telemetry_tick_interval: Duration::from_secs(1),
+        })
+        .await?;
+
+        let handle = orchestrator.handle();
+        let sync_handle = handle.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Err(err) = sync_handle.sync_gallery() {
+                tracing::debug!(error = %err, "initial gallery sync skipped");
+            }
+        });
+
+        let ctrl_c_handle = handle.clone();
+        tokio::spawn(async move {
+            if tokio::signal::ctrl_c().await.is_ok() {
+                tracing::info!("received Ctrl-C; shutting down retrace-engine");
+                ctrl_c_handle.request_shutdown();
+            }
+        });
+
+        tracing::info!(endpoint = %endpoint, "retrace-engine headless daemon listening");
+        orchestrator.run().await
+    }
+}
+
+#[cfg(windows)]
+mod win_main {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex, OnceLock, RwLock};
+    use std::thread::{self, JoinHandle};
+    use std::time::Duration;
+
+    use retrace_audio_win::{
+        WasapiCaptureManager, enumerate_audio_devices, supports_process_loopback,
+    };
+    use retrace_capture_win::{
+        AdapterTopology, CaptureBackend, CaptureError, CaptureSessionConfig, CaptureSupervisor,
+        DxgiDda1Capture, EncodeDeviceTarget, FramePacer, TickAction, TransferMode,
+        WgcMonitorCapture, create_capture_d3d11_device, enumerate_adapters, enumerate_monitors,
+        luid_to_u64, qpc_now_us, select_monitor,
+    };
+    use retrace_config::RetraceConfig;
+    use retrace_core::{
+        AudioCapturePipeline, ClockUs, EncoderBackendKind, GpuVendor, MonitorInfo, Notifier,
+        ReplayState, RetraceError, SaveNotification, TracingNotifier, VideoFrame,
+    };
+    use retrace_encode_win::{
+        EncoderFactory, EncoderInitParams, WindowsEncoderProvider, probe_gpu_encoders_with_adapters,
+    };
+    use retrace_engine::chime::ChimePlayer;
+    use retrace_engine::hotkey::{GlobalHotkeyService, HotkeyAction, HotkeyEvent};
+    use retrace_engine::orchestrator::{
+        EngineHandle, EngineHardwareProvider, EngineOrchestrator, EngineOrchestratorOptions,
+        HardwareInventory,
+    };
+    use retrace_engine::toast_pill::{PillAccent, ToastPillOverlay};
+    use retrace_engine::tray::{
+        TrayAction, TrayController, TrayStatus, format_tray_tooltip, open_clips_folder,
+        spawn_retrace_ui,
+    };
+    use retrace_ipc::EngineEvent;
+    use windows::Win32::Foundation::{
+        CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, RPC_E_CHANGED_MODE, S_FALSE, S_OK,
+    };
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_NOT_FOUND, IDXGIAdapter1,
+        IDXGIFactory1,
+    };
+    use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+    use windows::Win32::System::Threading::{
+        CreateMutexW, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+        QueryFullProcessImageNameW,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId,
+    };
+    use windows::core::{PCWSTR, PWSTR};
+
+    use super::{
+        default_config_path, default_data_dir, default_endpoint, load_initial_config,
+        placeholder_video_extradata,
+    };
+
+    const SINGLETON_MUTEX_NAME: &str = r"Local\RetraceEngineSingleton";
+
+    struct SingleInstanceMutex(HANDLE);
+
+    impl SingleInstanceMutex {
+        fn try_acquire() -> Result<Option<Self>, RetraceError> {
+            let wide: Vec<u16> = OsStr::new(SINGLETON_MUTEX_NAME)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let handle = unsafe { CreateMutexW(None, false, PCWSTR(wide.as_ptr())) }
+                .map_err(|e| RetraceError::Unsupported(format!("CreateMutexW failed: {e}")))?;
+            let last_err = unsafe { GetLastError() };
+            if last_err == ERROR_ALREADY_EXISTS {
+                unsafe {
+                    let _ = CloseHandle(handle);
+                }
+                return Ok(None);
+            }
+            Ok(Some(Self(handle)))
+        }
+    }
+
+    impl Drop for SingleInstanceMutex {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    struct ComMtaGuard {
+        should_uninit: bool,
+    }
+
+    impl ComMtaGuard {
+        fn enter() -> Self {
+            let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+            let should_uninit = hr == S_OK || hr == S_FALSE;
+            if !should_uninit && hr != RPC_E_CHANGED_MODE {
+                tracing::warn!(?hr, "CoInitializeEx(MTA) failed on capture worker thread");
+            }
+            Self { should_uninit }
+        }
+    }
+
+    impl Drop for ComMtaGuard {
+        fn drop(&mut self) {
+            if self.should_uninit {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    struct WindowsNotifier {
+        config: Arc<RwLock<RetraceConfig>>,
+        toast: Option<ToastPillOverlay>,
+        chime: Option<ChimePlayer>,
+    }
+
+    impl WindowsNotifier {
+        fn new(config: Arc<RwLock<RetraceConfig>>) -> Self {
+            let toast = match ToastPillOverlay::new() {
+                Ok(t) => Some(t),
+                Err(err) => {
+                    tracing::warn!(error = %err, "toast pill overlay unavailable");
+                    None
+                }
+            };
+            let chime = match ChimePlayer::new() {
+                Ok(c) => Some(c),
+                Err(err) => {
+                    tracing::warn!(error = %err, "WASAPI chime player unavailable");
+                    None
+                }
+            };
+            Self {
+                config,
+                toast,
+                chime,
+            }
+        }
+    }
+
+    impl Notifier for WindowsNotifier {
+        fn notify_clip_saved(&self, notification: &SaveNotification) {
+            TracingNotifier.notify_clip_saved(notification);
+            let notif_cfg = self
+                .config
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .notifications
+                .clone();
+            if notif_cfg.overlay_enabled
+                && let Some(toast) = &self.toast
+            {
+                toast.show_saved(notification, notif_cfg.corner, notif_cfg.duration_ms);
+            }
+            if notif_cfg.chime_enabled
+                && let Some(chime) = &self.chime
+            {
+                chime.play(notif_cfg.chime_volume);
+            }
+        }
+
+        fn notify_error(&self, title: &str, message: &str) {
+            TracingNotifier.notify_error(title, message);
+            let notif_cfg = self
+                .config
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .notifications
+                .clone();
+            if notif_cfg.overlay_enabled
+                && let Some(toast) = &self.toast
+            {
+                toast.show_alert(
+                    title,
+                    message,
+                    PillAccent::Error,
+                    notif_cfg.corner,
+                    notif_cfg.duration_ms.max(3_000),
+                );
+            }
+        }
+
+        fn notify_hotkey_conflict(&self, hotkey: &str, reason: &str) {
+            TracingNotifier.notify_hotkey_conflict(hotkey, reason);
+            let notif_cfg = self
+                .config
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .notifications
+                .clone();
+            if notif_cfg.overlay_enabled
+                && let Some(toast) = &self.toast
+            {
+                toast.show_alert(
+                    "Kısayol Çakışması",
+                    &format!("{hotkey} başka bir uygulama tarafından kullanılıyor"),
+                    PillAccent::Warning,
+                    notif_cfg.corner,
+                    notif_cfg.duration_ms.max(3_500),
+                );
+            }
+        }
+
+        fn notify_encoder_fallback(
+            &self,
+            requested: EncoderBackendKind,
+            active: EncoderBackendKind,
+            reason: &str,
+        ) {
+            TracingNotifier.notify_encoder_fallback(requested, active, reason);
+            let notif_cfg = self
+                .config
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .notifications
+                .clone();
+            if notif_cfg.overlay_enabled
+                && let Some(toast) = &self.toast
+            {
+                toast.show_alert(
+                    "Kodlayıcı Yedek Modu",
+                    &format!("{requested} -> {active}"),
+                    PillAccent::Warning,
+                    notif_cfg.corner,
+                    notif_cfg.duration_ms.max(3_500),
+                );
+            }
+        }
+    }
+
+    struct ActiveCaptureWorker {
+        stop_flag: Arc<AtomicBool>,
+        handle: Option<JoinHandle<()>>,
+    }
+
+    impl ActiveCaptureWorker {
+        fn stop(&mut self) {
+            self.stop_flag.store(true, Ordering::Release);
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    impl Drop for ActiveCaptureWorker {
+        fn drop(&mut self) {
+            self.stop();
+        }
+    }
+
+    struct WindowsHardwareRuntime {
+        shared_config: Arc<RwLock<RetraceConfig>>,
+        engine_handle: OnceLock<EngineHandle>,
+        hotkey_service: Mutex<Option<Arc<GlobalHotkeyService>>>,
+        worker: Mutex<Option<ActiveCaptureWorker>>,
+        mic_muted: Arc<AtomicBool>,
+    }
+
+    impl WindowsHardwareRuntime {
+        fn new(shared_config: Arc<RwLock<RetraceConfig>>) -> Self {
+            Self {
+                shared_config,
+                engine_handle: OnceLock::new(),
+                hotkey_service: Mutex::new(None),
+                worker: Mutex::new(None),
+                mic_muted: Arc::new(AtomicBool::new(false)),
+            }
+        }
+
+        fn attach_engine_handle(&self, handle: EngineHandle) {
+            let _ = self.engine_handle.set(handle);
+        }
+
+        fn attach_hotkey_service(&self, svc: Arc<GlobalHotkeyService>) {
+            let mut guard = self
+                .hotkey_service
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *guard = Some(svc);
+        }
+    }
+
+    impl EngineHardwareProvider for WindowsHardwareRuntime {
+        fn list_hardware(&self) -> HardwareInventory {
+            let (adapters, encoders) = match probe_gpu_encoders_with_adapters() {
+                Ok(pair) => pair,
+                Err(_) => (enumerate_adapters().unwrap_or_default(), Vec::new()),
+            };
+            let monitors = enumerate_monitors().unwrap_or_default();
+            let audio_devices = enumerate_audio_devices().unwrap_or_default();
+            let process_loopback_supported = supports_process_loopback();
+            HardwareInventory {
+                adapters,
+                encoders,
+                monitors,
+                audio_devices,
+                process_loopback_supported,
+            }
+        }
+
+        fn active_app_name(&self) -> String {
+            query_foreground_app_name()
+        }
+
+        fn start_buffer(&self) -> Result<(), RetraceError> {
+            let Some(handle) = self.engine_handle.get().cloned() else {
+                return Err(RetraceError::Capture(
+                    "engine handle not yet attached".to_string(),
+                ));
+            };
+
+            let mut guard = self.worker.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.is_some() {
+                return Ok(());
+            }
+
+            let cfg = self
+                .shared_config
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let stop_flag = Arc::new(AtomicBool::new(false));
+            let thread_stop = Arc::clone(&stop_flag);
+            let thread_mic = Arc::clone(&self.mic_muted);
+
+            let join = thread::Builder::new()
+                .name("retrace-capture-encode".to_string())
+                .spawn(move || {
+                    run_capture_encode_worker(cfg, handle, thread_stop, thread_mic);
+                })
+                .map_err(|e| {
+                    RetraceError::Capture(format!("failed to spawn capture/encode worker: {e}"))
+                })?;
+
+            *guard = Some(ActiveCaptureWorker {
+                stop_flag,
+                handle: Some(join),
+            });
+            Ok(())
+        }
+
+        fn stop_buffer(&self) -> Result<(), RetraceError> {
+            let mut guard = self.worker.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(mut worker) = guard.take() {
+                worker.stop();
+            }
+            Ok(())
+        }
+
+        fn apply_config(&self, config: &RetraceConfig) -> Result<(), RetraceError> {
+            let prev = {
+                let mut guard = self
+                    .shared_config
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                let old = guard.clone();
+                *guard = config.clone();
+                old
+            };
+
+            if prev.hotkeys != config.hotkeys
+                && let Some(svc) = self
+                    .hotkey_service
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+            {
+                if let Some(handle) = self.engine_handle.get() {
+                    handle.clear_hotkey_conflict();
+                }
+                svc.update_config(&config.hotkeys);
+            }
+
+            let pipeline_changed = prev.video != config.video
+                || prev.encoder != config.encoder
+                || prev.audio != config.audio;
+
+            if pipeline_changed {
+                let was_running = self
+                    .worker
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_some();
+                if was_running {
+                    self.stop_buffer()?;
+                    self.start_buffer()?;
+                }
+            }
+
+            Ok(())
+        }
+
+        fn open_clips_folder(&self, dir: &Path) -> Result<(), RetraceError> {
+            open_clips_folder(dir)
+        }
+
+        fn toggle_mic_mute(&self) -> Result<bool, RetraceError> {
+            let prev = self.mic_muted.fetch_xor(true, Ordering::AcqRel);
+            let now_muted = !prev;
+            tracing::info!(muted = now_muted, "toggled microphone mute state");
+            Ok(now_muted)
+        }
+    }
+
+    enum WinCaptureBackend {
+        Dda(DxgiDda1Capture),
+        Wgc(WgcMonitorCapture),
+    }
+
+    impl WinCaptureBackend {
+        fn open(
+            session_cfg: CaptureSessionConfig,
+            encode_target: EncodeDeviceTarget,
+        ) -> Result<Self, RetraceError> {
+            match DxgiDda1Capture::new(session_cfg.clone(), Some(encode_target.clone())) {
+                Ok(dda) => Ok(Self::Dda(dda)),
+                Err(dda_err) => {
+                    tracing::warn!(
+                        error = %dda_err,
+                        "DxgiDda1Capture initialization failed; falling back to WgcMonitorCapture"
+                    );
+                    let wgc = WgcMonitorCapture::new(session_cfg, Some(encode_target))?;
+                    Ok(Self::Wgc(wgc))
+                }
+            }
+        }
+
+        fn monitor(&self) -> &MonitorInfo {
+            match self {
+                Self::Dda(c) => c.monitor(),
+                Self::Wgc(c) => c.monitor(),
+            }
+        }
+
+        fn repeat_last_frame(&self, pts_us: ClockUs) -> Option<VideoFrame> {
+            match self {
+                Self::Dda(c) => c.repeat_last_frame(pts_us),
+                Self::Wgc(c) => c.repeat_last_frame(pts_us),
+            }
+        }
+    }
+
+    impl CaptureBackend for WinCaptureBackend {
+        type Frame = VideoFrame;
+
+        fn acquire_next(&mut self) -> Result<Self::Frame, CaptureError> {
+            match self {
+                Self::Dda(c) => c.acquire_next(),
+                Self::Wgc(c) => c.acquire_next(),
+            }
+        }
+
+        fn reinitialize(&mut self, hdr_hint: Option<bool>) -> Result<(), CaptureError> {
+            match self {
+                Self::Dda(c) => c.reinitialize(hdr_hint),
+                Self::Wgc(c) => c.reinitialize(hdr_hint),
+            }
+        }
+
+        fn is_hdr_active(&self) -> bool {
+            match self {
+                Self::Dda(c) => c.is_hdr_active(),
+                Self::Wgc(c) => c.is_hdr_active(),
+            }
+        }
+    }
+
+    fn find_dxgi_adapter_by_luid(
+        target_luid: u64,
+    ) -> Result<(IDXGIAdapter1, String), RetraceError> {
+        let factory: IDXGIFactory1 = unsafe {
+            CreateDXGIFactory1()
+                .map_err(|e| RetraceError::Capture(format!("CreateDXGIFactory1 failed: {e}")))?
+        };
+
+        let mut idx = 0u32;
+        let mut fallback: Option<(IDXGIAdapter1, String)> = None;
+        loop {
+            let adapter = match unsafe { factory.EnumAdapters1(idx) } {
+                Ok(a) => a,
+                Err(e) if e.code() == DXGI_ERROR_NOT_FOUND => break,
+                Err(e) => {
+                    return Err(RetraceError::Capture(format!(
+                        "EnumAdapters1({idx}) failed: {e}"
+                    )));
+                }
+            };
+            idx = idx.saturating_add(1);
+
+            let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
+                continue;
+            };
+            if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
+                continue;
+            }
+            let luid = luid_to_u64(desc.AdapterLuid);
+            let end = desc
+                .Description
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(desc.Description.len());
+            let name = String::from_utf16_lossy(&desc.Description[..end]);
+
+            if luid == target_luid {
+                return Ok((adapter, name));
+            }
+            if fallback.is_none() {
+                fallback = Some((adapter, name));
+            }
+        }
+
+        fallback.ok_or_else(|| {
+            RetraceError::Capture("no hardware DXGI graphics adapter found".to_string())
+        })
+    }
+
+    fn run_capture_encode_worker(
+        cfg: RetraceConfig,
+        handle: EngineHandle,
+        stop_flag: Arc<AtomicBool>,
+        mic_muted: Arc<AtomicBool>,
+    ) {
+        let _com = ComMtaGuard::enter();
+        let mut rebuild_backoff_ms: u64 = 150;
+
+        while !stop_flag.load(Ordering::Acquire) {
+            match run_capture_encode_session(&cfg, &handle, &stop_flag, &mic_muted) {
+                Ok(()) => break,
+                Err(err) => {
+                    if stop_flag.load(Ordering::Acquire) {
+                        break;
+                    }
+                    tracing::warn!(
+                        error = %err,
+                        backoff_ms = rebuild_backoff_ms,
+                        "capture/encode pipeline interrupted; recovering automatically"
+                    );
+                    handle.set_replay_state(ReplayState::Recovering, Some(err.to_string()));
+                    sleep_interruptible(Duration::from_millis(rebuild_backoff_ms), &stop_flag);
+                    rebuild_backoff_ms = (rebuild_backoff_ms * 2).min(2_000);
+                }
+            }
+        }
+    }
+
+    fn run_capture_encode_session(
+        cfg: &RetraceConfig,
+        handle: &EngineHandle,
+        stop_flag: &AtomicBool,
+        mic_muted: &AtomicBool,
+    ) -> Result<(), RetraceError> {
+        let adapters = enumerate_adapters()?;
+        let monitors = enumerate_monitors()?;
+        let target_monitor =
+            select_monitor(&monitors, &cfg.video.capture_target).ok_or_else(|| {
+                RetraceError::Capture("no active monitor matched capture_target".to_string())
+            })?;
+
+        let encode_luid = cfg
+            .encoder
+            .preferred_adapter_luid
+            .filter(|luid| adapters.iter().any(|a| a.luid == *luid))
+            .or_else(|| {
+                adapters
+                    .iter()
+                    .find(|a| a.vendor == GpuVendor::Nvidia)
+                    .map(|a| a.luid)
+            })
+            .unwrap_or(target_monitor.adapter_luid);
+
+        let (encode_adapter, gpu_name) = find_dxgi_adapter_by_luid(encode_luid)?;
+        let (encode_device, encode_context) = create_capture_d3d11_device(&encode_adapter)?;
+        let encode_target = EncodeDeviceTarget {
+            adapter_luid: encode_luid,
+            device: encode_device.clone(),
+            context: encode_context,
+        };
+
+        let fps = cfg.video.fps.max(1);
+        let session_cfg = CaptureSessionConfig {
+            target: cfg.video.capture_target.clone(),
+            output_width: cfg.video.output_width,
+            output_height: cfg.video.output_height,
+            target_fps: fps,
+            acquire_timeout_ms: (1_000 / fps).clamp(4, 33),
+        };
+
+        let mut capture = WinCaptureBackend::open(session_cfg, encode_target)?;
+        let active_mon = capture.monitor().clone();
+        let out_width = (cfg.video.output_width.unwrap_or(active_mon.width) & !1).max(2);
+        let out_height = (cfg.video.output_height.unwrap_or(active_mon.height) & !1).max(2);
+
+        let mut provider = WindowsEncoderProvider::with_probed_capabilities(encode_device)?;
+        let init_params = EncoderInitParams {
+            width: out_width,
+            height: out_height,
+            fps_num: fps,
+            fps_den: 1,
+            adapter_luid: Some(encode_luid),
+        };
+        let (mut encoder, report) = EncoderFactory::build_with_fallback_and_params(
+            &mut provider,
+            &cfg.encoder,
+            &init_params,
+        )?;
+
+        if let Some(reason) = report.fallback_reason {
+            let requested = report
+                .requested_backend
+                .unwrap_or(EncoderBackendKind::NvencNative);
+            handle.report_encoder_fallback(requested, report.active_backend, reason);
+        }
+
+        let mut last_extradata = encoder.extradata();
+        handle.update_video_extradata(last_extradata.clone());
+
+        let optimus_active = AdapterTopology::resolve(active_mon.adapter_luid, encode_luid)
+            != TransferMode::SameAdapterZeroCopy;
+        handle.update_pipeline_telemetry(
+            Some(gpu_name.clone()),
+            Some(encoder.backend()),
+            Some(encoder.codec()),
+            out_width,
+            out_height,
+            fps,
+            capture.is_hdr_active(),
+            optimus_active,
+        );
+        handle.set_replay_state(ReplayState::Buffering, None);
+
+        // Start optional WASAPI multi-track audio pipeline (never fatally blocks video if no audio device).
+        let initial_mic_muted = mic_muted.load(Ordering::Acquire);
+        let mut audio_pipeline = match WasapiCaptureManager::new(cfg.audio.clone()) {
+            Ok(mut mgr) => match mgr.start() {
+                Ok(()) => {
+                    if initial_mic_muted {
+                        let _ = mgr.set_mic_muted(true);
+                    }
+                    handle.update_audio_tracks(mgr.tracks());
+                    Some(mgr)
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "WASAPI audio start failed; continuing video-only");
+                    None
+                }
+            },
+            Err(err) => {
+                tracing::warn!(error = %err, "WASAPI audio init failed; continuing video-only");
+                None
+            }
+        };
+
+        let mut supervisor = CaptureSupervisor::new(100, 500);
+        let mut pacer = FramePacer::new(fps);
+        let mut last_state = ReplayState::Buffering;
+        let mut last_hdr = capture.is_hdr_active();
+        let mut last_mic_muted = initial_mic_muted;
+        let mut last_resyncs = 0u64;
+        let mut pending_idr = true;
+        let mut last_idr_pts: Option<ClockUs> = None;
+        let gop_interval_us = i64::from(cfg.encoder.keyframe_interval_secs.max(1)) * 1_000_000;
+
+        while !stop_flag.load(Ordering::Acquire) {
+            // Propagate runtime microphone mute toggle.
+            let desired_mute = mic_muted.load(Ordering::Acquire);
+            if desired_mute != last_mic_muted {
+                last_mic_muted = desired_mute;
+                if let Some(audio) = audio_pipeline.as_mut() {
+                    let _ = audio.set_mic_muted(desired_mute);
+                }
+            }
+
+            // Drain encoded audio packets into the ring buffer.
+            if let Some(audio) = audio_pipeline.as_mut()
+                && let Ok(pkts) = audio.drain_packets()
+            {
+                for pkt in pkts {
+                    handle.push_audio_packet(pkt);
+                }
+            }
+
+            let step = supervisor.poll_next(&mut capture);
+            if step.state != last_state {
+                last_state = step.state;
+                let detail = step.last_error.as_ref().map(ToString::to_string);
+                handle.set_replay_state(step.state, detail);
+            }
+            if step.is_hdr_active != last_hdr {
+                last_hdr = step.is_hdr_active;
+                handle.update_pipeline_telemetry(
+                    Some(gpu_name.clone()),
+                    Some(encoder.backend()),
+                    Some(encoder.codec()),
+                    out_width,
+                    out_height,
+                    fps,
+                    last_hdr,
+                    optimus_active,
+                );
+            }
+
+            if step.request_idr_keyframe {
+                encoder.request_keyframe();
+                pending_idr = true;
+            }
+
+            if step.backoff_ms > 0 {
+                sleep_interruptible(Duration::from_millis(step.backoff_ms), stop_flag);
+                continue;
+            }
+
+            let now_us = qpc_now_us();
+            let emit_pts = match pacer.next_tick_due(now_us) {
+                TickAction::Wait(wait_dur) => {
+                    if step.frame.is_none() {
+                        sleep_interruptible(wait_dur.min(Duration::from_millis(8)), stop_flag);
+                    }
+                    continue;
+                }
+                TickAction::EmitFrame(pts) => pts,
+            };
+
+            let resyncs = pacer.resync_count();
+            if resyncs > last_resyncs {
+                handle.record_dropped_frames(resyncs - last_resyncs);
+                last_resyncs = resyncs;
+            }
+
+            let frame_opt = match step.frame {
+                Some(mut f) => {
+                    f.pts_us = emit_pts;
+                    Some(f)
+                }
+                None => capture.repeat_last_frame(emit_pts),
+            };
+
+            let Some(frame) = frame_opt else {
+                continue;
+            };
+
+            // If display mode changed output dimensions mid-session, rebuild encoder cleanly.
+            if frame.width != out_width || frame.height != out_height {
+                if let Some(mut audio) = audio_pipeline.take() {
+                    let _ = audio.stop();
+                }
+                return Err(RetraceError::Capture(format!(
+                    "capture output geometry changed ({out_width}x{out_height} -> {}x{}); rebuilding encoder",
+                    frame.width, frame.height
+                )));
+            }
+
+            let periodic_idr = last_idr_pts
+                .is_none_or(|prev| emit_pts.0.saturating_sub(prev.0) >= gop_interval_us);
+            let force_keyframe = pending_idr || periodic_idr;
+
+            match encoder.encode(&frame, force_keyframe) {
+                Ok(packets) => {
+                    if force_keyframe {
+                        pending_idr = false;
+                        last_idr_pts = Some(emit_pts);
+                    }
+                    let current_extradata = encoder.extradata();
+                    if current_extradata != last_extradata {
+                        handle.update_video_extradata(current_extradata.clone());
+                        last_extradata = current_extradata;
+                    }
+                    for pkt in packets {
+                        handle.push_video_packet(pkt);
+                    }
+                }
+                Err(RetraceError::DeviceLost) => {
+                    if let Some(mut audio) = audio_pipeline.take() {
+                        let _ = audio.stop();
+                    }
+                    return Err(RetraceError::DeviceLost);
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "video encoder frame submission failed");
+                    handle.record_dropped_frames(1);
+                }
+            }
+        }
+
+        // Clean shutdown flush.
+        if let Ok(tail) = encoder.flush() {
+            for pkt in tail {
+                handle.push_video_packet(pkt);
+            }
+        }
+        if let Some(mut audio) = audio_pipeline {
+            if let Ok(pkts) = audio.drain_packets() {
+                for pkt in pkts {
+                    handle.push_audio_packet(pkt);
+                }
+            }
+            let _ = audio.stop();
+        }
+
+        Ok(())
+    }
+
+    fn sleep_interruptible(dur: Duration, stop_flag: &AtomicBool) {
+        let step = Duration::from_millis(10);
+        let mut remaining = dur;
+        while !remaining.is_zero() && !stop_flag.load(Ordering::Acquire) {
+            let chunk = remaining.min(step);
+            thread::sleep(chunk);
+            remaining = remaining.saturating_sub(chunk);
+        }
+    }
+
+    fn query_foreground_app_name() -> String {
+        let hwnd = unsafe { GetForegroundWindow() };
+        if hwnd.is_invalid() {
+            return retrace_engine::FALLBACK_APP_NAME.to_string();
+        }
+
+        let mut pid = 0u32;
+        unsafe {
+            let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        }
+
+        if pid != 0
+            && let Ok(proc_handle) =
+                unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
+        {
+            let mut buf = vec![0u16; 1024];
+            let mut size = buf.len() as u32;
+            let ok = unsafe {
+                QueryFullProcessImageNameW(
+                    proc_handle,
+                    PROCESS_NAME_WIN32,
+                    PWSTR(buf.as_mut_ptr()),
+                    &mut size,
+                )
+            };
+            unsafe {
+                let _ = CloseHandle(proc_handle);
+            }
+            if ok.is_ok() && size > 0 {
+                let full_path = String::from_utf16_lossy(&buf[..size as usize]);
+                if let Some(stem) = Path::new(&full_path)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    return stem.to_string();
+                }
+            }
+        }
+
+        // Fallback to window title if process path query is restricted.
+        let mut title_buf = vec![0u16; 256];
+        let len = unsafe { GetWindowTextW(hwnd, &mut title_buf) };
+        if len > 0 {
+            let title = String::from_utf16_lossy(&title_buf[..len as usize]);
+            let trimmed = title.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+
+        retrace_engine::FALLBACK_APP_NAME.to_string()
+    }
+
+    pub async fn run() -> Result<(), RetraceError> {
+        let Some(_singleton_guard) = SingleInstanceMutex::try_acquire()? else {
+            tracing::info!("retrace-engine is already running; exiting cleanly");
+            return Ok(());
+        };
+
+        let config_path = default_config_path();
+        let config = load_initial_config(&config_path);
+        let auto_start = config.general.auto_start_buffer;
+        let save_hotkey = config.hotkeys.save_replay.clone();
+        let hotkey_cfg = config.hotkeys.clone();
+
+        let shared_config = Arc::new(RwLock::new(config.clone()));
+        let notifier: Arc<dyn Notifier> =
+            Arc::new(WindowsNotifier::new(Arc::clone(&shared_config)));
+        let hardware = Arc::new(WindowsHardwareRuntime::new(Arc::clone(&shared_config)));
+
+        let data_dir = default_data_dir();
+        let gallery_db_path = data_dir.join("gallery.db");
+        let thumb_cache_dir = data_dir.join("thumbs");
+        let endpoint = default_endpoint();
+
+        let orchestrator = EngineOrchestrator::bind(EngineOrchestratorOptions {
+            initial_video_extradata: placeholder_video_extradata(&config),
+            initial_audio_tracks: Vec::new(),
+            config,
+            config_path,
+            ipc_endpoint: endpoint.clone(),
+            gallery_db_path,
+            thumb_cache_dir,
+            notifier,
+            hardware: hardware.clone(),
+            telemetry_tick_interval: Duration::from_secs(1),
+        })
+        .await?;
+
+        let handle = orchestrator.handle();
+        hardware.attach_engine_handle(handle.clone());
+
+        // Background initial gallery sync.
+        let sync_handle = handle.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Err(err) = sync_handle.sync_gallery() {
+                tracing::debug!(error = %err, "initial gallery sync skipped");
+            }
+        });
+
+        // Start Global Hotkey listener (RegisterHotKey + optional WM_INPUT fallback).
+        let hotkey_guard = match GlobalHotkeyService::start(&hotkey_cfg) {
+            Ok((svc, mut hk_rx)) => {
+                let svc = Arc::new(svc);
+                hardware.attach_hotkey_service(Arc::clone(&svc));
+                let hk_handle = handle.clone();
+                let hk_hw = Arc::clone(&hardware);
+                tokio::spawn(async move {
+                    while let Some(evt) = hk_rx.recv().await {
+                        match evt {
+                            HotkeyEvent::Triggered(HotkeyAction::SaveReplay) => {
+                                let save_h = hk_handle.clone();
+                                tokio::spawn(async move {
+                                    if let Err(err) = save_h.trigger_save_replay(None).await {
+                                        tracing::warn!(error = %err, "hotkey SaveReplay failed");
+                                    }
+                                });
+                            }
+                            HotkeyEvent::Triggered(HotkeyAction::ToggleBuffer) => {
+                                if let Err(err) = hk_handle.toggle_buffer() {
+                                    tracing::warn!(error = %err, "hotkey ToggleBuffer failed");
+                                }
+                            }
+                            HotkeyEvent::Triggered(HotkeyAction::ToggleMicMute) => {
+                                if let Err(err) = hk_hw.toggle_mic_mute() {
+                                    tracing::warn!(error = %err, "hotkey ToggleMicMute failed");
+                                }
+                            }
+                            HotkeyEvent::Conflict { hotkey, reason, .. } => {
+                                hk_handle.report_hotkey_conflict(hotkey, reason);
+                            }
+                        }
+                    }
+                });
+                Some(svc)
+            }
+            Err(err) => {
+                tracing::error!(error = %err, "failed to start GlobalHotkeyService");
+                None
+            }
+        };
+
+        // Start Windows system tray icon and context menu.
+        let initial_tray_status = if auto_start {
+            TrayStatus::Buffering
+        } else {
+            TrayStatus::Stopped
+        };
+        let tray_guard = match TrayController::start(initial_tray_status, &save_hotkey) {
+            Ok((tray, mut tray_rx)) => {
+                let tray = Arc::new(tray);
+                let tray_handle = handle.clone();
+                let tray_hw = Arc::clone(&hardware);
+                tokio::spawn(async move {
+                    while let Some(action) = tray_rx.recv().await {
+                        match action {
+                            TrayAction::OpenUi => {
+                                if let Err(err) = spawn_retrace_ui() {
+                                    tracing::warn!(error = %err, "failed to launch retrace-ui.exe");
+                                }
+                            }
+                            TrayAction::SaveReplay => {
+                                let save_h = tray_handle.clone();
+                                tokio::spawn(async move {
+                                    if let Err(err) = save_h.trigger_save_replay(None).await {
+                                        tracing::warn!(error = %err, "tray SaveReplay failed");
+                                    }
+                                });
+                            }
+                            TrayAction::ToggleBuffer => {
+                                if let Err(err) = tray_handle.toggle_buffer() {
+                                    tracing::warn!(error = %err, "tray ToggleBuffer failed");
+                                }
+                            }
+                            TrayAction::OpenClipsFolder => {
+                                let dir = tray_handle.get_config().replay.output_dir;
+                                if let Err(err) = tray_hw.open_clips_folder(&dir) {
+                                    tracing::warn!(error = %err, "tray OpenClipsFolder failed");
+                                }
+                            }
+                            TrayAction::Exit => {
+                                let _ = tray_handle.stop_buffer();
+                                tray_handle.request_shutdown();
+                                break;
+                            }
+                        }
+                    }
+                });
+
+                // Keep tray status dot and tooltip synchronized with live EngineEvents.
+                let tray_sync = Arc::clone(&tray);
+                let sync_h = handle.clone();
+                let mut ev_rx = handle.subscribe_events();
+                tokio::spawn(async move {
+                    while let Ok(evt) = ev_rx.recv().await {
+                        match evt {
+                            EngineEvent::TelemetryTick(tel) => {
+                                let hk = sync_h.get_config().hotkeys.save_replay;
+                                tray_sync.update_status(
+                                    TrayStatus::from_telemetry(&tel),
+                                    format_tray_tooltip(&tel),
+                                    tel.state != ReplayState::Stopped,
+                                    hk,
+                                );
+                            }
+                            EngineEvent::RecoveryStateChanged { .. }
+                            | EngineEvent::HotkeyConflict { .. } => {
+                                let tel = sync_h.get_status();
+                                let hk = sync_h.get_config().hotkeys.save_replay;
+                                tray_sync.update_status(
+                                    TrayStatus::from_telemetry(&tel),
+                                    format_tray_tooltip(&tel),
+                                    tel.state != ReplayState::Stopped,
+                                    hk,
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+
+                Some(tray)
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "system tray icon unavailable");
+                None
+            }
+        };
+
+        if auto_start && let Err(err) = handle.start_buffer() {
+            tracing::error!(error = %err, "failed to auto-start replay buffer");
+        }
+
+        tracing::info!(endpoint = %endpoint, "retrace-engine listening");
+        let run_result = orchestrator.run().await;
+
+        let _ = hardware.stop_buffer();
+        drop(tray_guard);
+        drop(hotkey_guard);
+        run_result
+    }
+}
