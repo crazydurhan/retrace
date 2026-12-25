@@ -1,0 +1,968 @@
+//! Platform-independent background replay engine orchestrator, multi-client IPC server,
+//! non-blocking clip flush pipeline, gallery registration, and live telemetry state.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+
+use chrono::Local;
+use retrace_buffer::ReplayRingBuffer;
+use retrace_config::{ConfigStore, RetraceConfig, validate_config};
+use retrace_core::{
+    AudioDeviceInfo, AudioTrackMetadata, CodecExtradata, EncodedAudioPacket, EncodedVideoPacket,
+    EncoderBackendKind, EncoderCapability, GpuAdapterInfo, MonitorInfo, Notifier, ReplayState,
+    RetraceError, SaveNotification, VideoCodec,
+};
+use retrace_gallery::GalleryStore;
+use retrace_ipc::{
+    EngineEvent, EngineTelemetry, IpcConnection, IpcEndpoint, IpcError, IpcMessage, IpcRequest,
+    IpcResponse, IpcServer,
+};
+use retrace_media::ClipMuxer;
+use tokio::sync::{broadcast, watch};
+
+use crate::filename::unique_clip_path_avoiding;
+
+/// Capacity of the internal [`EngineEvent`] broadcast bus shared across all connected IPC clients.
+const EVENT_BUS_CAPACITY: usize = 256;
+
+/// Enumerated local graphics, encoder, monitor, and audio hardware capabilities.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HardwareInventory {
+    /// Enumerated hardware GPU adapters.
+    pub adapters: Vec<GpuAdapterInfo>,
+    /// Enumerated hardware video encoder capabilities.
+    pub encoders: Vec<EncoderCapability>,
+    /// Enumerated display monitors.
+    pub monitors: Vec<MonitorInfo>,
+    /// Enumerated audio input and output endpoints.
+    pub audio_devices: Vec<AudioDeviceInfo>,
+    /// Whether per-application WASAPI Process Loopback is supported on this host OS.
+    pub process_loopback_supported: bool,
+}
+
+/// Platform and capture/encode lifecycle hooks consumed by [`EngineOrchestrator`].
+///
+/// Implemented by the real Windows DXGI/NVENC/HMFT/WASAPI runtime in `main.rs` and by
+/// [`NullHardwareProvider`] or mock implementations in Linux headless runs and E2E tests.
+pub trait EngineHardwareProvider: Send + Sync {
+    /// Queries local graphics, encoder, display, and audio hardware capabilities.
+    fn list_hardware(&self) -> HardwareInventory {
+        HardwareInventory::default()
+    }
+
+    /// Returns the name of the currently active foreground application or game.
+    fn active_app_name(&self) -> String {
+        crate::filename::FALLBACK_APP_NAME.to_string()
+    }
+
+    /// Starts the underlying platform capture, video encoding, and audio capture pipeline.
+    fn start_buffer(&self) -> Result<(), RetraceError> {
+        Ok(())
+    }
+
+    /// Stops the underlying platform capture, video encoding, and audio capture pipeline.
+    fn stop_buffer(&self) -> Result<(), RetraceError> {
+        Ok(())
+    }
+
+    /// Applies an updated [`RetraceConfig`] to live hardware pipelines (hotkeys, capture, audio).
+    fn apply_config(&self, _config: &RetraceConfig) -> Result<(), RetraceError> {
+        Ok(())
+    }
+
+    /// Opens the configured clips directory in the OS file manager.
+    fn open_clips_folder(&self, dir: &Path) -> Result<(), RetraceError> {
+        std::fs::create_dir_all(dir)?;
+        Ok(())
+    }
+
+    /// Toggles microphone mute state on the active audio pipeline, returning the new mute state.
+    fn toggle_mic_mute(&self) -> Result<bool, RetraceError> {
+        Ok(false)
+    }
+}
+
+/// Lightweight default [`EngineHardwareProvider`] for headless Linux daemons and tests.
+#[derive(Debug, Clone)]
+pub struct NullHardwareProvider {
+    app_name: String,
+    inventory: HardwareInventory,
+}
+
+impl Default for NullHardwareProvider {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl NullHardwareProvider {
+    /// Creates a provider reporting `"Desktop"` and an empty [`HardwareInventory`].
+    pub fn new() -> Self {
+        Self {
+            app_name: crate::filename::FALLBACK_APP_NAME.to_string(),
+            inventory: HardwareInventory::default(),
+        }
+    }
+
+    /// Creates a provider reporting a fixed active foreground application name.
+    pub fn with_app_name(app_name: impl Into<String>) -> Self {
+        Self {
+            app_name: app_name.into(),
+            inventory: HardwareInventory::default(),
+        }
+    }
+
+    /// Creates a provider reporting custom mock hardware inventory and app name.
+    pub fn with_inventory(app_name: impl Into<String>, inventory: HardwareInventory) -> Self {
+        Self {
+            app_name: app_name.into(),
+            inventory,
+        }
+    }
+}
+
+impl EngineHardwareProvider for NullHardwareProvider {
+    fn list_hardware(&self) -> HardwareInventory {
+        self.inventory.clone()
+    }
+
+    fn active_app_name(&self) -> String {
+        self.app_name.clone()
+    }
+}
+
+/// Metadata returned when a replay buffer snapshot finishes flushing and registering.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedReplayInfo {
+    /// Final atomic clip path on disk.
+    pub path: PathBuf,
+    /// Active foreground application name recorded in filename and gallery metadata.
+    pub app_name: String,
+    /// Recorded clip duration in milliseconds.
+    pub duration_ms: u64,
+    /// Final clip file size on disk in bytes.
+    pub size_bytes: u64,
+}
+
+/// Startup parameters for [`EngineOrchestrator::bind`].
+pub struct EngineOrchestratorOptions {
+    /// Initial active [`RetraceConfig`].
+    pub config: RetraceConfig,
+    /// Filesystem path where `config.toml` is persisted atomically on `UpdateConfig`.
+    pub config_path: PathBuf,
+    /// Local IPC endpoint (Windows Named Pipe or Unix Domain Socket).
+    pub ipc_endpoint: IpcEndpoint,
+    /// Path to the SQLite gallery metadata database (`gallery.db`).
+    pub gallery_db_path: PathBuf,
+    /// Directory storing cached JPEG gallery thumbnails.
+    pub thumb_cache_dir: PathBuf,
+    /// Initial video codec extradata used to seed [`ReplayRingBuffer`].
+    pub initial_video_extradata: CodecExtradata,
+    /// Initial audio track descriptors used to seed [`ReplayRingBuffer`].
+    pub initial_audio_tracks: Vec<AudioTrackMetadata>,
+    /// Notification sink invoked on clip saves, hotkey conflicts, encoder fallbacks, and errors.
+    pub notifier: Arc<dyn Notifier>,
+    /// Platform hardware/capture lifecycle provider.
+    pub hardware: Arc<dyn EngineHardwareProvider>,
+    /// Interval between periodic [`EngineEvent::TelemetryTick`] broadcasts.
+    pub telemetry_tick_interval: Duration,
+}
+
+struct EngineState {
+    ring_buffer: Arc<Mutex<ReplayRingBuffer>>,
+    gallery: Arc<Mutex<GalleryStore>>,
+    config: Arc<RwLock<RetraceConfig>>,
+    config_path: PathBuf,
+    notifier: Arc<dyn Notifier>,
+    hardware: Arc<dyn EngineHardwareProvider>,
+    event_tx: broadcast::Sender<EngineEvent>,
+    telemetry: Arc<RwLock<EngineTelemetry>>,
+    in_flight_paths: Arc<Mutex<HashSet<PathBuf>>>,
+    shutdown_tx: watch::Sender<bool>,
+}
+
+struct InFlightPathGuard {
+    set: Arc<Mutex<HashSet<PathBuf>>>,
+    path: PathBuf,
+}
+
+impl Drop for InFlightPathGuard {
+    fn drop(&mut self) {
+        let mut guard = self.set.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(&self.path);
+    }
+}
+
+impl EngineState {
+    fn current_telemetry(&self) -> EngineTelemetry {
+        let stats = {
+            let rb = self.ring_buffer.lock().unwrap_or_else(|e| e.into_inner());
+            rb.stats()
+        };
+        let (target_secs, audio_mode) = {
+            let cfg = self.config.read().unwrap_or_else(|e| e.into_inner());
+            (cfg.replay.duration_secs, cfg.audio.mode)
+        };
+        let mut tel = self
+            .telemetry
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        tel.buffered_secs = (stats.buffered_duration_us as f64 / 1_000_000.0) as f32;
+        tel.target_secs = target_secs;
+        tel.buffer_ram_mb = (stats.memory_bytes as f64 / (1024.0 * 1024.0)) as f32;
+        tel.audio_mode = audio_mode;
+        tel
+    }
+
+    fn set_replay_state(&self, state: ReplayState, detail: Option<String>) {
+        let changed = {
+            let mut tel = self.telemetry.write().unwrap_or_else(|e| e.into_inner());
+            let prev = tel.state;
+            tel.state = state;
+            if state == ReplayState::Stopped {
+                tel.width = 0;
+                tel.height = 0;
+                tel.fps = 0;
+                tel.hdr_tonemap_active = false;
+                tel.optimus_bridge_active = false;
+            }
+            prev != state || detail.is_some()
+        };
+
+        if changed {
+            let _ = self
+                .event_tx
+                .send(EngineEvent::RecoveryStateChanged { state, detail });
+        }
+    }
+
+    fn report_hotkey_conflict(&self, hotkey: String, reason: String) {
+        {
+            let mut tel = self.telemetry.write().unwrap_or_else(|e| e.into_inner());
+            tel.hotkey_conflict = Some(format!("{hotkey}: {reason}"));
+        }
+        self.notifier.notify_hotkey_conflict(&hotkey, &reason);
+        let _ = self
+            .event_tx
+            .send(EngineEvent::HotkeyConflict { hotkey, reason });
+    }
+
+    fn clear_hotkey_conflict(&self) {
+        let mut tel = self.telemetry.write().unwrap_or_else(|e| e.into_inner());
+        tel.hotkey_conflict = None;
+    }
+
+    fn report_encoder_fallback(
+        &self,
+        requested: EncoderBackendKind,
+        active: EncoderBackendKind,
+        reason: String,
+    ) {
+        {
+            let mut tel = self.telemetry.write().unwrap_or_else(|e| e.into_inner());
+            tel.active_backend = Some(active);
+        }
+        self.notifier
+            .notify_encoder_fallback(requested, active, &reason);
+        let _ = self.event_tx.send(EngineEvent::EncoderFallback {
+            requested,
+            active,
+            reason,
+        });
+    }
+
+    fn start_buffer(&self) -> Result<(), RetraceError> {
+        self.hardware.start_buffer()?;
+        self.set_replay_state(ReplayState::Buffering, None);
+        Ok(())
+    }
+
+    fn stop_buffer(&self) -> Result<(), RetraceError> {
+        self.hardware.stop_buffer()?;
+        {
+            let mut rb = self.ring_buffer.lock().unwrap_or_else(|e| e.into_inner());
+            rb.clear();
+        }
+        self.set_replay_state(ReplayState::Stopped, None);
+        Ok(())
+    }
+
+    fn update_config(&self, new_cfg: RetraceConfig) -> Result<(), (String, String)> {
+        if let Err(errors) = validate_config(&new_cfg) {
+            let detail = errors
+                .into_iter()
+                .map(|e| e.to_string())
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(("INVALID_CONFIG".to_string(), detail));
+        }
+
+        if let Err(err) = crate::hotkey::parse_hotkey_chord(&new_cfg.hotkeys.save_replay) {
+            return Err((
+                "INVALID_CONFIG".to_string(),
+                format!("hotkeys.save_replay: {err}"),
+            ));
+        }
+        if let Some(ref toggle) = new_cfg.hotkeys.toggle_buffer
+            && let Err(err) = crate::hotkey::parse_hotkey_chord(toggle)
+        {
+            return Err((
+                "INVALID_CONFIG".to_string(),
+                format!("hotkeys.toggle_buffer: {err}"),
+            ));
+        }
+        if let Some(ref mute) = new_cfg.hotkeys.toggle_mic_mute
+            && let Err(err) = crate::hotkey::parse_hotkey_chord(mute)
+        {
+            return Err((
+                "INVALID_CONFIG".to_string(),
+                format!("hotkeys.toggle_mic_mute: {err}"),
+            ));
+        }
+
+        if let Err(err) = ConfigStore::save_atomic(&self.config_path, &new_cfg) {
+            return Err(("CONFIG_SAVE_FAILED".to_string(), err.to_string()));
+        }
+
+        {
+            let mut cfg_guard = self.config.write().unwrap_or_else(|e| e.into_inner());
+            *cfg_guard = new_cfg.clone();
+        }
+
+        {
+            let mut rb = self.ring_buffer.lock().unwrap_or_else(|e| e.into_inner());
+            let max_bytes = (new_cfg.replay.max_memory_mb as usize).saturating_mul(1024 * 1024);
+            rb.set_limits(new_cfg.replay.duration_secs, max_bytes);
+        }
+
+        {
+            let mut tel = self.telemetry.write().unwrap_or_else(|e| e.into_inner());
+            tel.target_secs = new_cfg.replay.duration_secs;
+            tel.audio_mode = new_cfg.audio.mode;
+        }
+
+        if let Err(err) = self.hardware.apply_config(&new_cfg) {
+            return Err(("APPLY_CONFIG_FAILED".to_string(), err.to_string()));
+        }
+
+        Ok(())
+    }
+
+    async fn save_replay(
+        self: &Arc<Self>,
+        duration_override_secs: Option<u32>,
+    ) -> Result<SavedReplayInfo, RetraceError> {
+        if let Some(0) = duration_override_secs {
+            return Err(RetraceError::InvalidArgument(
+                "duration_override_secs must be greater than 0".to_string(),
+            ));
+        }
+
+        let (requested_secs, output_dir, container, template) = {
+            let cfg = self.config.read().unwrap_or_else(|e| e.into_inner());
+            (
+                duration_override_secs.unwrap_or(cfg.replay.duration_secs),
+                cfg.replay.output_dir.clone(),
+                cfg.replay.container,
+                cfg.replay.filename_template.clone(),
+            )
+        };
+
+        // O(1) Arc-cloned snapshot so capture/encode threads are never stalled during disk I/O.
+        let snapshot = {
+            let rb = self.ring_buffer.lock().unwrap_or_else(|e| e.into_inner());
+            rb.snapshot(requested_secs)?
+        };
+
+        let raw_app_name = self.hardware.active_app_name();
+        let app_name = {
+            let trimmed = raw_app_name.trim();
+            if trimmed.is_empty() {
+                crate::filename::FALLBACK_APP_NAME.to_string()
+            } else {
+                trimmed.to_string()
+            }
+        };
+
+        std::fs::create_dir_all(&output_dir)?;
+
+        let now = Local::now().naive_local();
+        let (dest_path, _path_guard) = {
+            let mut reserved = self
+                .in_flight_paths
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let path = unique_clip_path_avoiding(
+                &output_dir,
+                &template,
+                &app_name,
+                container,
+                now,
+                &reserved,
+            );
+            reserved.insert(path.clone());
+            let guard = InFlightPathGuard {
+                set: Arc::clone(&self.in_flight_paths),
+                path: path.clone(),
+            };
+            (path, guard)
+        };
+
+        let gallery = Arc::clone(&self.gallery);
+        let reg_app_name = app_name.clone();
+        let mux_dest = dest_path.clone();
+
+        let saved_meta =
+            tokio::task::spawn_blocking(move || -> Result<SavedReplayInfo, RetraceError> {
+                let meta = ClipMuxer::write_snapshot_atomic(&snapshot, container, &mux_dest)?;
+                {
+                    let mut store = gallery.lock().unwrap_or_else(|e| e.into_inner());
+                    store.register_clip(&meta.path, &reg_app_name)?;
+                }
+                Ok(SavedReplayInfo {
+                    path: meta.path,
+                    app_name: reg_app_name,
+                    duration_ms: meta.duration_ms,
+                    size_bytes: meta.size_bytes,
+                })
+            })
+            .await
+            .map_err(|join_err| {
+                RetraceError::Media(format!(
+                    "replay flush worker panicked or cancelled: {join_err}"
+                ))
+            })??;
+
+        let notification = SaveNotification {
+            path: saved_meta.path.clone(),
+            app_name: saved_meta.app_name.clone(),
+            duration_ms: saved_meta.duration_ms,
+            size_bytes: saved_meta.size_bytes,
+        };
+        self.notifier.notify_clip_saved(&notification);
+
+        let _ = self.event_tx.send(EngineEvent::ClipSaved {
+            path: saved_meta.path.clone(),
+            app_name: saved_meta.app_name.clone(),
+            duration_ms: saved_meta.duration_ms,
+            size_bytes: saved_meta.size_bytes,
+        });
+
+        Ok(saved_meta)
+    }
+}
+
+/// Thread-safe clonable control handle to a running [`EngineOrchestrator`].
+#[derive(Clone)]
+pub struct EngineHandle {
+    state: Arc<EngineState>,
+}
+
+impl EngineHandle {
+    /// Pushes one compressed video packet into the GOP-aligned replay ring buffer.
+    pub fn push_video_packet(&self, pkt: EncodedVideoPacket) {
+        let mut rb = self
+            .state
+            .ring_buffer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        rb.push_video(pkt);
+    }
+
+    /// Pushes one compressed audio packet into the replay ring buffer.
+    pub fn push_audio_packet(&self, pkt: EncodedAudioPacket) {
+        let mut rb = self
+            .state
+            .ring_buffer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        rb.push_audio(pkt);
+    }
+
+    /// Updates cached video codec extradata on the replay ring buffer.
+    pub fn update_video_extradata(&self, extradata: CodecExtradata) {
+        let mut rb = self
+            .state
+            .ring_buffer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        rb.update_extradata(extradata);
+    }
+
+    /// Updates active audio track metadata on the replay ring buffer.
+    pub fn update_audio_tracks(&self, tracks: Vec<AudioTrackMetadata>) {
+        let mut rb = self
+            .state
+            .ring_buffer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        rb.update_audio_tracks(tracks);
+    }
+
+    /// Clears all buffered packets from the replay ring buffer.
+    pub fn clear_buffer(&self) {
+        let mut rb = self
+            .state
+            .ring_buffer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        rb.clear();
+    }
+
+    /// Transitions engine lifecycle state and broadcasts [`EngineEvent::RecoveryStateChanged`].
+    pub fn set_replay_state(&self, state: ReplayState, detail: Option<String>) {
+        self.state.set_replay_state(state, detail);
+    }
+
+    /// Updates active GPU, encoder, resolution, FPS, HDR tone-map, and Optimus bridge telemetry.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_pipeline_telemetry(
+        &self,
+        active_gpu_name: Option<String>,
+        active_backend: Option<EncoderBackendKind>,
+        active_codec: Option<VideoCodec>,
+        width: u32,
+        height: u32,
+        fps: u32,
+        hdr_tonemap_active: bool,
+        optimus_bridge_active: bool,
+    ) {
+        let mut tel = self
+            .state
+            .telemetry
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        tel.active_gpu_name = active_gpu_name;
+        tel.active_backend = active_backend;
+        tel.active_codec = active_codec;
+        tel.width = width;
+        tel.height = height;
+        tel.fps = fps;
+        tel.hdr_tonemap_active = hdr_tonemap_active;
+        tel.optimus_bridge_active = optimus_bridge_active;
+    }
+
+    /// Increments the dropped-frames counter reported in [`EngineTelemetry`].
+    pub fn record_dropped_frames(&self, delta: u64) {
+        if delta == 0 {
+            return;
+        }
+        let mut tel = self
+            .state
+            .telemetry
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        tel.dropped_frames = tel.dropped_frames.saturating_add(delta);
+    }
+
+    /// Records a global hotkey conflict in telemetry, invokes [`Notifier::notify_hotkey_conflict`],
+    /// and broadcasts [`EngineEvent::HotkeyConflict`] to all connected IPC clients.
+    pub fn report_hotkey_conflict(&self, hotkey: impl Into<String>, reason: impl Into<String>) {
+        self.state
+            .report_hotkey_conflict(hotkey.into(), reason.into());
+    }
+
+    /// Clears any active global hotkey conflict message from telemetry.
+    pub fn clear_hotkey_conflict(&self) {
+        self.state.clear_hotkey_conflict();
+    }
+
+    /// Records an automatic hardware encoder fallback in telemetry, invokes
+    /// [`Notifier::notify_encoder_fallback`], and broadcasts [`EngineEvent::EncoderFallback`].
+    pub fn report_encoder_fallback(
+        &self,
+        requested: EncoderBackendKind,
+        active: EncoderBackendKind,
+        reason: impl Into<String>,
+    ) {
+        self.state
+            .report_encoder_fallback(requested, active, reason.into());
+    }
+
+    /// Flushes the replay buffer into a sanitized clip file, registers it in [`GalleryStore`],
+    /// fires [`Notifier::notify_clip_saved`], and broadcasts [`EngineEvent::ClipSaved`].
+    pub async fn trigger_save_replay(
+        &self,
+        duration_override_secs: Option<u32>,
+    ) -> Result<SavedReplayInfo, RetraceError> {
+        self.state.save_replay(duration_override_secs).await
+    }
+
+    /// Starts background capture and buffering.
+    pub fn start_buffer(&self) -> Result<(), RetraceError> {
+        self.state.start_buffer()
+    }
+
+    /// Stops background capture and buffering cleanly.
+    pub fn stop_buffer(&self) -> Result<(), RetraceError> {
+        self.state.stop_buffer()
+    }
+
+    /// Toggles buffering between [`ReplayState::Stopped`] and [`ReplayState::Buffering`].
+    pub fn toggle_buffer(&self) -> Result<ReplayState, RetraceError> {
+        let current = self
+            .state
+            .telemetry
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .state;
+        if current == ReplayState::Stopped {
+            self.start_buffer()?;
+            Ok(ReplayState::Buffering)
+        } else {
+            self.stop_buffer()?;
+            Ok(ReplayState::Stopped)
+        }
+    }
+
+    /// Returns a live [`EngineTelemetry`] snapshot.
+    pub fn get_status(&self) -> EngineTelemetry {
+        self.state.current_telemetry()
+    }
+
+    /// Returns a clone of the active [`RetraceConfig`].
+    pub fn get_config(&self) -> RetraceConfig {
+        self.state
+            .config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Returns the number of clips currently indexed in the gallery SQLite database.
+    pub fn gallery_count(&self) -> Result<usize, RetraceError> {
+        let store = self.state.gallery.lock().unwrap_or_else(|e| e.into_inner());
+        store.count()
+    }
+
+    /// Synchronizes the configured output folder into the gallery SQLite index.
+    pub fn sync_gallery(&self) -> Result<retrace_gallery::SyncReport, RetraceError> {
+        let output_dir = self.get_config().replay.output_dir;
+        std::fs::create_dir_all(&output_dir)?;
+        let mut store = self.state.gallery.lock().unwrap_or_else(|e| e.into_inner());
+        store.sync_directory(&output_dir)
+    }
+
+    /// Subscribes to live [`EngineEvent`] broadcasts.
+    pub fn subscribe_events(&self) -> broadcast::Receiver<EngineEvent> {
+        self.state.event_tx.subscribe()
+    }
+
+    /// Signals the orchestrator server loop and all connected client tasks to shut down cleanly.
+    pub fn request_shutdown(&self) {
+        let _ = self.state.shutdown_tx.send(true);
+    }
+
+    /// Returns `true` once shutdown has been requested.
+    pub fn is_shutdown_requested(&self) -> bool {
+        *self.state.shutdown_tx.borrow()
+    }
+}
+
+/// Core Retrace background engine orchestrator serving multi-client local IPC and coordinating
+/// ring-buffer snapshots, atomic clip muxing, gallery registration, and notifications.
+pub struct EngineOrchestrator {
+    server: IpcServer,
+    state: Arc<EngineState>,
+    shutdown_rx: watch::Receiver<bool>,
+    telemetry_tick_interval: Duration,
+}
+
+impl EngineOrchestrator {
+    /// Opens [`GalleryStore`], initializes [`ReplayRingBuffer`], and binds the local [`IpcServer`]
+    /// so clients can immediately connect once [`Self::run`] starts accepting connections.
+    pub async fn bind(options: EngineOrchestratorOptions) -> Result<Self, RetraceError> {
+        let gallery = GalleryStore::open(&options.gallery_db_path, &options.thumb_cache_dir)?;
+
+        let max_bytes = (options.config.replay.max_memory_mb as usize).saturating_mul(1024 * 1024);
+        let ring_buffer = ReplayRingBuffer::new(
+            options.config.replay.duration_secs,
+            max_bytes,
+            options.initial_video_extradata,
+            options.initial_audio_tracks,
+        );
+
+        let server = IpcServer::bind(&options.ipc_endpoint)
+            .await
+            .map_err(|e| RetraceError::Ipc(e.to_string()))?;
+
+        let (event_tx, _) = broadcast::channel(EVENT_BUS_CAPACITY);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let initial_telemetry = EngineTelemetry {
+            state: ReplayState::Stopped,
+            target_secs: options.config.replay.duration_secs,
+            audio_mode: options.config.audio.mode,
+            ..EngineTelemetry::default()
+        };
+
+        let state = Arc::new(EngineState {
+            ring_buffer: Arc::new(Mutex::new(ring_buffer)),
+            gallery: Arc::new(Mutex::new(gallery)),
+            config: Arc::new(RwLock::new(options.config)),
+            config_path: options.config_path,
+            notifier: options.notifier,
+            hardware: options.hardware,
+            event_tx,
+            telemetry: Arc::new(RwLock::new(initial_telemetry)),
+            in_flight_paths: Arc::new(Mutex::new(HashSet::new())),
+            shutdown_tx,
+        });
+
+        Ok(Self {
+            server,
+            state,
+            shutdown_rx,
+            telemetry_tick_interval: options
+                .telemetry_tick_interval
+                .max(Duration::from_millis(100)),
+        })
+    }
+
+    /// Returns a clonable [`EngineHandle`] for feeding packets, reporting events, or triggering
+    /// saves from capture threads, hotkeys, tray controls, or tests.
+    pub fn handle(&self) -> EngineHandle {
+        EngineHandle {
+            state: Arc::clone(&self.state),
+        }
+    }
+
+    /// Returns the bound local [`IpcEndpoint`].
+    pub fn endpoint(&self) -> &IpcEndpoint {
+        self.server.endpoint()
+    }
+
+    /// Runs the multi-client IPC accept loop and periodic telemetry broadcast ticker until
+    /// [`EngineHandle::request_shutdown`] or [`IpcRequest::ShutdownEngine`] is received.
+    pub async fn run(mut self) -> Result<(), RetraceError> {
+        let tick_state = Arc::clone(&self.state);
+        let mut tick_shutdown = self.shutdown_rx.clone();
+        let tick_interval = self.telemetry_tick_interval;
+        let ticker_task = tokio::spawn(async move {
+            let mut interval = tokio::time::interval(tick_interval);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            // Skip immediate first tick so newly started orchestrators don't spam events before clients settle.
+            interval.tick().await;
+            loop {
+                tokio::select! {
+                    _ = interval.tick() => {
+                        let tel = tick_state.current_telemetry();
+                        let _ = tick_state.event_tx.send(EngineEvent::TelemetryTick(tel));
+                    }
+                    changed = tick_shutdown.changed() => {
+                        if changed.is_err() || *tick_shutdown.borrow() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        let mut client_tasks = Vec::new();
+
+        loop {
+            if *self.shutdown_rx.borrow() {
+                break;
+            }
+
+            tokio::select! {
+                changed = self.shutdown_rx.changed() => {
+                    if changed.is_err() || *self.shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                accept_res = self.server.accept() => {
+                    match accept_res {
+                        Ok(conn) => {
+                            let client_state = Arc::clone(&self.state);
+                            let client_shutdown = self.shutdown_rx.clone();
+                            let event_rx = client_state.event_tx.subscribe();
+                            let task = tokio::spawn(async move {
+                                handle_ipc_connection(conn, client_state, client_shutdown, event_rx)
+                                    .await;
+                            });
+                            client_tasks.push(task);
+                            client_tasks.retain(|t: &tokio::task::JoinHandle<()>| !t.is_finished());
+                        }
+                        Err(err) => {
+                            tracing::warn!(error = %err, "IPC server accept failed");
+                            tokio::time::sleep(Duration::from_millis(25)).await;
+                        }
+                    }
+                }
+            }
+        }
+
+        let _ = self.state.shutdown_tx.send(true);
+        let _ = ticker_task.await;
+        for task in client_tasks {
+            let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+        }
+        Ok(())
+    }
+}
+
+async fn handle_ipc_connection(
+    conn: IpcConnection,
+    state: Arc<EngineState>,
+    mut shutdown_rx: watch::Receiver<bool>,
+    mut event_rx: broadcast::Receiver<EngineEvent>,
+) {
+    let (mut reader, mut writer) = conn.into_split();
+
+    loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+
+        tokio::select! {
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            // IpcReader::recv() is explicitly cancel-safe (buffers partial frame reads internally).
+            recv_res = reader.recv() => {
+                match recv_res {
+                    Ok(IpcMessage::Request { id, body }) => {
+                        let is_shutdown = matches!(body, IpcRequest::ShutdownEngine);
+                        let response = dispatch_request(&state, body).await;
+                        if let Err(err) = writer.send(IpcMessage::Response { id, body: response }).await {
+                            tracing::debug!(error = %err, "failed to send IPC response");
+                            break;
+                        }
+                        if is_shutdown {
+                            let _ = state.shutdown_tx.send(true);
+                            break;
+                        }
+                    }
+                    Ok(other) => {
+                        tracing::debug!(?other, "ignoring unexpected non-request IPC frame from client");
+                    }
+                    Err(IpcError::Io(ref io_err))
+                        if matches!(
+                            io_err.kind(),
+                            std::io::ErrorKind::UnexpectedEof
+                                | std::io::ErrorKind::BrokenPipe
+                                | std::io::ErrorKind::ConnectionReset
+                        ) =>
+                    {
+                        break;
+                    }
+                    Err(err) => {
+                        tracing::debug!(error = %err, "IPC client disconnected with error");
+                        break;
+                    }
+                }
+            }
+            evt_res = event_rx.recv() => {
+                match evt_res {
+                    Ok(event) => {
+                        if let Err(err) = writer.send(IpcMessage::Event(event)).await {
+                            tracing::debug!(error = %err, "failed to deliver IPC event to client");
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        tracing::debug!(skipped, "IPC client lagged behind engine event stream");
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }
+    }
+}
+
+async fn dispatch_request(state: &Arc<EngineState>, request: IpcRequest) -> IpcResponse {
+    match request {
+        IpcRequest::GetStatus => IpcResponse::Status(state.current_telemetry()),
+        IpcRequest::GetConfig => {
+            let cfg = state
+                .config
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            IpcResponse::Config(cfg)
+        }
+        IpcRequest::UpdateConfig(new_cfg) => match state.update_config(new_cfg) {
+            Ok(()) => IpcResponse::Ok,
+            Err((code, message)) => IpcResponse::error(code, message),
+        },
+        IpcRequest::SaveReplay {
+            duration_override_secs,
+        } => match state.save_replay(duration_override_secs).await {
+            Ok(saved) => IpcResponse::ReplaySaved {
+                path: saved.path,
+                duration_ms: saved.duration_ms,
+                size_bytes: saved.size_bytes,
+            },
+            Err(err) => error_to_ipc_response(&err),
+        },
+        IpcRequest::StartBuffer => match state.start_buffer() {
+            Ok(()) => IpcResponse::Ok,
+            Err(err) => error_to_ipc_response(&err),
+        },
+        IpcRequest::StopBuffer => match state.stop_buffer() {
+            Ok(()) => IpcResponse::Ok,
+            Err(err) => error_to_ipc_response(&err),
+        },
+        IpcRequest::ListHardware => {
+            let hw = Arc::clone(&state.hardware);
+            match tokio::task::spawn_blocking(move || hw.list_hardware()).await {
+                Ok(inv) => IpcResponse::Hardware {
+                    adapters: inv.adapters,
+                    encoders: inv.encoders,
+                    monitors: inv.monitors,
+                    audio_devices: inv.audio_devices,
+                    process_loopback_supported: inv.process_loopback_supported,
+                },
+                Err(err) => IpcResponse::error(
+                    "HARDWARE_PROBE_FAILED",
+                    format!("hardware probe task failed: {err}"),
+                ),
+            }
+        }
+        IpcRequest::OpenClipsFolder => {
+            let dir = state
+                .config
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .replay
+                .output_dir
+                .clone();
+            match state.hardware.open_clips_folder(&dir) {
+                Ok(()) => IpcResponse::Ok,
+                Err(err) => error_to_ipc_response(&err),
+            }
+        }
+        IpcRequest::ShutdownEngine => {
+            if let Err(err) = state.stop_buffer() {
+                tracing::warn!(error = %err, "error stopping buffer during ShutdownEngine");
+            }
+            IpcResponse::Ok
+        }
+    }
+}
+
+fn error_to_ipc_response(err: &RetraceError) -> IpcResponse {
+    let code = match err {
+        RetraceError::NoKeyframeAvailable => "NO_KEYFRAME",
+        RetraceError::InvalidArgument(_) => "INVALID_ARGUMENT",
+        RetraceError::Config(_) => "INVALID_CONFIG",
+        RetraceError::HotkeyConflict(_) => "HOTKEY_CONFLICT",
+        RetraceError::Media(_) => "MEDIA_ERROR",
+        RetraceError::Gallery(_) => "GALLERY_ERROR",
+        RetraceError::Capture(_) => "CAPTURE_ERROR",
+        RetraceError::Encoder(_) => "ENCODER_ERROR",
+        RetraceError::Audio(_) => "AUDIO_ERROR",
+        RetraceError::Unsupported(_) => "UNSUPPORTED",
+        RetraceError::DeferredToV1_1(_) => "DEFERRED_TO_V1_1",
+        RetraceError::DeviceLost => "DEVICE_LOST",
+        RetraceError::Ipc(_) => "IPC_ERROR",
+        RetraceError::Io(_) => "IO_ERROR",
+    };
+    IpcResponse::error(code, err.to_string())
+}

@@ -1,0 +1,37 @@
+//! Background replay orchestrator, global hotkey service, anti-cheat-safe toast pill overlay,
+//! WASAPI chime player, and system tray daemon for Retrace.
+
+pub mod chime;
+pub mod filename;
+pub mod hotkey;
+pub mod orchestrator;
+pub mod toast_pill;
+pub mod tray;
+
+pub use chime::{
+    EMBEDDED_CHIME_WAV, ParsedWavPcm, parse_pcm16_wav, pcm16_to_le_bytes, scale_pcm16_volume,
+};
+pub use filename::{
+    FALLBACK_APP_NAME, is_windows_reserved_name, render_clip_filename, render_clip_stem,
+    sanitize_filename_component, unique_clip_path, unique_clip_path_avoiding,
+};
+pub use hotkey::{
+    HotkeyAction, HotkeyChord, HotkeyEvent, HotkeyKey, HotkeyModifiers, parse_hotkey_chord,
+};
+pub use orchestrator::{
+    EngineHandle, EngineHardwareProvider, EngineOrchestrator, EngineOrchestratorOptions,
+    HardwareInventory, NullHardwareProvider, SavedReplayInfo,
+};
+pub use toast_pill::{
+    PillAccent, compute_pill_origin, format_saved_toast_text, render_pill_bgra_premultiplied,
+};
+pub use tray::{TrayAction, TrayStatus, format_tray_tooltip, generate_status_icon_rgba};
+
+#[cfg(windows)]
+pub use chime::ChimePlayer;
+#[cfg(windows)]
+pub use hotkey::GlobalHotkeyService;
+#[cfg(windows)]
+pub use toast_pill::ToastPillOverlay;
+#[cfg(windows)]
+pub use tray::{TrayController, open_clips_folder, spawn_retrace_ui};

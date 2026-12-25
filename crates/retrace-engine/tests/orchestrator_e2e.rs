@@ -1,0 +1,1066 @@
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+use chrono::NaiveDate;
+use retrace_config::{NotificationCorner, RetraceConfig};
+use retrace_core::{
+    AudioCodec, AudioDeviceInfo, AudioTrackMetadata, ClockUs, CodecExtradata, ContainerFormat,
+    EncodedAudioPacket, EncodedVideoPacket, EncoderBackendKind, EncoderCapability, GpuAdapterInfo,
+    GpuVendor, MonitorInfo, Notifier, ReplayState, SaveNotification, VideoCodec,
+};
+use retrace_engine::chime::{EMBEDDED_CHIME_WAV, parse_pcm16_wav, scale_pcm16_volume};
+use retrace_engine::filename::{
+    render_clip_filename, sanitize_filename_component, unique_clip_path,
+};
+use retrace_engine::hotkey::{HotkeyKey, HotkeyModifiers, parse_hotkey_chord};
+use retrace_engine::orchestrator::{
+    EngineHandle, EngineHardwareProvider, EngineOrchestrator, EngineOrchestratorOptions,
+    HardwareInventory, NullHardwareProvider,
+};
+use retrace_engine::toast_pill::{
+    compute_pill_origin, format_saved_toast_text, render_pill_bgra_premultiplied,
+};
+use retrace_engine::tray::{TrayStatus, generate_status_icon_rgba};
+use retrace_gallery::GalleryStore;
+use retrace_ipc::{
+    EngineEvent, EngineTelemetry, IpcClient, IpcEndpoint, IpcMessage, IpcRequest, IpcResponse,
+};
+use tempfile::TempDir;
+use tokio::task::JoinHandle;
+
+#[derive(Default)]
+struct SpyNotifier {
+    saved: Mutex<Vec<SaveNotification>>,
+    errors: Mutex<Vec<(String, String)>>,
+    hotkey_conflicts: Mutex<Vec<(String, String)>>,
+    encoder_fallbacks: Mutex<Vec<(EncoderBackendKind, EncoderBackendKind, String)>>,
+}
+
+impl SpyNotifier {
+    fn saved_notifications(&self) -> Vec<SaveNotification> {
+        self.saved.lock().unwrap().clone()
+    }
+
+    fn hotkey_conflicts(&self) -> Vec<(String, String)> {
+        self.hotkey_conflicts.lock().unwrap().clone()
+    }
+
+    fn encoder_fallbacks(&self) -> Vec<(EncoderBackendKind, EncoderBackendKind, String)> {
+        self.encoder_fallbacks.lock().unwrap().clone()
+    }
+}
+
+impl Notifier for SpyNotifier {
+    fn notify_clip_saved(&self, notification: &SaveNotification) {
+        self.saved.lock().unwrap().push(notification.clone());
+    }
+
+    fn notify_error(&self, title: &str, message: &str) {
+        self.errors
+            .lock()
+            .unwrap()
+            .push((title.to_string(), message.to_string()));
+    }
+
+    fn notify_hotkey_conflict(&self, hotkey: &str, reason: &str) {
+        self.hotkey_conflicts
+            .lock()
+            .unwrap()
+            .push((hotkey.to_string(), reason.to_string()));
+    }
+
+    fn notify_encoder_fallback(
+        &self,
+        requested: EncoderBackendKind,
+        active: EncoderBackendKind,
+        reason: &str,
+    ) {
+        self.encoder_fallbacks
+            .lock()
+            .unwrap()
+            .push((requested, active, reason.to_string()));
+    }
+}
+
+#[cfg(feature = "ffmpeg")]
+struct SampleStreamFixture {
+    video_extradata: CodecExtradata,
+    audio_tracks: Vec<AudioTrackMetadata>,
+    video_frames: Vec<(Vec<u8>, bool)>,
+    audio_frames: Vec<Vec<u8>>,
+}
+
+#[cfg(feature = "ffmpeg")]
+fn build_h264_aac_fixture() -> &'static SampleStreamFixture {
+    static FIXTURE: OnceLock<SampleStreamFixture> = OnceLock::new();
+    FIXTURE.get_or_init(|| {
+        let tmp = tempfile::tempdir().expect("create tempdir for ffmpeg elementary streams");
+        let h264_path = tmp.path().join("stream.h264");
+        let aac_path = tmp.path().join("stream.aac");
+
+        let video_out = Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=320x180:rate=30:duration=4",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-g",
+                "30",
+                "-keyint_min",
+                "30",
+                "-sc_threshold",
+                "0",
+                "-bf",
+                "0",
+                "-x264-params",
+                "repeat-headers=1",
+                "-f",
+                "h264",
+            ])
+            .arg(&h264_path)
+            .output()
+            .expect("ffmpeg CLI must be available for orchestrator_e2e tests");
+        assert!(
+            video_out.status.success(),
+            "ffmpeg h264 generation failed: {}",
+            String::from_utf8_lossy(&video_out.stderr)
+        );
+
+        let audio_out = Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=4",
+                "-c:a",
+                "aac",
+                "-ac",
+                "2",
+                "-ar",
+                "48000",
+                "-b:a",
+                "128k",
+                "-f",
+                "adts",
+            ])
+            .arg(&aac_path)
+            .output()
+            .expect("ffmpeg CLI must be available for orchestrator_e2e tests");
+        assert!(
+            audio_out.status.success(),
+            "ffmpeg aac generation failed: {}",
+            String::from_utf8_lossy(&audio_out.stderr)
+        );
+
+        let h264_bytes = std::fs::read(&h264_path).expect("read h264 stream");
+        let (extradata_bytes, video_frames) = split_annexb_h264_access_units(&h264_bytes);
+        assert!(
+            !extradata_bytes.is_empty(),
+            "must extract SPS/PPS extradata"
+        );
+        assert!(
+            video_frames.len() >= 90,
+            "expected >= 90 video frames, got {}",
+            video_frames.len()
+        );
+
+        let aac_bytes = std::fs::read(&aac_path).expect("read adts aac stream");
+        let audio_frames = split_adts_aac_frames(&aac_bytes);
+        assert!(
+            audio_frames.len() >= 140,
+            "expected >= 140 AAC frames, got {}",
+            audio_frames.len()
+        );
+
+        // ISO 14496-3 AudioSpecificConfig for AAC-LC, 48 kHz (idx 3), stereo (2 ch): 0x11 0x90.
+        let audio_tracks = vec![AudioTrackMetadata {
+            track_index: 0,
+            name: "Oyun".to_string(),
+            codec: AudioCodec::Aac,
+            sample_rate: 48_000,
+            channels: 2,
+            bitrate_kbps: 128,
+            extradata: vec![0x11, 0x90].into(),
+        }];
+
+        SampleStreamFixture {
+            video_extradata: CodecExtradata::new(
+                VideoCodec::H264,
+                320,
+                180,
+                30,
+                1,
+                extradata_bytes,
+            ),
+            audio_tracks,
+            video_frames,
+            audio_frames,
+        }
+    })
+}
+
+#[cfg(feature = "ffmpeg")]
+fn split_annexb_h264_access_units(data: &[u8]) -> (Vec<u8>, Vec<(Vec<u8>, bool)>) {
+    let mut nal_starts = Vec::new();
+    let mut i = 0usize;
+    while i + 3 < data.len() {
+        if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 0 && data[i + 3] == 1 {
+            nal_starts.push((i, 4usize));
+            i += 4;
+        } else if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
+            nal_starts.push((i, 3usize));
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+
+    let mut sps: Option<Vec<u8>> = None;
+    let mut pps: Option<Vec<u8>> = None;
+    let mut pending_prefix = Vec::new();
+    let mut frames = Vec::new();
+
+    for idx in 0..nal_starts.len() {
+        let (start, sc_len) = nal_starts[idx];
+        let end = nal_starts
+            .get(idx + 1)
+            .map_or(data.len(), |&(next_start, _)| next_start);
+        let nal = &data[start..end];
+        if nal.len() <= sc_len {
+            continue;
+        }
+        let nal_type = nal[sc_len] & 0x1F;
+        match nal_type {
+            7 => {
+                if sps.is_none() {
+                    sps = Some(nal.to_vec());
+                }
+                pending_prefix.extend_from_slice(nal);
+            }
+            8 => {
+                if pps.is_none() {
+                    pps = Some(nal.to_vec());
+                }
+                pending_prefix.extend_from_slice(nal);
+            }
+            6 | 9 => {
+                pending_prefix.extend_from_slice(nal);
+            }
+            5 => {
+                let mut pkt = std::mem::take(&mut pending_prefix);
+                pkt.extend_from_slice(nal);
+                frames.push((pkt, true));
+            }
+            1 => {
+                let mut pkt = std::mem::take(&mut pending_prefix);
+                pkt.extend_from_slice(nal);
+                frames.push((pkt, false));
+            }
+            _ => {}
+        }
+    }
+
+    let mut extradata = Vec::new();
+    if let Some(s) = sps {
+        extradata.extend_from_slice(&s);
+    }
+    if let Some(p) = pps {
+        extradata.extend_from_slice(&p);
+    }
+    (extradata, frames)
+}
+
+#[cfg(feature = "ffmpeg")]
+fn split_adts_aac_frames(data: &[u8]) -> Vec<Vec<u8>> {
+    let mut frames = Vec::new();
+    let mut pos = 0usize;
+    while pos + 7 <= data.len() {
+        if data[pos] != 0xFF || (data[pos + 1] & 0xF0) != 0xF0 {
+            pos += 1;
+            continue;
+        }
+        let protection_absent = (data[pos + 1] & 0x01) != 0;
+        let header_len = if protection_absent { 7 } else { 9 };
+        let frame_len = (((data[pos + 3] & 0x03) as usize) << 11)
+            | ((data[pos + 4] as usize) << 3)
+            | (((data[pos + 5] & 0xE0) as usize) >> 5);
+        if frame_len <= header_len || pos + frame_len > data.len() {
+            break;
+        }
+        frames.push(data[pos + header_len..pos + frame_len].to_vec());
+        pos += frame_len;
+    }
+    frames
+}
+
+struct TestEngineHarness {
+    _temp: TempDir,
+    config_path: PathBuf,
+    gallery_db_path: PathBuf,
+    thumb_cache_dir: PathBuf,
+    endpoint: IpcEndpoint,
+    handle: EngineHandle,
+    client: IpcClient,
+    notifier: Arc<SpyNotifier>,
+    server_task: JoinHandle<()>,
+}
+
+impl TestEngineHarness {
+    async fn start_with_options(
+        container: ContainerFormat,
+        app_name: &str,
+        hardware_override: Option<Arc<dyn EngineHardwareProvider>>,
+        hotkey_conflict: Option<&str>,
+    ) -> Self {
+        let temp = tempfile::tempdir().expect("create tempdir");
+        let output_dir = temp.path().join("clips");
+        let config_path = temp.path().join("config.toml");
+        let gallery_db_path = temp.path().join("gallery.db");
+        let thumb_cache_dir = temp.path().join("thumbs");
+        let endpoint = IpcEndpoint::unique_temp("retrace-engine-e2e");
+
+        let mut config = RetraceConfig::default();
+        config.replay.output_dir = output_dir;
+        config.replay.container = container;
+        config.replay.duration_secs = 60;
+        config.replay.max_memory_mb = 256;
+
+        let notifier = Arc::new(SpyNotifier::default());
+        let hardware: Arc<dyn EngineHardwareProvider> = hardware_override
+            .unwrap_or_else(|| Arc::new(NullHardwareProvider::with_app_name(app_name)));
+
+        #[cfg(feature = "ffmpeg")]
+        let (video_extradata, audio_tracks) = {
+            let f = build_h264_aac_fixture();
+            (f.video_extradata.clone(), f.audio_tracks.clone())
+        };
+        #[cfg(not(feature = "ffmpeg"))]
+        let (video_extradata, audio_tracks) = (
+            CodecExtradata::new(VideoCodec::H264, 320, 180, 30, 1, vec![0, 0, 0, 1, 0x67]),
+            vec![],
+        );
+
+        let orchestrator = EngineOrchestrator::bind(EngineOrchestratorOptions {
+            config,
+            config_path: config_path.clone(),
+            ipc_endpoint: endpoint.clone(),
+            gallery_db_path: gallery_db_path.clone(),
+            thumb_cache_dir: thumb_cache_dir.clone(),
+            initial_video_extradata: video_extradata,
+            initial_audio_tracks: audio_tracks,
+            notifier: notifier.clone(),
+            hardware,
+            telemetry_tick_interval: Duration::from_secs(30),
+        })
+        .await
+        .expect("bind orchestrator");
+
+        let handle = orchestrator.handle();
+        handle.set_replay_state(ReplayState::Buffering, None);
+
+        if let Some(hotkey) = hotkey_conflict {
+            handle.report_hotkey_conflict(
+                hotkey,
+                "ERROR_HOTKEY_ALREADY_REGISTERED (already owned by another application)",
+            );
+        }
+
+        let server_task = tokio::spawn(async move {
+            let _ = orchestrator.run().await;
+        });
+
+        let mut client = IpcClient::connect(&endpoint)
+            .await
+            .expect("connect IPC client");
+        // Complete one roundtrip so server accept() + broadcast subscription is guaranteed active.
+        let _ = client
+            .request(IpcRequest::GetStatus)
+            .await
+            .expect("initial GetStatus handshake");
+
+        Self {
+            _temp: temp,
+            config_path,
+            gallery_db_path,
+            thumb_cache_dir,
+            endpoint,
+            handle,
+            client,
+            notifier,
+            server_task,
+        }
+    }
+
+    async fn start_with_mock_h264_aac_stream() -> Self {
+        Self::start_with_options(ContainerFormat::Fmp4, "Valorant", None, None).await
+    }
+
+    async fn start_with_hotkey_conflict(hotkey: &str) -> Self {
+        Self::start_with_options(ContainerFormat::Fmp4, "Valorant", None, Some(hotkey)).await
+    }
+
+    #[cfg(feature = "ffmpeg")]
+    async fn feed_seconds(&self, secs: u32) {
+        let fixture = build_h264_aac_fixture();
+        let fps = 30u32;
+        let frame_dur_us = 33_333u32;
+        let video_count = (secs as usize * fps as usize).min(fixture.video_frames.len());
+        let base_pts_us: i64 = 10_000_000;
+
+        for (idx, (data, is_keyframe)) in fixture.video_frames.iter().enumerate().take(video_count)
+        {
+            let pts = ClockUs(base_pts_us + (idx as i64) * i64::from(frame_dur_us));
+            self.handle.push_video_packet(EncodedVideoPacket::new(
+                data.clone(),
+                pts,
+                pts,
+                frame_dur_us,
+                *is_keyframe,
+            ));
+        }
+
+        let audio_dur_us = 21_333u32;
+        let target_audio_us = i64::from(secs) * 1_000_000;
+        for (idx, frame) in fixture.audio_frames.iter().enumerate() {
+            let offset_us = ((idx as i64) * 1024 * 1_000_000) / 48_000;
+            if offset_us >= target_audio_us {
+                break;
+            }
+            self.handle.push_audio_packet(EncodedAudioPacket::new(
+                0,
+                frame.clone(),
+                ClockUs(base_pts_us + offset_us),
+                audio_dur_us,
+            ));
+        }
+    }
+
+    fn gallery_count(&self) -> usize {
+        self.handle.gallery_count().expect("query gallery count")
+    }
+
+    async fn shutdown(self) {
+        self.handle.request_shutdown();
+        let _ = tokio::time::timeout(Duration::from_secs(5), self.server_task).await;
+    }
+}
+
+#[cfg(feature = "ffmpeg")]
+#[tokio::test]
+async fn save_replay_over_ipc_flushes_valid_mp4_registers_gallery_and_notifies() {
+    let mut env = TestEngineHarness::start_with_mock_h264_aac_stream().await;
+    let mut subscriber = IpcClient::connect(&env.endpoint)
+        .await
+        .expect("connect event subscriber client");
+    let _ = subscriber
+        .request(IpcRequest::GetStatus)
+        .await
+        .expect("subscriber handshake");
+
+    env.feed_seconds(3).await;
+
+    let resp = env
+        .client
+        .request(IpcRequest::SaveReplay {
+            duration_override_secs: Some(2),
+        })
+        .await
+        .unwrap();
+
+    let IpcResponse::ReplaySaved {
+        path,
+        duration_ms,
+        size_bytes,
+    } = resp
+    else {
+        panic!("expected ReplaySaved, got {resp:?}")
+    };
+
+    assert!(path.exists(), "saved clip must exist at {}", path.display());
+    assert!(size_bytes > 0, "saved clip must be non-empty");
+    assert!(
+        duration_ms >= 1500,
+        "saved clip duration_ms should be >= 1500, got {duration_ms}"
+    );
+    assert_eq!(env.gallery_count(), 1);
+    assert_eq!(env.notifier.saved_notifications().len(), 1);
+
+    let saved_notif = &env.notifier.saved_notifications()[0];
+    assert_eq!(saved_notif.path, path);
+    assert_eq!(saved_notif.app_name, "Valorant");
+    assert_eq!(saved_notif.size_bytes, size_bytes);
+
+    // Verify gallery row has a real probed duration and cached JPEG thumbnail.
+    let store = GalleryStore::open(&env.gallery_db_path, &env.thumb_cache_dir).unwrap();
+    let rec = store
+        .get_clip_by_path(&path)
+        .unwrap()
+        .expect("clip must be registered in SQLite gallery");
+    assert_eq!(rec.app_name, "Valorant");
+    assert_eq!(rec.width, 320);
+    assert_eq!(rec.height, 180);
+    let thumb = rec
+        .thumbnail_path
+        .expect("gallery must extract JPEG thumbnail");
+    assert!(thumb.exists(), "thumbnail file must exist on disk");
+
+    // Verify EngineEvent::ClipSaved was broadcast over IPC.
+    let event_msg = tokio::time::timeout(Duration::from_secs(3), subscriber.recv())
+        .await
+        .expect("timed out waiting for ClipSaved event")
+        .expect("recv ClipSaved event");
+    match event_msg {
+        IpcMessage::Event(EngineEvent::ClipSaved {
+            path: ev_path,
+            app_name,
+            duration_ms: ev_dur,
+            size_bytes: ev_size,
+        }) => {
+            assert_eq!(ev_path, path);
+            assert_eq!(app_name, "Valorant");
+            assert_eq!(ev_dur, duration_ms);
+            assert_eq!(ev_size, size_bytes);
+        }
+        other => panic!("expected EngineEvent::ClipSaved, got {other:?}"),
+    }
+
+    env.shutdown().await;
+}
+
+#[tokio::test]
+async fn hotkey_conflict_sets_telemetry_and_broadcasts_event() {
+    let mut env = TestEngineHarness::start_with_hotkey_conflict("Alt+F10").await;
+    let IpcResponse::Status(tel) = env.client.request(IpcRequest::GetStatus).await.unwrap() else {
+        panic!("expected Status")
+    };
+    assert!(
+        tel.hotkey_conflict.as_deref().unwrap().contains("Alt+F10"),
+        "expected telemetry hotkey_conflict to mention Alt+F10, got {:?}",
+        tel.hotkey_conflict
+    );
+
+    // Also verify a live conflict reported while connected broadcasts EngineEvent::HotkeyConflict.
+    env.handle
+        .report_hotkey_conflict("Ctrl+Shift+F9", "already owned by overlay");
+    let event = tokio::time::timeout(Duration::from_secs(3), env.client.recv())
+        .await
+        .expect("timed out waiting for HotkeyConflict event")
+        .expect("recv HotkeyConflict");
+    match event {
+        IpcMessage::Event(EngineEvent::HotkeyConflict { hotkey, reason }) => {
+            assert_eq!(hotkey, "Ctrl+Shift+F9");
+            assert!(reason.contains("overlay"));
+        }
+        other => panic!("expected EngineEvent::HotkeyConflict, got {other:?}"),
+    }
+    assert!(
+        env.notifier
+            .hotkey_conflicts()
+            .iter()
+            .any(|(hk, _)| hk == "Alt+F10")
+    );
+
+    env.shutdown().await;
+}
+
+#[tokio::test]
+async fn encoder_fallback_updates_telemetry_notifies_and_broadcasts_event() {
+    let mut env = TestEngineHarness::start_with_mock_h264_aac_stream().await;
+    env.handle.report_encoder_fallback(
+        EncoderBackendKind::NvencNative,
+        EncoderBackendKind::MediaFoundationHmft,
+        "NV_ENC_ERR_OUT_OF_MEMORY",
+    );
+
+    let event = tokio::time::timeout(Duration::from_secs(3), env.client.recv())
+        .await
+        .expect("timed out waiting for EncoderFallback event")
+        .expect("recv EncoderFallback");
+    match event {
+        IpcMessage::Event(EngineEvent::EncoderFallback {
+            requested,
+            active,
+            reason,
+        }) => {
+            assert_eq!(requested, EncoderBackendKind::NvencNative);
+            assert_eq!(active, EncoderBackendKind::MediaFoundationHmft);
+            assert!(reason.contains("OUT_OF_MEMORY"));
+        }
+        other => panic!("expected EngineEvent::EncoderFallback, got {other:?}"),
+    }
+
+    let IpcResponse::Status(tel) = env.client.request(IpcRequest::GetStatus).await.unwrap() else {
+        panic!("expected Status");
+    };
+    assert_eq!(
+        tel.active_backend,
+        Some(EncoderBackendKind::MediaFoundationHmft)
+    );
+    assert_eq!(env.notifier.encoder_fallbacks().len(), 1);
+
+    env.shutdown().await;
+}
+
+#[tokio::test]
+async fn update_config_validates_rejects_invalid_and_persists_valid_atomically() {
+    let mut env = TestEngineHarness::start_with_mock_h264_aac_stream().await;
+
+    let IpcResponse::Config(mut cfg) = env.client.request(IpcRequest::GetConfig).await.unwrap()
+    else {
+        panic!("expected Config");
+    };
+
+    // Invalid config (duration_secs = 0) must be rejected without modifying active config.
+    let mut invalid = cfg.clone();
+    invalid.replay.duration_secs = 0;
+    let resp = env
+        .client
+        .request(IpcRequest::UpdateConfig(invalid))
+        .await
+        .unwrap();
+    assert!(
+        matches!(resp, IpcResponse::Error { ref code, .. } if code == "INVALID_CONFIG"),
+        "expected INVALID_CONFIG error, got {resp:?}"
+    );
+    assert!(
+        !env.config_path.exists(),
+        "invalid config must not be written to disk"
+    );
+
+    // Invalid hotkey syntax must also be rejected before writing config.toml.
+    let mut bad_hk = cfg.clone();
+    bad_hk.hotkeys.save_replay = "Alt+NotARealKey".to_string();
+    let resp = env
+        .client
+        .request(IpcRequest::UpdateConfig(bad_hk))
+        .await
+        .unwrap();
+    assert!(
+        matches!(resp, IpcResponse::Error { ref code, .. } if code == "INVALID_CONFIG"),
+        "expected INVALID_CONFIG for bad hotkey syntax, got {resp:?}"
+    );
+    assert!(
+        !env.config_path.exists(),
+        "invalid hotkey config must not be written to disk"
+    );
+
+    // Valid update must persist atomically to disk and update live config + telemetry.
+    cfg.replay.duration_secs = 120;
+    cfg.replay.max_memory_mb = 512;
+    let resp = env
+        .client
+        .request(IpcRequest::UpdateConfig(cfg.clone()))
+        .await
+        .unwrap();
+    assert_eq!(resp, IpcResponse::Ok);
+    assert!(env.config_path.exists(), "valid config must be persisted");
+
+    let IpcResponse::Config(reloaded) = env.client.request(IpcRequest::GetConfig).await.unwrap()
+    else {
+        panic!("expected Config");
+    };
+    assert_eq!(reloaded.replay.duration_secs, 120);
+    assert_eq!(reloaded.replay.max_memory_mb, 512);
+
+    let IpcResponse::Status(tel) = env.client.request(IpcRequest::GetStatus).await.unwrap() else {
+        panic!("expected Status");
+    };
+    assert_eq!(tel.target_secs, 120);
+
+    env.shutdown().await;
+}
+
+struct MockHardwareProvider {
+    inventory: HardwareInventory,
+    opened_folders: Mutex<Vec<PathBuf>>,
+}
+
+impl EngineHardwareProvider for MockHardwareProvider {
+    fn list_hardware(&self) -> HardwareInventory {
+        self.inventory.clone()
+    }
+
+    fn active_app_name(&self) -> String {
+        "CounterStrike2".to_string()
+    }
+
+    fn open_clips_folder(&self, dir: &Path) -> Result<(), retrace_core::RetraceError> {
+        std::fs::create_dir_all(dir)?;
+        self.opened_folders.lock().unwrap().push(dir.to_path_buf());
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn start_stop_buffer_list_hardware_open_folder_and_shutdown_over_ipc() {
+    let mock_hw = Arc::new(MockHardwareProvider {
+        inventory: HardwareInventory {
+            adapters: vec![GpuAdapterInfo {
+                luid: 0x10DE_0001,
+                name: "NVIDIA GeForce RTX 5060".to_string(),
+                vendor: GpuVendor::Nvidia,
+                dedicated_vram_mb: 8192,
+            }],
+            encoders: vec![EncoderCapability {
+                adapter_luid: 0x10DE_0001,
+                backend: EncoderBackendKind::NvencNative,
+                codec: VideoCodec::Hevc,
+                max_width: 8192,
+                max_height: 8192,
+                supports_b_frames: true,
+                supports_lookahead: true,
+            }],
+            monitors: vec![MonitorInfo {
+                id: "DISPLAY1".to_string(),
+                name: "Primary Monitor".to_string(),
+                adapter_luid: 0x10DE_0001,
+                width: 2560,
+                height: 1440,
+                refresh_hz: 165,
+                is_primary: true,
+                is_hdr: false,
+            }],
+            audio_devices: vec![AudioDeviceInfo {
+                id: "dev-out-1".to_string(),
+                name: "Headphones".to_string(),
+                is_input: false,
+                is_default: true,
+            }],
+            process_loopback_supported: true,
+        },
+        opened_folders: Mutex::new(Vec::new()),
+    });
+
+    let mut env = TestEngineHarness::start_with_options(
+        ContainerFormat::Fmp4,
+        "CounterStrike2",
+        Some(mock_hw.clone()),
+        None,
+    )
+    .await;
+
+    let resp = env.client.request(IpcRequest::StopBuffer).await.unwrap();
+    assert_eq!(resp, IpcResponse::Ok);
+    let IpcResponse::Status(tel) = env.client.request(IpcRequest::GetStatus).await.unwrap() else {
+        panic!("expected Status");
+    };
+    assert_eq!(tel.state, ReplayState::Stopped);
+
+    let resp = env.client.request(IpcRequest::StartBuffer).await.unwrap();
+    assert_eq!(resp, IpcResponse::Ok);
+    let IpcResponse::Status(tel) = env.client.request(IpcRequest::GetStatus).await.unwrap() else {
+        panic!("expected Status");
+    };
+    assert_eq!(tel.state, ReplayState::Buffering);
+
+    let resp = env.client.request(IpcRequest::ListHardware).await.unwrap();
+    match resp {
+        IpcResponse::Hardware {
+            adapters,
+            encoders,
+            monitors,
+            audio_devices,
+            process_loopback_supported,
+        } => {
+            assert_eq!(adapters.len(), 1);
+            assert_eq!(encoders.len(), 1);
+            assert_eq!(monitors.len(), 1);
+            assert_eq!(audio_devices.len(), 1);
+            assert!(process_loopback_supported);
+        }
+        other => panic!("expected Hardware response, got {other:?}"),
+    }
+
+    let resp = env
+        .client
+        .request(IpcRequest::OpenClipsFolder)
+        .await
+        .unwrap();
+    assert_eq!(resp, IpcResponse::Ok);
+    assert_eq!(mock_hw.opened_folders.lock().unwrap().len(), 1);
+
+    let resp = env
+        .client
+        .request(IpcRequest::ShutdownEngine)
+        .await
+        .unwrap();
+    assert_eq!(resp, IpcResponse::Ok);
+
+    tokio::time::timeout(Duration::from_secs(5), env.server_task)
+        .await
+        .expect("server task should exit promptly after ShutdownEngine")
+        .expect("server task should join cleanly");
+}
+
+#[tokio::test]
+async fn save_replay_without_keyframe_returns_no_keyframe_error() {
+    let mut env = TestEngineHarness::start_with_mock_h264_aac_stream().await;
+    let resp = env
+        .client
+        .request(IpcRequest::SaveReplay {
+            duration_override_secs: None,
+        })
+        .await
+        .unwrap();
+    assert!(
+        matches!(resp, IpcResponse::Error { ref code, .. } if code == "NO_KEYFRAME"),
+        "expected NO_KEYFRAME error, got {resp:?}"
+    );
+    env.shutdown().await;
+}
+
+#[cfg(feature = "ffmpeg")]
+#[tokio::test]
+async fn back_to_back_saves_deduplicate_filenames_and_mkv_works() {
+    let mut env =
+        TestEngineHarness::start_with_options(ContainerFormat::Mkv, "Apex: Legends?", None, None)
+            .await;
+    env.feed_seconds(3).await;
+
+    let r1 = env
+        .client
+        .request(IpcRequest::SaveReplay {
+            duration_override_secs: Some(2),
+        })
+        .await
+        .unwrap();
+    let r2 = env
+        .client
+        .request(IpcRequest::SaveReplay {
+            duration_override_secs: Some(2),
+        })
+        .await
+        .unwrap();
+
+    let (IpcResponse::ReplaySaved { path: p1, .. }, IpcResponse::ReplaySaved { path: p2, .. }) =
+        (r1, r2)
+    else {
+        panic!("expected both saves to succeed");
+    };
+
+    assert_ne!(p1, p2, "back-to-back saves must produce distinct filenames");
+    assert_eq!(p1.extension().and_then(|e| e.to_str()), Some("mkv"));
+    assert_eq!(p2.extension().and_then(|e| e.to_str()), Some("mkv"));
+    let name1 = p1.file_name().unwrap().to_string_lossy();
+    assert!(!name1.contains(':'));
+    assert!(!name1.contains('?'));
+    assert_eq!(env.gallery_count(), 2);
+
+    env.shutdown().await;
+}
+
+#[test]
+fn filename_sanitization_and_deduplication_handles_windows_edge_cases() {
+    let dt = NaiveDate::from_ymd_opt(2026, 12, 25)
+        .unwrap()
+        .and_hms_opt(20, 30, 45)
+        .unwrap();
+
+    assert_eq!(
+        render_clip_filename("{date}_{time}_{app}", "Valorant", ContainerFormat::Fmp4, dt),
+        "2026-12-25_20-30-45_Valorant.mp4"
+    );
+    assert_eq!(
+        render_clip_filename("{date}_{time}_{app}", "Valorant", ContainerFormat::Mkv, dt),
+        "2026-12-25_20-30-45_Valorant.mkv"
+    );
+
+    // Strips Windows forbidden chars <>:"/\|?* and ASCII control chars 0x00..=0x1F.
+    let dirty = "Game<>:\"/\\|?*\x00\x07\x1FName...  ";
+    let clean = sanitize_filename_component(dirty);
+    assert!(!clean.chars().any(|c| "<>:\"/\\|?*".contains(c)));
+    assert!(!clean.chars().any(|c| (c as u32) <= 0x1F));
+    assert!(!clean.ends_with('.'));
+    assert!(!clean.ends_with(' '));
+
+    // Neutralizes Windows reserved device names (case-insensitive, even with dot suffix).
+    for reserved in [
+        "CON", "con", "PRN", "AUX", "NUL", "COM1", "COM9", "LPT1", "LPT9", "nul.txt",
+    ] {
+        let sanitized = sanitize_filename_component(reserved);
+        let first_part = sanitized.split('.').next().unwrap_or("");
+        assert_ne!(
+            first_part.to_ascii_uppercase(),
+            reserved.split('.').next().unwrap().to_ascii_uppercase(),
+            "reserved Windows device name '{reserved}' must be neutralized, got '{sanitized}'"
+        );
+    }
+
+    // Deduplication appends _2, _3 when files already exist.
+    let tmp = tempfile::tempdir().unwrap();
+    let p1 = unique_clip_path(
+        tmp.path(),
+        "{date}_{time}_{app}",
+        "Valorant",
+        ContainerFormat::Fmp4,
+        dt,
+    );
+    assert_eq!(
+        p1.file_name().unwrap().to_string_lossy(),
+        "2026-12-25_20-30-45_Valorant.mp4"
+    );
+    std::fs::write(&p1, b"x").unwrap();
+
+    let p2 = unique_clip_path(
+        tmp.path(),
+        "{date}_{time}_{app}",
+        "Valorant",
+        ContainerFormat::Fmp4,
+        dt,
+    );
+    assert_eq!(
+        p2.file_name().unwrap().to_string_lossy(),
+        "2026-12-25_20-30-45_Valorant_2.mp4"
+    );
+    std::fs::write(&p2, b"x").unwrap();
+
+    let p3 = unique_clip_path(
+        tmp.path(),
+        "{date}_{time}_{app}",
+        "Valorant",
+        ContainerFormat::Fmp4,
+        dt,
+    );
+    assert_eq!(
+        p3.file_name().unwrap().to_string_lossy(),
+        "2026-12-25_20-30-45_Valorant_3.mp4"
+    );
+}
+
+#[test]
+fn hotkey_chord_parser_validates_chords_and_rejects_invalid_inputs() {
+    let c1 = parse_hotkey_chord("Alt+F10").expect("Alt+F10 must parse");
+    assert_eq!(
+        c1.modifiers,
+        HotkeyModifiers {
+            alt: true,
+            ctrl: false,
+            shift: false,
+            win: false,
+        }
+    );
+    assert_eq!(c1.key, HotkeyKey::Function(10));
+    assert_eq!(c1.vk_code, 0x79);
+
+    let c2 = parse_hotkey_chord("  ctrl + SHIFT + f9 ").expect("Ctrl+Shift+F9 must parse");
+    assert!(c2.modifiers.ctrl && c2.modifiers.shift && !c2.modifiers.alt && !c2.modifiers.win);
+    assert_eq!(c2.key, HotkeyKey::Function(9));
+    assert_eq!(c2.vk_code, 0x78);
+
+    let c3 = parse_hotkey_chord("Win+Alt+S").expect("Win+Alt+S must parse");
+    assert!(c3.modifiers.win && c3.modifiers.alt);
+    assert_eq!(c3.vk_code, b'S' as u32);
+
+    for invalid in [
+        "",
+        "   ",
+        "Alt+",
+        "+F10",
+        "Alt++F10",
+        "Alt+Ctrl",
+        "Alt+A+B",
+        "Alt+NotARealKey",
+        "Alt+F25",
+    ] {
+        assert!(
+            parse_hotkey_chord(invalid).is_err(),
+            "hotkey '{invalid}' should be rejected"
+        );
+    }
+}
+
+#[test]
+fn embedded_chime_wav_parses_cleanly_and_scales_volume() {
+    let wav = parse_pcm16_wav(EMBEDDED_CHIME_WAV).expect("embedded chime.wav must parse");
+    assert_eq!(wav.sample_rate, 48_000);
+    assert_eq!(wav.channels, 2);
+    assert_eq!(wav.bits_per_sample, 16);
+    assert!(
+        wav.samples_i16.len() >= 48_000 * 2 / 10,
+        "chime should be at least 100ms"
+    );
+    assert!(
+        wav.samples_i16.iter().any(|&s| s.abs() > 500),
+        "chime must contain audible non-silent waveform"
+    );
+
+    let muted = scale_pcm16_volume(&wav.samples_i16, 0.0);
+    assert!(muted.iter().all(|&s| s == 0));
+
+    let half = scale_pcm16_volume(&wav.samples_i16, 0.5);
+    let max_orig = wav
+        .samples_i16
+        .iter()
+        .map(|s| s.unsigned_abs())
+        .max()
+        .unwrap();
+    let max_half = half.iter().map(|s| s.unsigned_abs()).max().unwrap();
+    assert!(max_half <= max_orig / 2 + 1 && max_half >= max_orig / 2 - 2);
+}
+
+#[test]
+fn toast_pill_formatting_positioning_and_tray_status_icons() {
+    let text = format_saved_toast_text(60_000, 40_265_318);
+    assert_eq!(text, "✓ Retrace • Son 60 sn kaydedildi (38.4 MB)");
+
+    let work = (0, 0, 1920, 1080);
+    assert_eq!(
+        compute_pill_origin(work, 360, 48, 24, NotificationCorner::TopLeft),
+        (24, 24)
+    );
+    assert_eq!(
+        compute_pill_origin(work, 360, 48, 24, NotificationCorner::TopRight),
+        (1920 - 360 - 24, 24)
+    );
+    assert_eq!(
+        compute_pill_origin(work, 360, 48, 24, NotificationCorner::BottomLeft),
+        (24, 1080 - 48 - 24)
+    );
+    assert_eq!(
+        compute_pill_origin(work, 360, 48, 24, NotificationCorner::BottomRight),
+        (1920 - 360 - 24, 1080 - 48 - 24)
+    );
+
+    let pill = render_pill_bgra_premultiplied(360, 48, (34, 197, 94), 1.0);
+    assert_eq!(pill.len(), 360 * 48 * 4);
+    // Center pixel must be opaque/semi-opaque dark pill, corner pixel transparent.
+    assert_eq!(pill[3], 0);
+    assert!(pill[(24 * 360 + 180) * 4 + 3] > 180);
+
+    let mut tel = EngineTelemetry::default();
+    assert_eq!(TrayStatus::from_telemetry(&tel), TrayStatus::Stopped);
+
+    tel.state = ReplayState::Buffering;
+    assert_eq!(TrayStatus::from_telemetry(&tel), TrayStatus::Buffering);
+
+    tel.hotkey_conflict = Some("Alt+F10 conflict".into());
+    assert_eq!(TrayStatus::from_telemetry(&tel), TrayStatus::HotkeyConflict);
+
+    tel.hotkey_conflict = None;
+    tel.state = ReplayState::Recovering;
+    assert_eq!(TrayStatus::from_telemetry(&tel), TrayStatus::Recovering);
+
+    let green = generate_status_icon_rgba(TrayStatus::Buffering, 32);
+    let amber = generate_status_icon_rgba(TrayStatus::Recovering, 32);
+    let gray = generate_status_icon_rgba(TrayStatus::Stopped, 32);
+    assert_eq!(green.len(), 32 * 32 * 4);
+    assert_ne!(green, amber);
+    assert_ne!(amber, gray);
+    assert_ne!(green, gray);
+}
