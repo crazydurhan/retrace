@@ -220,10 +220,10 @@ mod win_impl {
         RetraceError,
     };
     use wasapi::{
-        AudioClient, DeviceEnumerator, DeviceEventCallbacks, Direction, SampleType, StreamMode,
-        WasapiError, WaveFormat,
+        AudioCaptureClient, AudioClient, DeviceEnumerator, DeviceEventCallbacks, Direction, Handle,
+        Role, SampleType, StreamMode, WasapiError, WaveFormat,
     };
-    use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, S_FALSE, S_OK};
+    use windows::Win32::Foundation::{E_INVALIDARG, RPC_E_CHANGED_MODE, S_FALSE, S_OK};
     use windows::Win32::Media::Audio::{
         AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_E_RESOURCES_INVALIDATED,
         AUDCLNT_E_SERVICE_NOT_RUNNING,
@@ -233,7 +233,8 @@ mod win_impl {
 
     use crate::aac_encoder::AacTrackEncoder;
     use crate::mixer::{
-        AAC_FRAME_SAMPLES, AudioTrackMixer, DriftCompensator, MIXER_CHANNELS, SourcePcmBlock,
+        AAC_FRAME_SAMPLES, AudioTrackMixer, DriftCompensator, MIXER_CHANNELS, SourceJitterBuffer,
+        SourcePcmBlock,
     };
     use crate::os_gate::supports_process_loopback;
     use crate::process_loopback::{
@@ -246,12 +247,16 @@ mod win_impl {
     /// Maximum buffered encoded audio packets retained before dropping oldest if caller stalls.
     const MAX_QUEUED_AUDIO_PACKETS: usize = 16_384;
 
-    /// Maximum per-source PCM queue duration (~200 ms) to cap capture-to-mix latency.
-    const MAX_SOURCE_QUEUE_MS: usize = 200;
+    /// Shared-mode WASAPI capture buffer duration in 100-ns units (100 ms = 5x headroom over
+    /// `WASAPI_EVENT_WAIT_MS` with zero latency penalty in shared mode).
+    const WASAPI_SHARED_BUFFER_HNS: i64 = 1_000_000;
 
     /// Wait timeout on WASAPI event handles so silent loopback streams never block shutdown or
     /// default-device hot-swap checks.
     const WASAPI_EVENT_WAIT_MS: u32 = 20;
+
+    /// Sleep interval used when falling back to `StreamMode::PollingShared`.
+    const WASAPI_POLLING_SLEEP_MS: u32 = 5;
 
     /// Backoff interval between device/process reconnect attempts.
     const RECONNECT_BACKOFF: Duration = Duration::from_millis(250);
@@ -380,35 +385,26 @@ mod win_impl {
         false
     }
 
-    struct SourceChannelState {
-        samples: VecDeque<f32>,
-        connected: bool,
+    fn is_invalid_arg_error(err: &WasapiError) -> bool {
+        matches!(err, WasapiError::Windows(win_err) if win_err.code() == E_INVALIDARG)
     }
 
+    /// Thread-safe per-source jitter-buffered channel bridging a WASAPI capture worker thread
+    /// and the QPC-paced mixer thread.
     struct SourceChannel {
-        inner: Mutex<SourceChannelState>,
-        max_samples: usize,
+        inner: Mutex<SourceJitterBuffer>,
     }
 
     impl SourceChannel {
         fn new(sample_rate: u32) -> Self {
-            let max_frames = (sample_rate as usize * MAX_SOURCE_QUEUE_MS) / 1000;
-            let max_samples = max_frames.max(AAC_FRAME_SAMPLES * 2) * usize::from(MIXER_CHANNELS);
             Self {
-                inner: Mutex::new(SourceChannelState {
-                    samples: VecDeque::with_capacity(max_samples),
-                    connected: false,
-                }),
-                max_samples,
+                inner: Mutex::new(SourceJitterBuffer::new(sample_rate, AAC_FRAME_SAMPLES)),
             }
         }
 
         fn set_connected(&self, connected: bool) {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            guard.connected = connected;
-            if !connected {
-                guard.samples.clear();
-            }
+            guard.set_connected(connected);
         }
 
         fn push_samples(&self, samples: &[f32]) {
@@ -416,39 +412,100 @@ mod win_impl {
                 return;
             }
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            guard.samples.extend(samples.iter().copied());
-            if guard.samples.len() > self.max_samples {
-                // Keep stereo L/R alignment by draining an even number of oldest samples.
-                let excess = guard.samples.len() - self.max_samples;
-                let drain_even = excess + (excess & 1);
-                let to_drain = drain_even.min(guard.samples.len());
-                guard.samples.drain(..to_drain);
+            let trimmed = guard.push_stereo(samples);
+            if trimmed > 0 {
+                tracing::debug!(
+                    trimmed_frames = trimmed,
+                    "trimmed excess audio jitter backlog above high-water ceiling"
+                );
             }
         }
 
-        fn pop_block(&self, source_index: usize, block_len: usize) -> SourcePcmBlock {
+        fn queue_depth_error_frames(&self) -> f64 {
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.queue_depth_error_frames()
+        }
+
+        fn pop_block(&self, source_index: usize) -> SourcePcmBlock {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if !guard.connected && guard.samples.is_empty() {
-                return SourcePcmBlock {
-                    source_index,
-                    samples: Vec::new(),
-                    disconnected: true,
-                };
+            guard.pop_block(source_index)
+        }
+    }
+
+    /// RAII wrapper around an initialized WASAPI capture session enforcing safe Win32
+    /// teardown ordering on normal exit, reconnect, early `continue`, and unwind:
+    /// 1. `Drop::drop` stops the active stream (if started).
+    /// 2. `capture_client` (`IAudioCaptureClient`) drops first.
+    /// 3. `audio_client` (`IAudioClient`) drops second (detaching any registered event handle).
+    /// 4. `h_event` (`wasapi::Handle` -> `CloseHandle`) drops LAST, ensuring the Win32 event
+    ///    handle stays valid until `IAudioClient` is completely released.
+    struct ActiveWasapiCapture {
+        capture_client: AudioCaptureClient,
+        audio_client: AudioClient,
+        h_event: Option<Handle>,
+        started: bool,
+    }
+
+    impl ActiveWasapiCapture {
+        fn initialize(
+            audio_client: AudioClient,
+            is_event_driven: bool,
+        ) -> Result<Self, WasapiError> {
+            // Intermediate guard ensures `audio_client` still drops BEFORE `h_event` even if
+            // `get_audiocaptureclient()` fails after `set_get_eventhandle()` succeeds.
+            struct EventHandleGuard {
+                audio_client: AudioClient,
+                h_event: Option<Handle>,
             }
-            let available = guard.samples.len().min(block_len);
-            let available_even = available & !1;
-            let mut out = Vec::with_capacity(block_len);
-            for _ in 0..available_even {
-                if let Some(s) = guard.samples.pop_front() {
-                    out.push(s);
-                }
+
+            let h_event = if is_event_driven {
+                Some(audio_client.set_get_eventhandle()?)
+            } else {
+                None
+            };
+            let guard = EventHandleGuard {
+                audio_client,
+                h_event,
+            };
+            let capture_client = guard.audio_client.get_audiocaptureclient()?;
+            Ok(Self {
+                capture_client,
+                audio_client: guard.audio_client,
+                h_event: guard.h_event,
+                started: false,
+            })
+        }
+
+        fn start(&mut self) -> Result<(), WasapiError> {
+            self.audio_client.start_stream()?;
+            self.started = true;
+            Ok(())
+        }
+
+        #[inline]
+        fn capture_client(&self) -> &AudioCaptureClient {
+            &self.capture_client
+        }
+
+        fn wait_for_packets(&self, timeout_ms: u32) {
+            if let Some(ref ev) = self.h_event {
+                let _ = ev.wait_for_event(timeout_ms);
+            } else {
+                thread::sleep(Duration::from_millis(u64::from(
+                    timeout_ms.min(WASAPI_POLLING_SLEEP_MS),
+                )));
             }
-            // Tail silence padding is handled cleanly both here and by AudioTrackMixer.
-            SourcePcmBlock {
-                source_index,
-                samples: out,
-                disconnected: false,
+        }
+    }
+
+    impl Drop for ActiveWasapiCapture {
+        fn drop(&mut self) {
+            if self.started {
+                let _ = self.audio_client.stop_stream();
+                self.started = false;
             }
+            // Fields then drop strictly in declaration order:
+            // capture_client -> audio_client -> h_event.
         }
     }
 
@@ -473,6 +530,7 @@ mod win_impl {
             client: AudioClient,
             wavefmt: WaveFormat,
             format: PcmSampleFormat,
+            is_event_driven: bool,
             follows_default_render: bool,
             follows_default_capture: bool,
             /// When `DesktopLoopback` requested `exclude_process_name` on Build 20348+ but
@@ -483,6 +541,7 @@ mod win_impl {
             client: AudioClient,
             wavefmt: WaveFormat,
             format: PcmSampleFormat,
+            is_event_driven: bool,
             target_process_name: String,
             target_pid: u32,
         },
@@ -492,7 +551,7 @@ mod win_impl {
         enumerator: &DeviceEnumerator,
         direction: Direction,
         device_id: Option<&str>,
-    ) -> Result<(AudioClient, WaveFormat, PcmSampleFormat), RetraceError> {
+    ) -> Result<(AudioClient, WaveFormat, PcmSampleFormat, bool), RetraceError> {
         let device = match device_id {
             Some(id) if !id.trim().is_empty() => enumerator
                 .get_device(id)
@@ -512,27 +571,51 @@ mod win_impl {
             .map_err(|e| RetraceError::Audio(format!("AudioClient::get_mixformat failed: {e}")))?;
         let pcm_format = detect_pcm_format(&wavefmt)?;
 
-        // Shared event-driven mode on the device's native mix format (20 ms buffer).
+        // Shared event-driven mode on the device's native mix format with a 100 ms buffer
+        // (zero latency penalty in shared mode; 5x overrun headroom over the 20 ms wait).
         // For Direction::Render devices, initialize_client(..., Direction::Capture, ...)
         // automatically adds AUDCLNT_STREAMFLAGS_LOOPBACK.
-        let mode = StreamMode::EventsShared {
+        let events_mode = StreamMode::EventsShared {
             autoconvert: false,
-            buffer_duration_hns: 200_000,
+            buffer_duration_hns: WASAPI_SHARED_BUFFER_HNS,
         };
-        client
-            .initialize_client(&wavefmt, Direction::Capture, mode, None)
-            .map_err(|e| {
-                RetraceError::Audio(format!("AudioClient::initialize_client failed: {e}"))
-            })?;
-
-        Ok((client, wavefmt, pcm_format))
+        match client.initialize_client(&wavefmt, Direction::Capture, events_mode, None) {
+            Ok(()) => Ok((client, wavefmt, pcm_format, true)),
+            Err(err) if is_invalid_arg_error(&err) => {
+                tracing::debug!(
+                    ?direction,
+                    %err,
+                    "WASAPI EventsShared returned E_INVALIDARG; falling back to PollingShared"
+                );
+                // Re-activate a clean IAudioClient before retrying Initialize in PollingShared.
+                drop(client);
+                let mut poll_client = device.get_iaudioclient().map_err(|e| {
+                    RetraceError::Audio(format!("Device::get_iaudioclient(polling) failed: {e}"))
+                })?;
+                let poll_mode = StreamMode::PollingShared {
+                    autoconvert: false,
+                    buffer_duration_hns: WASAPI_SHARED_BUFFER_HNS,
+                };
+                poll_client
+                    .initialize_client(&wavefmt, Direction::Capture, poll_mode, None)
+                    .map_err(|e| {
+                        RetraceError::Audio(format!(
+                            "AudioClient::initialize_client(PollingShared) failed: {e}"
+                        ))
+                    })?;
+                Ok((poll_client, wavefmt, pcm_format, false))
+            }
+            Err(err) => Err(RetraceError::Audio(format!(
+                "AudioClient::initialize_client failed: {err}"
+            ))),
+        }
     }
 
     fn open_process_loopback_stream(
         pid: u32,
         mode: ProcessLoopbackMode,
         target_sample_rate: u32,
-    ) -> Result<(AudioClient, WaveFormat, PcmSampleFormat), RetraceError> {
+    ) -> Result<(AudioClient, WaveFormat, PcmSampleFormat, bool), RetraceError> {
         let mut client = activate_process_loopback_client(pid, mode)?;
         let desired_fmt = WaveFormat::new(
             32,
@@ -545,7 +628,7 @@ mod win_impl {
         // Process loopback virtual endpoints require explicit WaveFormat and Shared Capture mode.
         let stream_mode = StreamMode::EventsShared {
             autoconvert: true,
-            buffer_duration_hns: 0,
+            buffer_duration_hns: WASAPI_SHARED_BUFFER_HNS,
         };
         if let Err(err) =
             client.initialize_client(&desired_fmt, Direction::Capture, stream_mode, None)
@@ -554,25 +637,52 @@ mod win_impl {
                 pid,
                 ?mode,
                 %err,
-                "process loopback initialize_client(autoconvert=true) failed; retrying with autoconvert=false"
+                "process loopback initialize_client(EventsShared, autoconvert=true) failed; retrying"
             );
-            client
-                .initialize_client(
-                    &desired_fmt,
-                    Direction::Capture,
-                    StreamMode::EventsShared {
-                        autoconvert: false,
-                        buffer_duration_hns: 0,
-                    },
-                    None,
-                )
-                .map_err(|e| {
-                    RetraceError::Audio(format!(
-                        "process loopback initialize_client failed (pid={pid}): {e}"
-                    ))
-                })?;
+            drop(client);
+            let mut retry_client = activate_process_loopback_client(pid, mode)?;
+            if let Err(retry_err) = retry_client.initialize_client(
+                &desired_fmt,
+                Direction::Capture,
+                StreamMode::EventsShared {
+                    autoconvert: false,
+                    buffer_duration_hns: WASAPI_SHARED_BUFFER_HNS,
+                },
+                None,
+            ) {
+                if is_invalid_arg_error(&retry_err) {
+                    tracing::debug!(
+                        pid,
+                        ?mode,
+                        %retry_err,
+                        "process loopback EventsShared returned E_INVALIDARG; falling back to PollingShared"
+                    );
+                    drop(retry_client);
+                    let mut poll_client = activate_process_loopback_client(pid, mode)?;
+                    poll_client
+                        .initialize_client(
+                            &desired_fmt,
+                            Direction::Capture,
+                            StreamMode::PollingShared {
+                                autoconvert: true,
+                                buffer_duration_hns: WASAPI_SHARED_BUFFER_HNS,
+                            },
+                            None,
+                        )
+                        .map_err(|e| {
+                            RetraceError::Audio(format!(
+                                "process loopback initialize_client(PollingShared) failed (pid={pid}): {e}"
+                            ))
+                        })?;
+                    return Ok((poll_client, desired_fmt, PcmSampleFormat::F32, false));
+                }
+                return Err(RetraceError::Audio(format!(
+                    "process loopback initialize_client failed (pid={pid}): {retry_err}"
+                )));
+            }
+            return Ok((retry_client, desired_fmt, PcmSampleFormat::F32, true));
         }
-        Ok((client, desired_fmt, PcmSampleFormat::F32))
+        Ok((client, desired_fmt, PcmSampleFormat::F32, true))
     }
 
     fn open_source_stream(
@@ -590,30 +700,34 @@ mod win_impl {
                 if let Some(proc_name) = exclude_process_name {
                     if process_loopback_ok {
                         if let Some(pid) = find_process_id_by_name(proc_name)? {
-                            let (client, wavefmt, format) = open_process_loopback_stream(
-                                pid,
-                                ProcessLoopbackMode::ExcludeTree,
-                                target_sample_rate,
-                            )?;
+                            let (client, wavefmt, format, is_event_driven) =
+                                open_process_loopback_stream(
+                                    pid,
+                                    ProcessLoopbackMode::ExcludeTree,
+                                    target_sample_rate,
+                                )?;
                             return Ok(Some(OpenedCaptureStream::ProcessLoopback {
                                 client,
                                 wavefmt,
                                 format,
+                                is_event_driven,
                                 target_process_name: proc_name.clone(),
                                 target_pid: pid,
                             }));
                         }
                         // Excluded app is not running yet -> capture standard desktop loopback
                         // and monitor for launch so we hot-switch automatically.
-                        let (client, wavefmt, format) = open_device_capture_client(
-                            enumerator,
-                            Direction::Render,
-                            device_id.as_deref(),
-                        )?;
+                        let (client, wavefmt, format, is_event_driven) =
+                            open_device_capture_client(
+                                enumerator,
+                                Direction::Render,
+                                device_id.as_deref(),
+                            )?;
                         return Ok(Some(OpenedCaptureStream::Device {
                             client,
                             wavefmt,
                             format,
+                            is_event_driven,
                             follows_default_render: device_id.is_none(),
                             follows_default_capture: false,
                             pending_exclude_process: Some(proc_name.clone()),
@@ -626,7 +740,7 @@ mod win_impl {
                     );
                 }
 
-                let (client, wavefmt, format) = open_device_capture_client(
+                let (client, wavefmt, format, is_event_driven) = open_device_capture_client(
                     enumerator,
                     Direction::Render,
                     device_id.as_deref(),
@@ -635,13 +749,14 @@ mod win_impl {
                     client,
                     wavefmt,
                     format,
+                    is_event_driven,
                     follows_default_render: device_id.is_none(),
                     follows_default_capture: false,
                     pending_exclude_process: None,
                 }))
             }
             AudioSourceConfig::Microphone { device_id, .. } => {
-                let (client, wavefmt, format) = open_device_capture_client(
+                let (client, wavefmt, format, is_event_driven) = open_device_capture_client(
                     enumerator,
                     Direction::Capture,
                     device_id.as_deref(),
@@ -650,6 +765,7 @@ mod win_impl {
                     client,
                     wavefmt,
                     format,
+                    is_event_driven,
                     follows_default_render: false,
                     follows_default_capture: device_id.is_none(),
                     pending_exclude_process: None,
@@ -662,7 +778,7 @@ mod win_impl {
                 let Some(pid) = find_process_id_by_name(process_name)? else {
                     return Ok(None);
                 };
-                let (client, wavefmt, format) = open_process_loopback_stream(
+                let (client, wavefmt, format, is_event_driven) = open_process_loopback_stream(
                     pid,
                     ProcessLoopbackMode::IncludeTree,
                     target_sample_rate,
@@ -671,6 +787,7 @@ mod win_impl {
                     client,
                     wavefmt,
                     format,
+                    is_event_driven,
                     target_process_name: process_name.clone(),
                     target_pid: pid,
                 }))
@@ -772,6 +889,7 @@ mod win_impl {
                 audio_client,
                 wavefmt,
                 pcm_format,
+                is_event_driven,
                 follows_default_render,
                 follows_default_capture,
                 pending_exclude_process,
@@ -781,6 +899,7 @@ mod win_impl {
                     client,
                     wavefmt,
                     format,
+                    is_event_driven,
                     follows_default_render,
                     follows_default_capture,
                     pending_exclude_process,
@@ -788,6 +907,7 @@ mod win_impl {
                     client,
                     wavefmt,
                     format,
+                    is_event_driven,
                     follows_default_render,
                     follows_default_capture,
                     pending_exclude_process,
@@ -797,12 +917,14 @@ mod win_impl {
                     client,
                     wavefmt,
                     format,
+                    is_event_driven,
                     target_process_name,
                     target_pid,
                 } => (
                     client,
                     wavefmt,
                     format,
+                    is_event_driven,
                     false,
                     false,
                     None,
@@ -810,24 +932,10 @@ mod win_impl {
                 ),
             };
 
-            let h_event = match audio_client.set_get_eventhandle() {
-                Ok(ev) => ev,
+            let mut active = match ActiveWasapiCapture::initialize(audio_client, is_event_driven) {
+                Ok(cap) => cap,
                 Err(err) => {
-                    tracing::warn!(source_index, %err, "WASAPI set_get_eventhandle failed");
-                    channel.set_connected(false);
-                    sleep_interruptible(
-                        RECONNECT_BACKOFF,
-                        &stop_flag,
-                        &gens.device_state_gen,
-                        state_gen_at_open,
-                    );
-                    continue;
-                }
-            };
-            let capture_client = match audio_client.get_audiocaptureclient() {
-                Ok(cc) => cc,
-                Err(err) => {
-                    tracing::warn!(source_index, %err, "WASAPI get_audiocaptureclient failed");
+                    tracing::warn!(source_index, %err, "WASAPI capture client initialization failed");
                     channel.set_connected(false);
                     sleep_interruptible(
                         RECONNECT_BACKOFF,
@@ -839,8 +947,9 @@ mod win_impl {
                 }
             };
 
-            if let Err(err) = audio_client.start_stream() {
+            if let Err(err) = active.start() {
                 tracing::warn!(source_index, %err, "WASAPI start_stream failed");
+                drop(active);
                 channel.set_connected(false);
                 sleep_interruptible(
                     RECONNECT_BACKOFF,
@@ -855,12 +964,6 @@ mod win_impl {
             let input_channels = wavefmt.get_nchannels();
             let block_align = wavefmt.get_blockalign() as usize;
             let mut drift = DriftCompensator::with_sample_rates(input_rate, target_sample_rate);
-            // Re-anchor QPC drift origin on first packet, after silent loopback pauses (>250ms),
-            // or on AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY so idle pauses never skew drift ratio.
-            const SILENCE_GAP_REANCHOR_US: i64 = 250_000;
-            let mut clock_origin_qpc: Option<ClockUs> = None;
-            let mut last_packet_qpc: Option<ClockUs> = None;
-            let mut observed_input_frames: u64 = 0;
             let mut last_process_check = Instant::now();
 
             channel.set_connected(true);
@@ -917,10 +1020,10 @@ mod win_impl {
                 }
 
                 // Short timeout ensures silent loopback endpoints never block shutdown or hot-swap.
-                let _ = h_event.wait_for_event(WASAPI_EVENT_WAIT_MS);
+                active.wait_for_packets(WASAPI_EVENT_WAIT_MS);
 
                 loop {
-                    let next_frames = match capture_client.get_next_packet_size() {
+                    let next_frames = match active.capture_client().get_next_packet_size() {
                         Ok(Some(n)) => n,
                         Ok(None) => 0,
                         Err(err) if is_device_invalidated_error(&err) => {
@@ -951,7 +1054,10 @@ mod win_impl {
                         raw_buf.resize(needed_bytes, 0);
                     }
 
-                    match capture_client.read_from_device(&mut raw_buf[..needed_bytes]) {
+                    match active
+                        .capture_client()
+                        .read_from_device(&mut raw_buf[..needed_bytes])
+                    {
                         Ok((frames_read, buf_info)) => {
                             if frames_read == 0 {
                                 continue;
@@ -964,24 +1070,13 @@ mod win_impl {
                                 input_channels,
                             );
 
-                            let gap_exceeded = last_packet_qpc.is_some_and(|prev| {
-                                now_qpc.0.saturating_sub(prev.0) > SILENCE_GAP_REANCHOR_US
-                            });
-                            if clock_origin_qpc.is_none()
-                                || gap_exceeded
-                                || buf_info.flags.data_discontinuity
-                            {
-                                clock_origin_qpc = Some(now_qpc);
-                                observed_input_frames = 0;
-                            } else {
-                                observed_input_frames =
-                                    observed_input_frames.saturating_add(u64::from(frames_read));
-                                if let Some(origin) = clock_origin_qpc {
-                                    let elapsed_us = now_qpc.0.saturating_sub(origin.0);
-                                    drift.update_clock(elapsed_us, observed_input_frames);
-                                }
-                            }
-                            last_packet_qpc = Some(now_qpc);
+                            let queue_err = channel.queue_depth_error_frames();
+                            drift.observe_packet(
+                                now_qpc,
+                                frames_read,
+                                buf_info.flags.data_discontinuity,
+                                queue_err,
+                            );
 
                             let resampled = drift.resample_stereo(&stereo_f32);
                             channel.push_samples(&resampled);
@@ -1008,7 +1103,9 @@ mod win_impl {
                 }
             }
 
-            let _ = audio_client.stop_stream();
+            // Explicit drop stops the stream and releases capture_client -> audio_client -> h_event
+            // strictly in order before marking disconnected or sleeping for reconnect.
+            drop(active);
             channel.set_connected(false);
             if need_reconnect && !stop_flag.load(Ordering::Acquire) {
                 let state_now = gens.device_state_gen.load(Ordering::Acquire);
@@ -1043,16 +1140,22 @@ mod win_impl {
         let _notification_reg = DeviceEnumerator::new().ok().and_then(|enumerator| {
             let mut callbacks = DeviceEventCallbacks::new();
             let gens_default = Arc::clone(&gens);
-            callbacks.set_default_device_callback(move |direction, _role, _id| match direction {
-                Direction::Render => {
-                    gens_default
-                        .render_default_gen
-                        .fetch_add(1, Ordering::Release);
+            callbacks.set_default_device_callback(move |direction, role, _id| {
+                // Only react to Console role changes because `get_default_device` opens `eConsole`.
+                if role != Role::Console {
+                    return;
                 }
-                Direction::Capture => {
-                    gens_default
-                        .capture_default_gen
-                        .fetch_add(1, Ordering::Release);
+                match direction {
+                    Direction::Render => {
+                        gens_default
+                            .render_default_gen
+                            .fetch_add(1, Ordering::Release);
+                    }
+                    Direction::Capture => {
+                        gens_default
+                            .capture_default_gen
+                            .fetch_add(1, Ordering::Release);
+                    }
                 }
             });
             let gens_state = Arc::clone(&gens);
@@ -1085,7 +1188,6 @@ mod win_impl {
 
         let sample_rate = u64::from(mixer.sample_rate());
         let block_frames = mixer.block_frames() as u64;
-        let block_len = mixer.block_len();
         let origin_qpc_us = qpc_now_us();
         let mut block_index: u64 = 0;
         let mut source_blocks = Vec::with_capacity(source_channels.len());
@@ -1124,7 +1226,7 @@ mod win_impl {
 
             source_blocks.clear();
             for (idx, chan) in source_channels.iter().enumerate() {
-                source_blocks.push(chan.pop_block(idx, block_len));
+                source_blocks.push(chan.pop_block(idx));
             }
 
             let mixed_tracks = mixer.mix_block(&source_blocks, block_pts_us);

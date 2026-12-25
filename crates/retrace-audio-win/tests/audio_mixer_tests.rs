@@ -3,9 +3,9 @@ use std::f32::consts::PI;
 use retrace_audio_win::{
     AAC_BLOCK_LEN, AAC_FRAME_SAMPLES, AudioTrackMixer, DRIFT_RATIO_MAX, DRIFT_RATIO_MIN,
     DriftCompensator, MIXER_CHANNELS, MIXER_SAMPLE_RATE, PROCESS_LOOPBACK_MIN_BUILD,
-    PcmSampleFormat, SourcePcmBlock, aac_frame_duration_us, build_aac_lc_audio_specific_config,
-    clock_us_to_hns, convert_pcm_bytes_to_stereo_f32, db_to_linear,
-    extract_aac_audio_specific_config, f32_stereo_to_pcm16_le, hns_to_clock_us,
+    PcmSampleFormat, SourceJitterBuffer, SourcePcmBlock, aac_frame_duration_us,
+    build_aac_lc_audio_specific_config, clock_us_to_hns, convert_pcm_bytes_to_stereo_f32,
+    db_to_linear, extract_aac_audio_specific_config, f32_stereo_to_pcm16_le, hns_to_clock_us,
     is_process_loopback_build, nearest_mf_aac_avg_bytes_per_sec, normalize_process_name,
     process_name_matches, select_root_process_id, soft_clip, supports_process_loopback,
     validate_audio_capture_config,
@@ -541,4 +541,239 @@ fn validate_audio_capture_config_enforces_single_excluded_desktop_loopback() {
     assert!(validate_audio_capture_config(&opus).is_err());
 
     assert!((db_to_linear(0.0) - 1.0).abs() < 1e-6);
+}
+
+#[test]
+fn jitter_buffer_preroll_eliminates_startup_and_reconnect_dropout_clicks() {
+    let mut jitter = SourceJitterBuffer::new(MIXER_SAMPLE_RATE, AAC_FRAME_SAMPLES);
+    assert_eq!(jitter.target_frames(), 1440); // 30 ms @ 48 kHz
+    assert_eq!(jitter.high_water_frames(), 3120); // 65 ms @ 48 kHz
+    assert!(jitter.is_buffering());
+
+    // Disconnected state emits disconnected silence blocks cleanly.
+    let disc = jitter.pop_block(0);
+    assert!(disc.disconnected);
+    assert!(disc.samples.is_empty());
+
+    // Connect and simulate real-time 10 ms (480-frame) WASAPI pushes vs 21.333 ms (1024-frame) mixer pulls.
+    jitter.set_connected(true);
+    let wasapi_pkt_frames = 480usize;
+    let wasapi_pkt = vec![0.35_f32; wasapi_pkt_frames * 2];
+
+    let mut next_push_us: i64 = 10_000;
+    let mut next_pull_us: i64 = 21_333;
+    let mut pull_index: u64 = 0;
+    let mut seen_active = false;
+    let mut active_blocks = 0usize;
+    let mut preroll_silence_blocks = 0usize;
+
+    while pull_index < 105 {
+        if next_push_us <= next_pull_us {
+            jitter.push_stereo(&wasapi_pkt);
+            next_push_us += 10_000;
+        } else {
+            let block = jitter.pop_block(0);
+            assert!(!block.disconnected);
+            if !seen_active {
+                if block.samples.is_empty() {
+                    preroll_silence_blocks += 1;
+                } else {
+                    // Once pre-roll completes, the very first drained block must be full (no partial dropout!).
+                    assert_eq!(block.samples.len(), AAC_BLOCK_LEN);
+                    assert!(block.samples.iter().all(|&s| (s - 0.35).abs() < 1e-6));
+                    seen_active = true;
+                    active_blocks += 1;
+                }
+            } else {
+                // Zero partial-block dropouts across 100+ consecutive mixer pulls.
+                assert_eq!(
+                    block.samples.len(),
+                    AAC_BLOCK_LEN,
+                    "partial-block dropout at pull {pull_index}"
+                );
+                assert!(
+                    block.samples.iter().all(|&s| (s - 0.35).abs() < 1e-6),
+                    "unexpected zero-dropout sample at pull {pull_index}"
+                );
+                active_blocks += 1;
+            }
+            pull_index += 1;
+            next_pull_us = (((pull_index + 1) * AAC_FRAME_SAMPLES as u64) * 1_000_000
+                / u64::from(MIXER_SAMPLE_RATE)) as i64;
+        }
+    }
+    assert!(
+        preroll_silence_blocks >= 1,
+        "expected initial pre-roll silence"
+    );
+    assert!(active_blocks >= 100, "expected >= 100 full active blocks");
+
+    // Simulate device invalidation -> disconnect -> reconnect: must cleanly re-enter pre-roll
+    // without draining partial blocks.
+    jitter.set_connected(false);
+    assert!(jitter.is_buffering());
+    assert!(jitter.pop_block(0).disconnected);
+
+    jitter.set_connected(true);
+    jitter.push_stereo(&wasapi_pkt); // 10 ms < 30 ms target
+    jitter.push_stereo(&wasapi_pkt); // 20 ms < 30 ms target
+    let during_preroll = jitter.pop_block(0);
+    assert!(!during_preroll.disconnected);
+    assert!(
+        during_preroll.samples.is_empty(),
+        "reconnect pre-roll must emit silence instead of draining partial 20ms tail"
+    );
+    jitter.push_stereo(&wasapi_pkt); // 30 ms == 1440 frames -> ready!
+    assert!(!jitter.is_buffering());
+    let resumed = jitter.pop_block(0);
+    assert_eq!(resumed.samples.len(), AAC_BLOCK_LEN);
+    assert!(resumed.samples.iter().all(|&s| (s - 0.35).abs() < 1e-6));
+}
+
+#[test]
+fn jitter_buffer_and_drift_compensator_prevent_latency_ratchet_after_spikes() {
+    let mut jitter = SourceJitterBuffer::new(MIXER_SAMPLE_RATE, AAC_FRAME_SAMPLES);
+    let mut drift = DriftCompensator::new(MIXER_SAMPLE_RATE);
+    jitter.set_connected(true);
+
+    // Stereo test pattern (+0.25 L, -0.25 R) so any L/R misalignment on trim is immediately caught.
+    let wasapi_pkt_frames = 480u32;
+    let mut pkt = Vec::with_capacity(wasapi_pkt_frames as usize * 2);
+    for _ in 0..wasapi_pkt_frames {
+        pkt.push(0.25_f32);
+        pkt.push(-0.25_f32);
+    }
+
+    // Pre-roll cleanly to steady state.
+    let mut now_us: i64 = 0;
+    for _ in 0..4 {
+        now_us += 10_000;
+        drift.observe_packet(
+            ClockUs(now_us),
+            wasapi_pkt_frames,
+            false,
+            jitter.queue_depth_error_frames(),
+        );
+        let resampled = drift.resample_stereo(&pkt);
+        jitter.push_stereo(&resampled);
+    }
+    assert!(!jitter.is_buffering());
+
+    // Inject a moderate +22 ms backlog spike (1056 extra frames, still below 65 ms high-water)
+    // such as a delayed mixer tick / post-underrun burst.
+    let spike_pkt = vec![0.25_f32; 1056 * 2];
+    jitter.push_stereo(&spike_pkt);
+    let post_spike_frames = jitter.queued_frames();
+    assert!(
+        post_spike_frames > jitter.target_frames() + 800,
+        "expected noticeable backlog after spike, got {post_spike_frames}"
+    );
+
+    // Run 8 seconds of normal 10 ms pushes vs 21.333 ms pulls with queue-depth drift steering.
+    // Backlog must smoothly drain back near the 30 ms target without exceeding ±0.5% drift.
+    let mut next_push_us = now_us + 10_000;
+    let mut pull_index: u64 = 0;
+    let origin_pull_us = now_us;
+    let mut next_pull_us = origin_pull_us + 21_333;
+    let mut max_seen_ratio = 1.0_f64;
+
+    while pull_index < 380 {
+        if next_push_us <= next_pull_us {
+            let err = jitter.queue_depth_error_frames();
+            let ratio = drift.observe_packet(ClockUs(next_push_us), wasapi_pkt_frames, false, err);
+            assert!((DRIFT_RATIO_MIN..=DRIFT_RATIO_MAX).contains(&ratio));
+            max_seen_ratio = max_seen_ratio.max(ratio);
+            let resampled = drift.resample_stereo(&pkt);
+            jitter.push_stereo(&resampled);
+            assert!(
+                jitter.queued_frames() <= jitter.high_water_frames(),
+                "queue must never exceed high-water ceiling"
+            );
+            next_push_us += 10_000;
+        } else {
+            let block = jitter.pop_block(0);
+            assert_eq!(block.samples.len(), AAC_BLOCK_LEN);
+            pull_index += 1;
+            next_pull_us = origin_pull_us
+                + (((pull_index + 1) * AAC_FRAME_SAMPLES as u64) * 1_000_000
+                    / u64::from(MIXER_SAMPLE_RATE)) as i64;
+        }
+    }
+
+    assert!(
+        max_seen_ratio > 1.001 && max_seen_ratio <= DRIFT_RATIO_MAX,
+        "expected drift compensator to speed up within (1.001, 1.005] to drain backlog, got {max_seen_ratio}"
+    );
+    let settled_frames = jitter.queued_frames();
+    assert!(
+        settled_frames <= jitter.target_frames() + AAC_FRAME_SAMPLES / 2 + 256,
+        "expected backlog to converge near 30 ms target (~1440 frames), got {settled_frames}"
+    );
+
+    // Inject a severe 90 ms burst (> 65 ms high-water ceiling) and verify immediate trim + L/R alignment.
+    let mut huge_burst = Vec::with_capacity(4320 * 2);
+    for _ in 0..4320 {
+        huge_burst.push(0.25_f32);
+        huge_burst.push(-0.25_f32);
+    }
+    let trimmed = jitter.push_stereo(&huge_burst);
+    assert!(
+        trimmed > 0,
+        "expected high-water trim to shed stale excess backlog"
+    );
+    assert!(
+        jitter.queued_frames() <= jitter.high_water_frames(),
+        "queue depth {} exceeded high-water {}",
+        jitter.queued_frames(),
+        jitter.high_water_frames()
+    );
+    let popped = jitter.pop_block(0);
+    assert_eq!(popped.samples.len(), AAC_BLOCK_LEN);
+    // Stereo L/R polarity must remain strictly intact after high-water trim.
+    assert!((popped.samples[0] - 0.25).abs() < 1e-4);
+    assert!((popped.samples[1] + 0.25).abs() < 1e-4);
+}
+
+#[test]
+fn short_wasapi_loopback_silence_gaps_never_bias_drift_compensator() {
+    assert_eq!(
+        DriftCompensator::gap_reanchor_threshold_us(480, 48_000),
+        50_000
+    );
+    assert_eq!(
+        DriftCompensator::gap_reanchor_threshold_us(960, 48_000),
+        60_000
+    );
+
+    let mut drift = DriftCompensator::new(MIXER_SAMPLE_RATE);
+    let mut now_us: i64 = 1_000_000;
+
+    // Simulate intermittent Discord / game audio: short 100 ms bursts separated by 80..240 ms
+    // WASAPI loopback silence gaps (where WASAPI delivers zero packets).
+    let silence_gaps_us = [80_000_i64, 120_000, 180_000, 240_000, 95_000, 210_000];
+    for &gap_us in &silence_gaps_us {
+        for _ in 0..10 {
+            now_us += 10_000;
+            let r = drift.observe_packet(ClockUs(now_us), 480, false, 0.0);
+            assert!(
+                (r - 1.0).abs() < 1e-3,
+                "silence gap {gap_us}us biased drift_ratio to {r}"
+            );
+        }
+        now_us += gap_us;
+    }
+
+    // Now verify genuine continuous +0.3% fast clock (480 frames arriving every 9_970 us)
+    // still converges cleanly upward within (1.001, 1.005].
+    let mut fast_drift = DriftCompensator::new(MIXER_SAMPLE_RATE);
+    let mut t_us: i64 = 0;
+    for _ in 0..250 {
+        t_us += 9_970; // ~+0.301% fast relative to 10_000 us nominal
+        fast_drift.observe_packet(ClockUs(t_us), 480, false, 0.0);
+    }
+    let fast_ratio = fast_drift.drift_ratio();
+    assert!(
+        fast_ratio > 1.001 && fast_ratio <= DRIFT_RATIO_MAX,
+        "expected continuous fast clock to steer drift_ratio into (1.001, 1.005], got {fast_ratio}"
+    );
 }
