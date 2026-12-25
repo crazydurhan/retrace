@@ -8,6 +8,7 @@
 //! Disconnected, muted, or short/missing source blocks never stall or truncate active output
 //! tracks — missing samples are seamlessly replaced with `0.0` silence.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use retrace_config::{AudioConfig, AudioMode, AudioSourceConfig, MAX_AUDIO_TRACKS};
@@ -33,6 +34,18 @@ pub const DRIFT_RATIO_MIN: f64 = 0.995;
 /// Upper bound on the dynamic QPC drift compensation resampling ratio (`+0.5%`).
 pub const DRIFT_RATIO_MAX: f64 = 1.005;
 
+/// Default per-source jitter-buffer pre-roll target in milliseconds (30 ms = 1440 frames @ 48 kHz).
+pub const JITTER_TARGET_MS: u32 = 30;
+
+/// Default per-source jitter-buffer high-water ceiling in milliseconds (65 ms = 3120 frames @ 48 kHz).
+pub const JITTER_HIGH_WATER_MS: u32 = 65;
+
+/// Maximum sliding-window duration in microseconds for continuous QPC clock-drift measurement (2 s).
+pub const DRIFT_WINDOW_MAX_US: i64 = 2_000_000;
+
+/// Minimum inter-packet silence gap in microseconds that re-anchors the QPC drift window (50 ms).
+pub const DRIFT_GAP_MIN_REANCHOR_US: i64 = 50_000;
+
 /// Linear region knee threshold for [`soft_clip`]. Signals within `[-0.95, 0.95]` pass through
 /// bit-transparently with zero harmonic distortion; peaks above `0.95` saturate smoothly via
 /// `tanh` into `[-1.0, 1.0]`.
@@ -43,6 +56,10 @@ const NOISE_GATE_HYSTERESIS: f32 = 0.707_106_77;
 
 /// Exponential smoothing factor for drift ratio updates to avoid audible pitch wobble.
 const DRIFT_SLEW_ALPHA: f64 = 0.25;
+
+/// Deadband in stereo frames around `SourceJitterBuffer::target_frames` where queue-depth
+/// steering stays idle (~2.7 ms at 48 kHz) to prevent pitch wobble on normal sawtooth cycles.
+const QUEUE_DEPTH_DEADBAND_FRAMES: f64 = 128.0;
 
 /// Converts decibels (`dB`) to a linear amplitude gain multiplier (`10^(db / 20)`).
 ///
@@ -456,9 +473,14 @@ fn compute_active_tracks(mode: AudioMode, sources: &[MixerSourceState]) -> Vec<u
 /// interleaved stereo `f32` audio with a drift ratio strictly bounded within
 /// `0.995..=1.005` (`±0.5%`).
 ///
-/// Also supports base sample-rate conversion (for example `44.1 kHz -> 48 kHz` or
-/// `96 kHz -> 48 kHz`) in the same boundary-continuous linear interpolation pass so audio
-/// streams maintain zero clicks across consecutive blocks.
+/// Combines:
+/// - A bounded sliding QPC window ([`DRIFT_WINDOW_MAX_US`] = 2 s) with a tight silence-gap
+///   re-anchor threshold (`max(packet_duration_us * 3, 50_000)` us) so short 50–240 ms WASAPI
+///   loopback pauses between game sounds or voice utterances never pin the drift ratio.
+/// - Optional [`SourceJitterBuffer`] queue-depth error steering so post-spike backlog drains
+///   smoothly back to target without ratcheting A/V latency.
+/// - Base sample-rate conversion (for example `44.1 kHz -> 48 kHz` or `96 kHz -> 48 kHz`) in
+///   the same boundary-continuous linear interpolation pass.
 #[derive(Debug, Clone)]
 pub struct DriftCompensator {
     input_sample_rate: u32,
@@ -467,6 +489,9 @@ pub struct DriftCompensator {
     phase: f64,
     prev_frame: [f32; 2],
     has_prev: bool,
+    clock_window: VecDeque<(ClockUs, u64)>,
+    window_total_frames: u64,
+    last_packet_qpc: Option<ClockUs>,
 }
 
 impl DriftCompensator {
@@ -486,6 +511,28 @@ impl DriftCompensator {
             phase: 0.0,
             prev_frame: [0.0, 0.0],
             has_prev: false,
+            clock_window: VecDeque::with_capacity(256),
+            window_total_frames: 0,
+            last_packet_qpc: None,
+        }
+    }
+
+    /// Computes the tight silence-gap re-anchor threshold in microseconds for a WASAPI packet
+    /// carrying `packet_frames` at `input_sample_rate_hz`:
+    /// `max(packet_duration_us * 3, DRIFT_GAP_MIN_REANCHOR_US)`.
+    #[inline]
+    pub const fn gap_reanchor_threshold_us(packet_frames: u32, input_sample_rate_hz: u32) -> i64 {
+        let sr = if input_sample_rate_hz == 0 {
+            MIXER_SAMPLE_RATE as u64
+        } else {
+            input_sample_rate_hz as u64
+        };
+        let pkt_us = (packet_frames as u64).saturating_mul(1_000_000) / sr;
+        let triple = pkt_us.saturating_mul(3);
+        if triple > DRIFT_GAP_MIN_REANCHOR_US as u64 {
+            triple as i64
+        } else {
+            DRIFT_GAP_MIN_REANCHOR_US
         }
     }
 
@@ -522,6 +569,108 @@ impl DriftCompensator {
             + target * DRIFT_SLEW_ALPHA)
             .clamp(DRIFT_RATIO_MIN, DRIFT_RATIO_MAX);
         self.drift_ratio
+    }
+
+    /// Gently steers the dynamic drift ratio (within `±0.5%`) from a [`SourceJitterBuffer`]
+    /// queue-depth error (`smoothed_depth_frames - target_frames`).
+    ///
+    /// Positive error (excess backlog) nudges `drift_ratio > 1.0` to drain backlog smoothly;
+    /// negative error (thin headroom) nudges `drift_ratio < 1.0` to rebuild margin.
+    pub fn update_from_queue_depth(&mut self, queue_depth_error_frames: f64) -> f64 {
+        let queue_offset =
+            Self::queue_error_to_ratio_offset(queue_depth_error_frames, self.output_sample_rate);
+        let target = (1.0 + queue_offset).clamp(DRIFT_RATIO_MIN, DRIFT_RATIO_MAX);
+        self.drift_ratio = (self.drift_ratio * (1.0 - DRIFT_SLEW_ALPHA)
+            + target * DRIFT_SLEW_ALPHA)
+            .clamp(DRIFT_RATIO_MIN, DRIFT_RATIO_MAX);
+        self.drift_ratio
+    }
+
+    /// Records one captured WASAPI packet arriving at monotonic QPC timestamp `now_qpc`,
+    /// updating the bounded 2-second sliding drift window and optional jitter-buffer queue
+    /// steering while re-anchoring cleanly across silence gaps (`> max(3 * pkt_us, 50 ms)`)
+    /// or `AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY`.
+    ///
+    /// Returns the updated drift ratio strictly bounded within
+    /// [`DRIFT_RATIO_MIN`]..=[`DRIFT_RATIO_MAX`].
+    pub fn observe_packet(
+        &mut self,
+        now_qpc: ClockUs,
+        packet_frames: u32,
+        discontinuity: bool,
+        queue_depth_error_frames: f64,
+    ) -> f64 {
+        if packet_frames == 0 {
+            return self.drift_ratio;
+        }
+
+        let reanchor_us = Self::gap_reanchor_threshold_us(packet_frames, self.input_sample_rate);
+        let gap_exceeded = self.last_packet_qpc.is_some_and(|prev| {
+            let delta = now_qpc.0.saturating_sub(prev.0);
+            delta < 0 || delta > reanchor_us
+        });
+
+        if self.clock_window.is_empty() || gap_exceeded || discontinuity {
+            self.clock_window.clear();
+            self.clock_window.push_back((now_qpc, 0));
+            self.window_total_frames = 0;
+            self.last_packet_qpc = Some(now_qpc);
+            return self.update_from_queue_depth(queue_depth_error_frames);
+        }
+
+        let frames_u64 = u64::from(packet_frames);
+        self.clock_window.push_back((now_qpc, frames_u64));
+        self.window_total_frames = self.window_total_frames.saturating_add(frames_u64);
+        self.last_packet_qpc = Some(now_qpc);
+
+        // Keep window bounded to DRIFT_WINDOW_MAX_US (2 s) so transient jitter ages out cleanly.
+        while self.clock_window.len() > 2
+            && now_qpc.0.saturating_sub(self.clock_window[1].0.0) >= DRIFT_WINDOW_MAX_US
+        {
+            self.clock_window.pop_front();
+            if let Some(new_anchor) = self.clock_window.front_mut() {
+                self.window_total_frames = self.window_total_frames.saturating_sub(new_anchor.1);
+                new_anchor.1 = 0;
+            }
+        }
+
+        let clock_err_ratio = if let Some(&(anchor_qpc, _)) = self.clock_window.front() {
+            let elapsed_us = now_qpc.0.saturating_sub(anchor_qpc.0);
+            if elapsed_us > 0 {
+                let expected = (elapsed_us as f64) * f64::from(self.input_sample_rate)
+                    / (ClockUs::MICROS_PER_SEC as f64);
+                // 250 ms floor denominator damps single-packet OS scheduling jitter.
+                let denom = expected.max(f64::from(self.input_sample_rate) * 0.25);
+                ((self.window_total_frames as f64 - expected) / denom).clamp(-0.005, 0.005)
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+
+        let queue_offset =
+            Self::queue_error_to_ratio_offset(queue_depth_error_frames, self.output_sample_rate);
+        let target = (1.0 + clock_err_ratio + queue_offset).clamp(DRIFT_RATIO_MIN, DRIFT_RATIO_MAX);
+        self.drift_ratio = (self.drift_ratio * (1.0 - DRIFT_SLEW_ALPHA)
+            + target * DRIFT_SLEW_ALPHA)
+            .clamp(DRIFT_RATIO_MIN, DRIFT_RATIO_MAX);
+        self.drift_ratio
+    }
+
+    #[inline]
+    fn queue_error_to_ratio_offset(depth_error_frames: f64, output_sample_rate: u32) -> f64 {
+        if !depth_error_frames.is_finite() {
+            return 0.0;
+        }
+        let abs_err = depth_error_frames.abs();
+        if abs_err <= QUEUE_DEPTH_DEADBAND_FRAMES {
+            return 0.0;
+        }
+        let excess = (abs_err - QUEUE_DEPTH_DEADBAND_FRAMES).copysign(depth_error_frames);
+        // Smoothly steer excess backlog back to target within ±0.5% over ~0.5 s horizon.
+        let horizon_frames = f64::from(output_sample_rate.max(1)) * 0.5;
+        (excess / horizon_frames).clamp(-0.005, 0.005)
     }
 
     /// Resamples one interleaved stereo `f32` block seamlessly across consecutive calls
@@ -576,11 +725,243 @@ impl DriftCompensator {
         out
     }
 
-    /// Resets drift ratio and interpolation phase (e.g. after a device hot-swap or reconnect).
+    /// Resets drift ratio, sliding clock window, and interpolation phase (e.g. after a device
+    /// hot-swap or reconnect).
     pub fn reset(&mut self) {
         self.drift_ratio = 1.0;
         self.phase = 0.0;
         self.prev_frame = [0.0, 0.0];
         self.has_prev = false;
+        self.clock_window.clear();
+        self.window_total_frames = 0;
+        self.last_packet_qpc = None;
+    }
+}
+
+/// Platform-independent per-source jitter buffer with pre-roll and anti-ratchet backlog control.
+///
+/// Decouples asynchronous WASAPI capture pushes (typically 10 ms / 480 frames) from the mixer's
+/// fixed 1024-frame (21.33 ms) pull cadence:
+/// - **Pre-roll (`buffering` state):** After connect, reconnect, or underrun, holds incoming
+///   samples until at least `target_frames` (~30 ms = 1440 frames @ 48 kHz) are buffered while
+///   emitting clean silence blocks — eliminating partial-block startup/reconnect dropout clicks.
+/// - **Anti-ratchet queue control:** Tracks time-averaged midpoint queue depth relative to
+///   `target_frames` so [`DriftCompensator`] smoothly drains transient backlog within `±0.5%`,
+///   and trims oldest stereo frames if backlog ever exceeds `high_water_frames` (~65 ms = 3120
+///   frames @ 48 kHz) so A/V latency can never ratchet upward.
+#[derive(Debug, Clone)]
+pub struct SourceJitterBuffer {
+    block_frames: usize,
+    target_frames: usize,
+    high_water_frames: usize,
+    samples: VecDeque<f32>,
+    connected: bool,
+    buffering: bool,
+    smoothed_depth_frames: f64,
+    stale_preroll_ticks: u8,
+}
+
+impl SourceJitterBuffer {
+    /// Creates a new jitter buffer for `sample_rate` Hz and `block_frames` stereo frames per
+    /// mixer pull (default 1024 frames), targeting [`JITTER_TARGET_MS`] (30 ms) pre-roll and
+    /// [`JITTER_HIGH_WATER_MS`] (65 ms) hard backlog ceiling.
+    pub fn new(sample_rate: u32, block_frames: usize) -> Self {
+        let sr = sample_rate.max(1) as usize;
+        let block_frames = block_frames.max(1);
+        let target_frames =
+            ((sr * (JITTER_TARGET_MS as usize)) / 1000).max(block_frames + block_frames / 3);
+        let high_water_frames =
+            ((sr * (JITTER_HIGH_WATER_MS as usize)) / 1000).max(target_frames + block_frames);
+        Self::with_bounds(block_frames, target_frames, high_water_frames)
+    }
+
+    /// Creates a jitter buffer with explicit frame bounds (useful for custom latencies or tests).
+    pub fn with_bounds(
+        block_frames: usize,
+        target_frames: usize,
+        high_water_frames: usize,
+    ) -> Self {
+        let block_frames = block_frames.max(1);
+        let target_frames = target_frames.max(block_frames);
+        let high_water_frames = high_water_frames.max(target_frames + block_frames);
+        Self {
+            block_frames,
+            target_frames,
+            high_water_frames,
+            samples: VecDeque::with_capacity(high_water_frames * usize::from(MIXER_CHANNELS)),
+            connected: false,
+            buffering: true,
+            smoothed_depth_frames: target_frames as f64,
+            stale_preroll_ticks: 0,
+        }
+    }
+
+    /// Returns the pre-roll / steady-state target depth in stereo frames.
+    #[inline]
+    pub const fn target_frames(&self) -> usize {
+        self.target_frames
+    }
+
+    /// Returns the high-water backlog ceiling in stereo frames above which oldest samples are trimmed.
+    #[inline]
+    pub const fn high_water_frames(&self) -> usize {
+        self.high_water_frames
+    }
+
+    /// Returns the current number of queued stereo frames.
+    #[inline]
+    pub fn queued_frames(&self) -> usize {
+        self.samples.len() / usize::from(MIXER_CHANNELS)
+    }
+
+    /// Returns `true` while the buffer is accumulating pre-roll frames before draining full blocks.
+    #[inline]
+    pub const fn is_buffering(&self) -> bool {
+        self.buffering
+    }
+
+    /// Returns `true` if the underlying capture source is currently marked connected.
+    #[inline]
+    pub const fn is_connected(&self) -> bool {
+        self.connected
+    }
+
+    /// Returns the EMA-smoothed steady-state midpoint queue depth in stereo frames.
+    #[inline]
+    pub const fn smoothed_depth_frames(&self) -> f64 {
+        self.smoothed_depth_frames
+    }
+
+    /// Returns the signed queue-depth error in stereo frames (`smoothed_depth - target_frames`)
+    /// for feeding [`DriftCompensator::observe_packet`] / [`DriftCompensator::update_from_queue_depth`].
+    ///
+    /// Returns `0.0` while disconnected or still pre-rolling so startup never distorts drift ratio.
+    #[inline]
+    pub fn queue_depth_error_frames(&self) -> f64 {
+        if !self.connected || self.buffering {
+            return 0.0;
+        }
+        self.smoothed_depth_frames - (self.target_frames as f64)
+    }
+
+    /// Updates connection state. Both disconnect and fresh connect enter `buffering = true`
+    /// cleanly with an empty queue so startup/reconnect always pre-rolls before draining.
+    pub fn set_connected(&mut self, connected: bool) {
+        let changed = self.connected != connected;
+        self.connected = connected;
+        if !connected || changed {
+            self.samples.clear();
+            self.buffering = true;
+            self.smoothed_depth_frames = self.target_frames as f64;
+            self.stale_preroll_ticks = 0;
+        }
+    }
+
+    /// Pushes interleaved stereo `f32` samples from the capture producer into the jitter buffer.
+    ///
+    /// Preserves stereo L/R alignment, transitions out of pre-roll once `queued_frames >=
+    /// target_frames`, and trims oldest stereo frames down to target headroom if queue depth
+    /// exceeds `high_water_frames`. Returns the number of stereo frames trimmed (usually `0`).
+    pub fn push_stereo(&mut self, interleaved_stereo: &[f32]) -> usize {
+        let even_len = interleaved_stereo.len() & !1;
+        if even_len == 0 {
+            return 0;
+        }
+
+        self.samples
+            .extend(interleaved_stereo[..even_len].iter().copied());
+        self.stale_preroll_ticks = 0;
+
+        if self.buffering && self.queued_frames() >= self.target_frames {
+            self.buffering = false;
+            self.smoothed_depth_frames = self.target_frames as f64;
+        }
+
+        let current_frames = self.queued_frames();
+        if current_frames > self.high_water_frames {
+            // Trim oldest stereo frames down to target + half-block headroom so the next pull
+            // lands right on steady-state midpoint without risking an immediate underrun.
+            let trim_target =
+                (self.target_frames + self.block_frames / 2).min(self.high_water_frames);
+            let drop_frames = current_frames.saturating_sub(trim_target);
+            let drop_samples = (drop_frames * usize::from(MIXER_CHANNELS)).min(self.samples.len());
+            self.samples.drain(..drop_samples);
+            self.smoothed_depth_frames = self.target_frames as f64;
+            return drop_frames;
+        }
+
+        0
+    }
+
+    /// Pulls one synchronized [`SourcePcmBlock`] for the mixer tick (`block_frames` stereo frames).
+    ///
+    /// - When disconnected: returns `disconnected: true` with empty samples.
+    /// - While pre-rolling (`buffering == true`): returns clean silence (`samples: Vec::new()`,
+    ///   `disconnected: false`) without draining partial samples.
+    /// - On active underrun (`queued_frames < block_frames`): re-enters `buffering = true` and
+    ///   emits clean silence instead of draining a partial block with a tail dropout click.
+    /// - Otherwise: drains an exact full `block_frames * 2` stereo block and updates smoothed
+    ///   midpoint depth for anti-ratchet drift control.
+    pub fn pop_block(&mut self, source_index: usize) -> SourcePcmBlock {
+        if !self.connected {
+            return SourcePcmBlock {
+                source_index,
+                samples: Vec::new(),
+                disconnected: true,
+            };
+        }
+
+        if self.buffering {
+            if self.queued_frames() >= self.target_frames {
+                self.buffering = false;
+                self.smoothed_depth_frames = self.target_frames as f64;
+                self.stale_preroll_ticks = 0;
+            } else {
+                if !self.samples.is_empty() {
+                    self.stale_preroll_ticks = self.stale_preroll_ticks.saturating_add(1);
+                    // Discard abandoned sub-preroll fragments if loopback stayed silent for ~85ms.
+                    if self.stale_preroll_ticks >= 4 {
+                        self.samples.clear();
+                        self.stale_preroll_ticks = 0;
+                    }
+                }
+                return SourcePcmBlock {
+                    source_index,
+                    samples: Vec::new(),
+                    disconnected: false,
+                };
+            }
+        }
+
+        let pre_pop_frames = self.queued_frames();
+        if pre_pop_frames < self.block_frames {
+            // Clean underrun transition: re-enter pre-roll instead of emitting a partial-block click.
+            self.buffering = true;
+            self.smoothed_depth_frames = self.target_frames as f64;
+            self.stale_preroll_ticks = 0;
+            return SourcePcmBlock {
+                source_index,
+                samples: Vec::new(),
+                disconnected: false,
+            };
+        }
+
+        let block_len = self.block_frames * usize::from(MIXER_CHANNELS);
+        let mut out = Vec::with_capacity(block_len);
+        for _ in 0..block_len {
+            if let Some(s) = self.samples.pop_front() {
+                out.push(s);
+            }
+        }
+
+        // Track time-averaged midpoint queue depth across the push/pull sawtooth cycle.
+        let midpoint_frames = (pre_pop_frames as f64) - (self.block_frames as f64) * 0.5;
+        self.smoothed_depth_frames = self.smoothed_depth_frames * 0.85 + midpoint_frames * 0.15;
+
+        SourcePcmBlock {
+            source_index,
+            samples: out,
+            disconnected: false,
+        }
     }
 }
