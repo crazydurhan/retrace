@@ -1,0 +1,27 @@
+[package]
+name = "retrace-audio-win"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "WASAPI multi-source audio capture, Windows 10 Build 20348+ Process Loopback gate, 6-track OBS-style audio mixer with QPC drift compensation, and Media Foundation AAC-LC encoder for Retrace."
+
+[dependencies]
+retrace-config = { workspace = true }
+retrace-core = { workspace = true }
+tracing = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+wasapi = "0.28"
+windows-core = "0.62"
+windows-version = "0.1"
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Performance",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+] }
