@@ -275,8 +275,23 @@ impl EngineState {
     }
 
     fn start_buffer(&self) -> Result<(), RetraceError> {
-        self.hardware.start_buffer()?;
+        let prev_state = self
+            .telemetry
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .state;
+        // Set Buffering BEFORE launching the capture worker so an immediate worker transition to
+        // Recovering is never overwritten back to Buffering.
         self.set_replay_state(ReplayState::Buffering, None);
+        if let Err(err) = self.hardware.start_buffer() {
+            let revert_state = if prev_state == ReplayState::Stopped {
+                ReplayState::Stopped
+            } else {
+                ReplayState::Error
+            };
+            self.set_replay_state(revert_state, Some(err.to_string()));
+            return Err(err);
+        }
         Ok(())
     }
 
@@ -355,6 +370,20 @@ impl EngineState {
         self: &Arc<Self>,
         duration_override_secs: Option<u32>,
     ) -> Result<SavedReplayInfo, RetraceError> {
+        match self.save_replay_inner(duration_override_secs).await {
+            Ok(saved) => Ok(saved),
+            Err(err) => {
+                self.notifier
+                    .notify_error("Klip Kaydedilemedi", &err.to_string());
+                Err(err)
+            }
+        }
+    }
+
+    async fn save_replay_inner(
+        self: &Arc<Self>,
+        duration_override_secs: Option<u32>,
+    ) -> Result<SavedReplayInfo, RetraceError> {
         if let Some(0) = duration_override_secs {
             return Err(RetraceError::InvalidArgument(
                 "duration_override_secs must be greater than 0".to_string(),
@@ -377,54 +406,54 @@ impl EngineState {
             rb.snapshot(requested_secs)?
         };
 
-        let raw_app_name = self.hardware.active_app_name();
-        let app_name = {
-            let trimmed = raw_app_name.trim();
-            if trimmed.is_empty() {
-                crate::filename::FALLBACK_APP_NAME.to_string()
-            } else {
-                trimmed.to_string()
-            }
-        };
-
-        std::fs::create_dir_all(&output_dir)?;
-
-        let now = Local::now().naive_local();
-        let (dest_path, _path_guard) = {
-            let mut reserved = self
-                .in_flight_paths
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let path = unique_clip_path_avoiding(
-                &output_dir,
-                &template,
-                &app_name,
-                container,
-                now,
-                &reserved,
-            );
-            reserved.insert(path.clone());
-            let guard = InFlightPathGuard {
-                set: Arc::clone(&self.in_flight_paths),
-                path: path.clone(),
-            };
-            (path, guard)
-        };
-
+        let hardware = Arc::clone(&self.hardware);
+        let in_flight_paths = Arc::clone(&self.in_flight_paths);
         let gallery = Arc::clone(&self.gallery);
-        let reg_app_name = app_name.clone();
-        let mux_dest = dest_path.clone();
 
+        // Keep filesystem I/O, active-app probing, and InFlightPathGuard strictly inside
+        // spawn_blocking so Tokio workers never block and cancelling the awaiting future never
+        // releases the reserved filename while ClipMuxer is still writing.
         let saved_meta =
             tokio::task::spawn_blocking(move || -> Result<SavedReplayInfo, RetraceError> {
-                let meta = ClipMuxer::write_snapshot_atomic(&snapshot, container, &mux_dest)?;
+                let raw_app_name = hardware.active_app_name();
+                let app_name = {
+                    let trimmed = raw_app_name.trim();
+                    if trimmed.is_empty() {
+                        crate::filename::FALLBACK_APP_NAME.to_string()
+                    } else {
+                        trimmed.to_string()
+                    }
+                };
+
+                std::fs::create_dir_all(&output_dir)?;
+
+                let now = Local::now().naive_local();
+                let (dest_path, _path_guard) = {
+                    let mut reserved = in_flight_paths.lock().unwrap_or_else(|e| e.into_inner());
+                    let path = unique_clip_path_avoiding(
+                        &output_dir,
+                        &template,
+                        &app_name,
+                        container,
+                        now,
+                        &reserved,
+                    );
+                    reserved.insert(path.clone());
+                    let guard = InFlightPathGuard {
+                        set: Arc::clone(&in_flight_paths),
+                        path: path.clone(),
+                    };
+                    (path, guard)
+                };
+
+                let meta = ClipMuxer::write_snapshot_atomic(&snapshot, container, &dest_path)?;
                 {
                     let mut store = gallery.lock().unwrap_or_else(|e| e.into_inner());
-                    store.register_clip(&meta.path, &reg_app_name)?;
+                    store.register_clip(&meta.path, &app_name)?;
                 }
                 Ok(SavedReplayInfo {
                     path: meta.path,
-                    app_name: reg_app_name,
+                    app_name,
                     duration_ms: meta.duration_ms,
                     size_bytes: meta.size_bytes,
                 })
@@ -591,17 +620,39 @@ impl EngineHandle {
         self.state.save_replay(duration_override_secs).await
     }
 
-    /// Starts background capture and buffering.
+    /// Delivers a non-fatal error alert to the configured [`Notifier`].
+    pub fn notify_error(&self, title: &str, message: &str) {
+        self.state.notifier.notify_error(title, message);
+    }
+
+    /// Starts background capture and buffering synchronously.
     pub fn start_buffer(&self) -> Result<(), RetraceError> {
         self.state.start_buffer()
     }
 
-    /// Stops background capture and buffering cleanly.
+    /// Starts background capture and buffering on a blocking pool thread so async workers never stall.
+    pub async fn start_buffer_async(&self) -> Result<(), RetraceError> {
+        let state = Arc::clone(&self.state);
+        tokio::task::spawn_blocking(move || state.start_buffer())
+            .await
+            .map_err(|e| RetraceError::Capture(format!("start_buffer task failed: {e}")))?
+    }
+
+    /// Stops background capture and buffering cleanly synchronously.
     pub fn stop_buffer(&self) -> Result<(), RetraceError> {
         self.state.stop_buffer()
     }
 
-    /// Toggles buffering between [`ReplayState::Stopped`] and [`ReplayState::Buffering`].
+    /// Stops background capture and buffering on a blocking pool thread so OS thread joins never
+    /// stall Tokio worker threads.
+    pub async fn stop_buffer_async(&self) -> Result<(), RetraceError> {
+        let state = Arc::clone(&self.state);
+        tokio::task::spawn_blocking(move || state.stop_buffer())
+            .await
+            .map_err(|e| RetraceError::Capture(format!("stop_buffer task failed: {e}")))?
+    }
+
+    /// Toggles buffering between [`ReplayState::Stopped`] and [`ReplayState::Buffering`] synchronously.
     pub fn toggle_buffer(&self) -> Result<ReplayState, RetraceError> {
         let current = self
             .state
@@ -616,6 +667,14 @@ impl EngineHandle {
             self.stop_buffer()?;
             Ok(ReplayState::Stopped)
         }
+    }
+
+    /// Toggles buffering on a blocking pool thread without stalling async worker threads.
+    pub async fn toggle_buffer_async(&self) -> Result<ReplayState, RetraceError> {
+        let handle = self.clone();
+        tokio::task::spawn_blocking(move || handle.toggle_buffer())
+            .await
+            .map_err(|e| RetraceError::Capture(format!("toggle_buffer task failed: {e}")))?
     }
 
     /// Returns a live [`EngineTelemetry`] snapshot.
@@ -649,6 +708,11 @@ impl EngineHandle {
     /// Subscribes to live [`EngineEvent`] broadcasts.
     pub fn subscribe_events(&self) -> broadcast::Receiver<EngineEvent> {
         self.state.event_tx.subscribe()
+    }
+
+    /// Subscribes to the engine shutdown watch signal (`true` once shutdown is requested).
+    pub fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
+        self.state.shutdown_tx.subscribe()
     }
 
     /// Signals the orchestrator server loop and all connected client tasks to shut down cleanly.
@@ -887,10 +951,17 @@ async fn dispatch_request(state: &Arc<EngineState>, request: IpcRequest) -> IpcR
                 .clone();
             IpcResponse::Config(cfg)
         }
-        IpcRequest::UpdateConfig(new_cfg) => match state.update_config(new_cfg) {
-            Ok(()) => IpcResponse::Ok,
-            Err((code, message)) => IpcResponse::error(code, message),
-        },
+        IpcRequest::UpdateConfig(new_cfg) => {
+            let state = Arc::clone(state);
+            match tokio::task::spawn_blocking(move || state.update_config(new_cfg)).await {
+                Ok(Ok(())) => IpcResponse::Ok,
+                Ok(Err((code, message))) => IpcResponse::error(code, message),
+                Err(err) => IpcResponse::error(
+                    "UPDATE_CONFIG_FAILED",
+                    format!("config update worker failed: {err}"),
+                ),
+            }
+        }
         IpcRequest::SaveReplay {
             duration_override_secs,
         } => match state.save_replay(duration_override_secs).await {
@@ -901,14 +972,28 @@ async fn dispatch_request(state: &Arc<EngineState>, request: IpcRequest) -> IpcR
             },
             Err(err) => error_to_ipc_response(&err),
         },
-        IpcRequest::StartBuffer => match state.start_buffer() {
-            Ok(()) => IpcResponse::Ok,
-            Err(err) => error_to_ipc_response(&err),
-        },
-        IpcRequest::StopBuffer => match state.stop_buffer() {
-            Ok(()) => IpcResponse::Ok,
-            Err(err) => error_to_ipc_response(&err),
-        },
+        IpcRequest::StartBuffer => {
+            let state = Arc::clone(state);
+            match tokio::task::spawn_blocking(move || state.start_buffer()).await {
+                Ok(Ok(())) => IpcResponse::Ok,
+                Ok(Err(err)) => error_to_ipc_response(&err),
+                Err(err) => IpcResponse::error(
+                    "START_BUFFER_FAILED",
+                    format!("start_buffer worker failed: {err}"),
+                ),
+            }
+        }
+        IpcRequest::StopBuffer => {
+            let state = Arc::clone(state);
+            match tokio::task::spawn_blocking(move || state.stop_buffer()).await {
+                Ok(Ok(())) => IpcResponse::Ok,
+                Ok(Err(err)) => error_to_ipc_response(&err),
+                Err(err) => IpcResponse::error(
+                    "STOP_BUFFER_FAILED",
+                    format!("stop_buffer worker failed: {err}"),
+                ),
+            }
+        }
         IpcRequest::ListHardware => {
             let hw = Arc::clone(&state.hardware);
             match tokio::task::spawn_blocking(move || hw.list_hardware()).await {
@@ -933,14 +1018,26 @@ async fn dispatch_request(state: &Arc<EngineState>, request: IpcRequest) -> IpcR
                 .replay
                 .output_dir
                 .clone();
-            match state.hardware.open_clips_folder(&dir) {
-                Ok(()) => IpcResponse::Ok,
-                Err(err) => error_to_ipc_response(&err),
+            let hw = Arc::clone(&state.hardware);
+            match tokio::task::spawn_blocking(move || hw.open_clips_folder(&dir)).await {
+                Ok(Ok(())) => IpcResponse::Ok,
+                Ok(Err(err)) => error_to_ipc_response(&err),
+                Err(err) => IpcResponse::error(
+                    "OPEN_FOLDER_FAILED",
+                    format!("open_clips_folder worker failed: {err}"),
+                ),
             }
         }
         IpcRequest::ShutdownEngine => {
-            if let Err(err) = state.stop_buffer() {
-                tracing::warn!(error = %err, "error stopping buffer during ShutdownEngine");
+            let state = Arc::clone(state);
+            match tokio::task::spawn_blocking(move || state.stop_buffer()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    tracing::warn!(error = %err, "error stopping buffer during ShutdownEngine");
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "stop_buffer worker panicked during ShutdownEngine");
+                }
             }
             IpcResponse::Ok
         }

@@ -43,6 +43,10 @@ impl SpyNotifier {
         self.saved.lock().unwrap().clone()
     }
 
+    fn error_notifications(&self) -> Vec<(String, String)> {
+        self.errors.lock().unwrap().clone()
+    }
+
     fn hotkey_conflicts(&self) -> Vec<(String, String)> {
         self.hotkey_conflicts.lock().unwrap().clone()
     }
@@ -809,7 +813,7 @@ async fn start_stop_buffer_list_hardware_open_folder_and_shutdown_over_ipc() {
 }
 
 #[tokio::test]
-async fn save_replay_without_keyframe_returns_no_keyframe_error() {
+async fn save_replay_without_keyframe_returns_no_keyframe_error_and_notifies() {
     let mut env = TestEngineHarness::start_with_mock_h264_aac_stream().await;
     let resp = env
         .client
@@ -822,6 +826,107 @@ async fn save_replay_without_keyframe_returns_no_keyframe_error() {
         matches!(resp, IpcResponse::Error { ref code, .. } if code == "NO_KEYFRAME"),
         "expected NO_KEYFRAME error, got {resp:?}"
     );
+    let errors = env.notifier.error_notifications();
+    assert_eq!(
+        errors.len(),
+        1,
+        "failed IPC SaveReplay must invoke Notifier::notify_error"
+    );
+    assert!(
+        errors[0].1.to_ascii_lowercase().contains("keyframe"),
+        "expected error notification to describe missing keyframe, got {:?}",
+        errors[0]
+    );
+
+    // Direct handle trigger (used by global hotkey & system tray) must also notify on failure.
+    let direct_err = env.handle.trigger_save_replay(None).await;
+    assert!(direct_err.is_err());
+    assert_eq!(
+        env.notifier.error_notifications().len(),
+        2,
+        "failed hotkey/tray trigger_save_replay must invoke Notifier::notify_error"
+    );
+    env.shutdown().await;
+}
+
+struct StateRaceHardwareProvider {
+    handle: Mutex<Option<EngineHandle>>,
+    fail_start: std::sync::atomic::AtomicBool,
+}
+
+impl EngineHardwareProvider for StateRaceHardwareProvider {
+    fn start_buffer(&self) -> Result<(), retrace_core::RetraceError> {
+        if self.fail_start.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(retrace_core::RetraceError::Capture(
+                "simulated adapter init failure".to_string(),
+            ));
+        }
+        if let Some(handle) = self.handle.lock().unwrap().as_ref() {
+            handle.set_replay_state(
+                ReplayState::Recovering,
+                Some("simulated immediate access lost".to_string()),
+            );
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn start_buffer_preserves_immediate_recovering_state_and_reverts_on_error() {
+    let hw = Arc::new(StateRaceHardwareProvider {
+        handle: Mutex::new(None),
+        fail_start: std::sync::atomic::AtomicBool::new(false),
+    });
+
+    let mut env = TestEngineHarness::start_with_options(
+        ContainerFormat::Fmp4,
+        "Game",
+        Some(hw.clone()),
+        None,
+    )
+    .await;
+    *hw.handle.lock().unwrap() = Some(env.handle.clone());
+
+    assert_eq!(
+        env.client.request(IpcRequest::StopBuffer).await.unwrap(),
+        IpcResponse::Ok
+    );
+    assert_eq!(
+        env.client.request(IpcRequest::StartBuffer).await.unwrap(),
+        IpcResponse::Ok
+    );
+    let IpcResponse::Status(tel) = env.client.request(IpcRequest::GetStatus).await.unwrap() else {
+        panic!("expected Status");
+    };
+    assert_eq!(
+        tel.state,
+        ReplayState::Recovering,
+        "start_buffer must not clobber an immediate worker transition to Recovering"
+    );
+
+    // When hardware.start_buffer() returns Err from Stopped, state must revert to Stopped.
+    assert_eq!(
+        env.client.request(IpcRequest::StopBuffer).await.unwrap(),
+        IpcResponse::Ok
+    );
+    hw.fail_start
+        .store(true, std::sync::atomic::Ordering::Release);
+    let err_resp = env.client.request(IpcRequest::StartBuffer).await.unwrap();
+    assert!(
+        matches!(err_resp, IpcResponse::Error { ref code, .. } if code == "CAPTURE_ERROR"),
+        "expected CAPTURE_ERROR, got {err_resp:?}"
+    );
+    let IpcResponse::Status(tel) = env.client.request(IpcRequest::GetStatus).await.unwrap() else {
+        panic!("expected Status");
+    };
+    assert_eq!(
+        tel.state,
+        ReplayState::Stopped,
+        "failed start_buffer must revert telemetry state back to Stopped"
+    );
+
+    // Break mock cycle cleanly before shutdown.
+    let _ = hw.handle.lock().unwrap().take();
     env.shutdown().await;
 }
 
