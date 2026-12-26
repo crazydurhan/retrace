@@ -3,7 +3,7 @@ name = "retrace-encode-win"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "2-tier Windows GPU hardware video encoders for Retrace: universal Media Foundation HMFT (NVIDIA/AMD/Intel), native zero-copy D3D11 NVENC (H.264/HEVC/AV1), capability prober, fallback factory, and V1.1 AMF/oneVPL skeletons."
+description = "Hardware video encoding for Retrace: native and universal Windows backends, capability detection, and automatic fallback."
 
 [dependencies]
 retrace-config = { workspace = true }
