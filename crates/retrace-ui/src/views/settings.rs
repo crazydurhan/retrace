@@ -1180,25 +1180,23 @@ fn render_audio_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl 
     }
 
     if adv {
-        let codec_chips = [
-            (AudioCodec::Aac, "AAC (Varsayılan)"),
-            (AudioCodec::Opus, "Opus"),
-        ]
-        .into_iter()
-        .enumerate()
-        .map(|(idx, (codec, label))| {
+        let codec_chips = vec![
             option_chip(
-                ("aud-codec-chip", idx),
-                label,
-                audio.codec == codec,
-                cx.listener(move |this, _, _, cx| {
-                    this.settings.draft.audio.codec = codec;
+                ("aud-codec-chip", 0usize),
+                "AAC (Varsayılan)",
+                audio.codec == AudioCodec::Aac,
+                cx.listener(|this, _, _, cx| {
+                    this.settings.draft.audio.codec = AudioCodec::Aac;
                     this.settings.refresh_validation();
                     cx.notify();
                 }),
-            )
-        })
-        .collect::<Vec<_>>();
+            ),
+            disabled_option_chip(
+                ("aud-codec-chip", 1usize),
+                "Opus (V1.1)",
+                audio.codec == AudioCodec::Opus,
+            ),
+        ];
 
         let sr_chips = [(44_100u32, "44.1 kHz"), (48_000, "48 kHz")]
             .into_iter()
@@ -1235,7 +1233,12 @@ fn render_audio_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl 
 
         out = out.child(
             section_card("Ses Kodlama Parametreleri")
-                .child(field_row("Codec", None, None, chip_row(codec_chips)))
+                .child(field_row(
+                    "Codec",
+                    None,
+                    app.settings.field_error("audio.codec"),
+                    chip_row(codec_chips),
+                ))
                 .child(field_row(
                     "Örnekleme Hızı",
                     None,
@@ -2262,6 +2265,32 @@ fn option_chip(
         .cursor_pointer()
         .hover(|s| s.border_color(theme::hex(theme::BORDER_STRONG)))
         .on_click(on_click)
+        .child(label.into())
+        .into_any_element()
+}
+
+fn disabled_option_chip(
+    id: impl Into<gpui_kit::ElementId>,
+    label: impl Into<gpui_kit::SharedString>,
+    selected: bool,
+) -> AnyElement {
+    let border = if selected {
+        theme::hexa(theme::ACCENT_BRAND_BORDER)
+    } else {
+        theme::hex(theme::BORDER_SUBTLE)
+    };
+
+    div()
+        .id(id)
+        .px(px(theme::SPACE_MD))
+        .py(px(6.0))
+        .rounded(px(theme::RADIUS_SM))
+        .bg(theme::hex(theme::BG_ELEVATED))
+        .border_1()
+        .border_color(border)
+        .text_xs()
+        .font_weight(gpui_kit::FontWeight::MEDIUM)
+        .text_color(theme::hex(theme::TEXT_MUTED))
         .child(label.into())
         .into_any_element()
 }

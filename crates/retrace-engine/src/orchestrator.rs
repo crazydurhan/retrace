@@ -275,6 +275,9 @@ impl EngineState {
     }
 
     fn start_buffer(&self) -> Result<(), RetraceError> {
+        if *self.shutdown_tx.borrow() {
+            return Ok(());
+        }
         let prev_state = self
             .telemetry
             .read()
@@ -654,6 +657,9 @@ impl EngineHandle {
 
     /// Toggles buffering between [`ReplayState::Stopped`] and [`ReplayState::Buffering`] synchronously.
     pub fn toggle_buffer(&self) -> Result<ReplayState, RetraceError> {
+        if self.is_shutdown_requested() {
+            return Ok(ReplayState::Stopped);
+        }
         let current = self
             .state
             .telemetry
@@ -662,6 +668,9 @@ impl EngineHandle {
             .state;
         if current == ReplayState::Stopped {
             self.start_buffer()?;
+            if self.is_shutdown_requested() {
+                return Ok(ReplayState::Stopped);
+            }
             Ok(ReplayState::Buffering)
         } else {
             self.stop_buffer()?;
@@ -671,6 +680,9 @@ impl EngineHandle {
 
     /// Toggles buffering on a blocking pool thread without stalling async worker threads.
     pub async fn toggle_buffer_async(&self) -> Result<ReplayState, RetraceError> {
+        if self.is_shutdown_requested() {
+            return Ok(ReplayState::Stopped);
+        }
         let handle = self.clone();
         tokio::task::spawn_blocking(move || handle.toggle_buffer())
             .await

@@ -1188,10 +1188,14 @@ mod win_impl {
 
             let mut packets = Vec::new();
             if let Some(eg) = self.event_gen.clone() {
+                let mut drain_completed = false;
                 for _ in 0..MAX_ASYNC_EVENT_PUMPS {
                     let event = match unsafe { eg.GetEvent(MF_EVENT_FLAG_NONE) } {
                         Ok(ev) => ev,
-                        Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => break,
+                        Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => {
+                            drain_completed = true;
+                            break;
+                        }
                         Err(e) => {
                             return Err(self.map_err("IMFMediaEventGenerator::GetEvent(drain)", e));
                         }
@@ -1207,8 +1211,18 @@ mod win_impl {
                             packets.push(pkt);
                         }
                     } else if ev_type == METransformDrainComplete.0 as u32 {
+                        drain_completed = true;
                         break;
                     }
+                }
+                if !drain_completed {
+                    if self.is_device_lost() {
+                        return Err(RetraceError::DeviceLost);
+                    }
+                    tracing::warn!(
+                        max_pumps = MAX_ASYNC_EVENT_PUMPS,
+                        "async HMFT flush exhausted event budget without METransformDrainComplete or MF_E_NO_EVENTS_AVAILABLE"
+                    );
                 }
             } else {
                 while let Some(pkt) = self.drain_one_output_sample()? {

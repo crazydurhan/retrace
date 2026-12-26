@@ -181,10 +181,10 @@ $ForbiddenBytePatterns = @(
     '\bx264_encoder_open(?:_\d+)?\b',
     '\bx265_encoder_open(?:_\d+)?\b',
     '\bx265_api_get(?:_\d+)?\b',
-    '\blibx264\b',
-    '\blibx265\b',
-    '\blibxvid\b',
-    '\blibfdk_aac\b'
+    '\blibx264',
+    '\blibx265',
+    '\blibxvid(?:core|[-_\d]+)?\b',
+    '\blibfdk[-_]aac'
 )
 
 foreach ($dll in $CopiedDlls) {

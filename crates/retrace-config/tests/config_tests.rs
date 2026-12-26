@@ -375,7 +375,7 @@ fn full_advanced_obs_config_roundtrips_through_toml_and_json() {
 
     cfg.audio = AudioConfig {
         mode: AudioMode::MultiTrack,
-        codec: AudioCodec::Opus,
+        codec: AudioCodec::Aac,
         sample_rate: 48_000,
         bitrate_kbps: 256,
         track_names: [
@@ -642,4 +642,80 @@ fn repeated_corrupt_recovery_overwrites_previous_backup_cleanly() {
         std::fs::read_to_string(dir.path().join("config.toml.bak")).unwrap(),
         "second = [broken"
     );
+}
+
+#[test]
+fn validate_rejects_opus_audio_codec_in_v1_while_preserving_serde_roundtrip() {
+    let mut cfg = RetraceConfig::default();
+    cfg.audio.codec = AudioCodec::Opus;
+
+    let errs = validate_config(&cfg).expect_err("Opus must be rejected in V1 validation");
+    let err = errs
+        .iter()
+        .find(|e| e.field == "audio.codec")
+        .expect("expected audio.codec validation error");
+    assert!(
+        err.message.contains("AAC-LC") && err.message.contains("V1.1"),
+        "unexpected error message: {}",
+        err.message
+    );
+
+    // Serde roundtrip stays intact for V1.1 forward/backward compatibility.
+    let toml_str = toml::to_string_pretty(&cfg).expect("serialize Opus config to TOML");
+    let from_toml: RetraceConfig = toml::from_str(&toml_str).expect("deserialize Opus TOML");
+    assert_eq!(from_toml.audio.codec, AudioCodec::Opus);
+
+    let json_str = serde_json::to_string(&cfg).expect("serialize Opus config to JSON");
+    let from_json: RetraceConfig = serde_json::from_str(&json_str).expect("deserialize Opus JSON");
+    assert_eq!(from_json.audio.codec, AudioCodec::Opus);
+}
+
+#[test]
+fn validate_rejects_malformed_and_reordered_duplicate_hotkeys() {
+    for bad in [
+        "Alt++F10",
+        "Ctrl+",
+        "+F10",
+        "Ctrl+Alt",
+        "Alt+Banana",
+        "Alt+F10+F11",
+        "Alt+F25",
+        "Alt+F0",
+    ] {
+        let mut cfg = RetraceConfig::default();
+        cfg.hotkeys.save_replay = bad.to_string();
+        let errs =
+            validate_config(&cfg).expect_err(&format!("expected hotkey `{bad}` to be rejected"));
+        assert!(
+            errs.iter().any(|e| e.field == "hotkeys.save_replay"),
+            "expected hotkeys.save_replay error for `{bad}`, got: {errs:?}"
+        );
+    }
+
+    // Reordered modifier duplicate conflict: Shift+Ctrl+F10 vs Ctrl+Shift+F10.
+    let mut dup_reordered = RetraceConfig::default();
+    dup_reordered.hotkeys.save_replay = "Ctrl+Shift+F10".to_string();
+    dup_reordered.hotkeys.toggle_buffer = Some("Shift+Ctrl+F10".to_string());
+    let errs = validate_config(&dup_reordered).expect_err("reordered modifiers must conflict");
+    assert!(
+        errs.iter().any(|e| e.field == "hotkeys.toggle_buffer"),
+        "expected hotkeys.toggle_buffer conflict, got: {errs:?}"
+    );
+
+    // Modifier and key alias conflict: Control+Num0 vs Ctrl+Numpad0.
+    let mut dup_alias = RetraceConfig::default();
+    dup_alias.hotkeys.save_replay = "Control+Num0".to_string();
+    dup_alias.hotkeys.toggle_mic_mute = Some("Ctrl+Numpad0".to_string());
+    let errs = validate_config(&dup_alias).expect_err("alias duplicates must conflict");
+    assert!(
+        errs.iter().any(|e| e.field == "hotkeys.toggle_mic_mute"),
+        "expected hotkeys.toggle_mic_mute conflict, got: {errs:?}"
+    );
+
+    // Valid chords still pass.
+    let mut valid = RetraceConfig::default();
+    valid.hotkeys.save_replay = "Ctrl+Shift+Num0".to_string();
+    valid.hotkeys.toggle_buffer = Some("Win+Alt+PrintScreen".to_string());
+    valid.hotkeys.toggle_mic_mute = Some("Alt+M".to_string());
+    assert!(validate_config(&valid).is_ok());
 }

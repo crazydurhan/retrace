@@ -635,3 +635,21 @@ fn pacer_validates_fps_resets_and_is_drift_free_at_30_and_144_fps() {
     assert_eq!(cfg.target_fps, 60);
     assert_eq!(cfg.nominal_frame_duration_us(), 16_666);
 }
+
+#[test]
+fn tonemap_scrgb_pixel_clamps_fp16_max_inf_and_sanitizes_nan() {
+    let inf_and_max = tonemap_scrgb_pixel([f32::INFINITY, 65_504.0, f32::MAX], 80.0);
+    for ch in inf_and_max {
+        assert!(ch.is_finite(), "expected finite white output, got {ch}");
+        assert!(
+            (0.99..=1.0).contains(&ch),
+            "expected near-white [0.99, 1.0] output, got {ch}"
+        );
+    }
+
+    let nan_and_neg_inf = tonemap_scrgb_pixel([f32::NAN, f32::NEG_INFINITY, -65_504.0], 240.0);
+    for ch in nan_and_neg_inf {
+        assert!(ch.is_finite(), "expected finite zero output, got {ch}");
+        assert_eq!(ch, 0.0, "expected NaN/-Inf to map cleanly to black (0.0)");
+    }
+}

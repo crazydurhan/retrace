@@ -1169,3 +1169,51 @@ fn toast_pill_formatting_positioning_and_tray_status_icons() {
     assert_ne!(amber, gray);
     assert_ne!(green, gray);
 }
+
+struct CountingStartHardwareProvider {
+    starts: std::sync::atomic::AtomicUsize,
+}
+
+impl EngineHardwareProvider for CountingStartHardwareProvider {
+    fn start_buffer(&self) -> Result<(), retrace_core::RetraceError> {
+        self.starts
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn shutdown_prevents_start_and_toggle_buffer_from_restarting_hardware() {
+    let hw = Arc::new(CountingStartHardwareProvider {
+        starts: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let mut env = TestEngineHarness::start_with_options(
+        ContainerFormat::Fmp4,
+        "Game",
+        Some(hw.clone()),
+        None,
+    )
+    .await;
+
+    assert_eq!(
+        env.client.request(IpcRequest::StopBuffer).await.unwrap(),
+        IpcResponse::Ok
+    );
+    assert_eq!(hw.starts.load(std::sync::atomic::Ordering::Acquire), 0);
+
+    env.handle.request_shutdown();
+    assert!(env.handle.start_buffer().is_ok());
+    assert_eq!(env.handle.toggle_buffer().unwrap(), ReplayState::Stopped);
+    assert_eq!(
+        env.handle.toggle_buffer_async().await.unwrap(),
+        ReplayState::Stopped
+    );
+    assert_eq!(
+        hw.starts.load(std::sync::atomic::Ordering::Acquire),
+        0,
+        "shutdown must prevent start_buffer/toggle_buffer from invoking hardware.start_buffer"
+    );
+    assert_eq!(env.handle.get_status().state, ReplayState::Stopped);
+
+    env.shutdown().await;
+}

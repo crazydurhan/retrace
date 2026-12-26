@@ -1,7 +1,7 @@
 use std::fmt;
 use std::ops::RangeInclusive;
 
-use retrace_core::CaptureTarget;
+use retrace_core::{AudioCodec, CaptureTarget};
 use serde::{Deserialize, Serialize};
 
 use crate::schema::{AudioSourceConfig, CURRENT_CONFIG_VERSION, RetraceConfig};
@@ -288,6 +288,16 @@ fn validate_encoder(cfg: &RetraceConfig, errors: &mut Vec<ConfigValidationError>
 }
 
 fn validate_audio(cfg: &RetraceConfig, errors: &mut Vec<ConfigValidationError>) {
+    if cfg.audio.codec != AudioCodec::Aac {
+        errors.push(ConfigValidationError::new(
+            "audio.codec",
+            format!(
+                "unsupported audio codec {:?}: V1 supports AAC-LC only (Opus is planned for V1.1)",
+                cfg.audio.codec
+            ),
+        ));
+    }
+
     if !SUPPORTED_AUDIO_SAMPLE_RATES.contains(&cfg.audio.sample_rate) {
         errors.push(ConfigValidationError::new(
             "audio.sample_rate",
@@ -440,46 +450,48 @@ fn validate_replay(cfg: &RetraceConfig, errors: &mut Vec<ConfigValidationError>)
 }
 
 fn validate_hotkeys(cfg: &RetraceConfig, errors: &mut Vec<ConfigValidationError>) {
-    let save_norm = normalize_hotkey(&cfg.hotkeys.save_replay);
-    if save_norm.is_empty() {
-        errors.push(ConfigValidationError::new(
-            "hotkeys.save_replay",
-            "save_replay hotkey must not be empty",
-        ));
-    }
+    let save_norm = match parse_and_canonicalize_hotkey(&cfg.hotkeys.save_replay) {
+        Ok(norm) => Some(norm),
+        Err(msg) => {
+            errors.push(ConfigValidationError::new("hotkeys.save_replay", msg));
+            None
+        }
+    };
 
     let mut toggle_buf_norm = None;
     if let Some(ref toggle) = cfg.hotkeys.toggle_buffer {
-        let norm = normalize_hotkey(toggle);
-        if norm.is_empty() {
-            errors.push(ConfigValidationError::new(
-                "hotkeys.toggle_buffer",
-                "toggle_buffer hotkey must not be blank when set",
-            ));
-        } else if !save_norm.is_empty() && norm == save_norm {
-            errors.push(ConfigValidationError::new(
-                "hotkeys.toggle_buffer",
-                "toggle_buffer hotkey conflicts with hotkeys.save_replay",
-            ));
-        } else {
-            toggle_buf_norm = Some(norm);
+        match parse_and_canonicalize_hotkey(toggle) {
+            Ok(norm) => {
+                if save_norm.as_deref() == Some(norm.as_str()) {
+                    errors.push(ConfigValidationError::new(
+                        "hotkeys.toggle_buffer",
+                        "toggle_buffer hotkey conflicts with hotkeys.save_replay",
+                    ));
+                } else {
+                    toggle_buf_norm = Some(norm);
+                }
+            }
+            Err(msg) => {
+                errors.push(ConfigValidationError::new("hotkeys.toggle_buffer", msg));
+            }
         }
     }
 
     if let Some(ref mute) = cfg.hotkeys.toggle_mic_mute {
-        let norm = normalize_hotkey(mute);
-        if norm.is_empty() {
-            errors.push(ConfigValidationError::new(
-                "hotkeys.toggle_mic_mute",
-                "toggle_mic_mute hotkey must not be blank when set",
-            ));
-        } else if (!save_norm.is_empty() && norm == save_norm)
-            || toggle_buf_norm.as_deref() == Some(norm.as_str())
-        {
-            errors.push(ConfigValidationError::new(
-                "hotkeys.toggle_mic_mute",
-                "toggle_mic_mute hotkey conflicts with another bound hotkey",
-            ));
+        match parse_and_canonicalize_hotkey(mute) {
+            Ok(norm) => {
+                if save_norm.as_deref() == Some(norm.as_str())
+                    || toggle_buf_norm.as_deref() == Some(norm.as_str())
+                {
+                    errors.push(ConfigValidationError::new(
+                        "hotkeys.toggle_mic_mute",
+                        "toggle_mic_mute hotkey conflicts with another bound hotkey",
+                    ));
+                }
+            }
+            Err(msg) => {
+                errors.push(ConfigValidationError::new("hotkeys.toggle_mic_mute", msg));
+            }
         }
     }
 }
@@ -510,11 +522,144 @@ fn validate_notifications(cfg: &RetraceConfig, errors: &mut Vec<ConfigValidation
     }
 }
 
-fn normalize_hotkey(raw: &str) -> String {
-    raw.split('+')
-        .map(str::trim)
-        .filter(|part| !part.is_empty())
-        .map(str::to_ascii_lowercase)
-        .collect::<Vec<_>>()
-        .join("+")
+/// Validates hotkey chord syntax using the exact rules enforced by `retrace-engine`'s
+/// `parse_hotkey_chord`, and returns a canonical string with sorted modifier tokens so
+/// reordered chords (e.g. `"Shift+Ctrl+F10"` vs `"Ctrl+Shift+F10"`) and aliases compare equal.
+fn parse_and_canonicalize_hotkey(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("hotkey chord must not be empty".to_string());
+    }
+
+    let mut modifiers: Vec<&'static str> = Vec::with_capacity(4);
+    let mut primary: Option<String> = None;
+
+    for raw_token in trimmed.split('+') {
+        let token = raw_token.trim();
+        if token.is_empty() {
+            return Err(format!("hotkey chord '{raw}' contains an empty token"));
+        }
+
+        let upper = token.to_ascii_uppercase();
+        match upper.as_str() {
+            "ALT" => {
+                if !modifiers.contains(&"alt") {
+                    modifiers.push("alt");
+                }
+            }
+            "CTRL" | "CONTROL" => {
+                if !modifiers.contains(&"ctrl") {
+                    modifiers.push("ctrl");
+                }
+            }
+            "SHIFT" => {
+                if !modifiers.contains(&"shift") {
+                    modifiers.push("shift");
+                }
+            }
+            "WIN" | "SUPER" | "META" => {
+                if !modifiers.contains(&"win") {
+                    modifiers.push("win");
+                }
+            }
+            _ => {
+                if primary.is_some() {
+                    return Err(format!(
+                        "hotkey chord '{raw}' specifies more than one primary key"
+                    ));
+                }
+                primary = Some(canonical_primary_key(&upper, raw)?);
+            }
+        }
+    }
+
+    let Some(primary_key) = primary else {
+        return Err(format!(
+            "hotkey chord '{raw}' must include a non-modifier primary key"
+        ));
+    };
+
+    modifiers.sort_unstable();
+    let mut parts = Vec::with_capacity(modifiers.len() + 1);
+    parts.extend(modifiers.into_iter().map(str::to_string));
+    parts.push(primary_key);
+    Ok(parts.join("+"))
+}
+
+fn canonical_primary_key(upper: &str, original: &str) -> Result<String, String> {
+    // Function keys F1..=F24.
+    if let Some(num_str) = upper.strip_prefix('F')
+        && !num_str.is_empty()
+        && num_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        let num = num_str
+            .parse::<u8>()
+            .map_err(|_| format!("invalid function key '{upper}' in hotkey '{original}'"))?;
+        if (1..=24).contains(&num) {
+            return Ok(format!("f{num}"));
+        }
+        return Err(format!(
+            "function key '{upper}' out of supported range F1..=F24 in hotkey '{original}'"
+        ));
+    }
+
+    // Numpad digits NUM0..=NUM9 or NUMPAD0..=NUMPAD9.
+    if let Some(num_str) = upper
+        .strip_prefix("NUMPAD")
+        .or_else(|| upper.strip_prefix("NUM"))
+        && num_str.len() == 1
+        && let Some(d) = num_str.chars().next().and_then(|c| c.to_digit(10))
+    {
+        return Ok(format!("numpad{d}"));
+    }
+
+    // Single ASCII letter or digit.
+    if upper.len() == 1 {
+        let ch = upper.chars().next().expect("len == 1");
+        if ch.is_ascii_uppercase() || ch.is_ascii_digit() {
+            return Ok(ch.to_ascii_lowercase().to_string());
+        }
+    }
+
+    let named = match upper {
+        "SPACE" => "space",
+        "ENTER" | "RETURN" => "enter",
+        "TAB" => "tab",
+        "ESC" | "ESCAPE" => "escape",
+        "BACKSPACE" | "BKSP" => "backspace",
+        "INSERT" | "INS" => "insert",
+        "DELETE" | "DEL" => "delete",
+        "HOME" => "home",
+        "END" => "end",
+        "PAGEUP" | "PGUP" => "pageup",
+        "PAGEDOWN" | "PGDN" => "pagedown",
+        "UP" => "up",
+        "DOWN" => "down",
+        "LEFT" => "left",
+        "RIGHT" => "right",
+        "PRINTSCREEN" | "PRTSC" | "SNAPSHOT" => "printscreen",
+        "SCROLLLOCK" | "SCRLK" => "scrolllock",
+        "PAUSE" => "pause",
+        "MINUS" | "-" => "minus",
+        "EQUAL" | "EQUALS" | "=" => "equal",
+        "BRACKETLEFT" | "[" => "bracketleft",
+        "BRACKETRIGHT" | "]" => "bracketright",
+        "BACKSLASH" | "\\" => "backslash",
+        "SEMICOLON" | ";" => "semicolon",
+        "QUOTE" | "APOSTROPHE" | "'" => "quote",
+        "COMMA" | "," => "comma",
+        "PERIOD" | "." => "period",
+        "SLASH" | "/" => "slash",
+        "GRAVE" | "BACKQUOTE" | "`" | "~" => "grave",
+        "NUMPADADD" | "ADD" => "numpadadd",
+        "NUMPADSUBTRACT" | "SUBTRACT" => "numpadsubtract",
+        "NUMPADMULTIPLY" | "MULTIPLY" => "numpadmultiply",
+        "NUMPADDIVIDE" | "DIVIDE" => "numpaddivide",
+        "NUMPADDECIMAL" | "DECIMAL" => "numpaddecimal",
+        _ => {
+            return Err(format!("unrecognized key '{upper}' in hotkey '{original}'"));
+        }
+    };
+
+    Ok(named.to_string())
 }

@@ -436,7 +436,9 @@ mod win_main {
         shared_config: Arc<RwLock<RetraceConfig>>,
         engine_handle: Mutex<Option<EngineHandle>>,
         hotkey_service: Mutex<Option<Arc<GlobalHotkeyService>>>,
+        lifecycle_lock: Mutex<()>,
         worker: Mutex<Option<ActiveCaptureWorker>>,
+        shutting_down: AtomicBool,
         mic_muted: Arc<AtomicBool>,
     }
 
@@ -446,9 +448,66 @@ mod win_main {
                 shared_config,
                 engine_handle: Mutex::new(None),
                 hotkey_service: Mutex::new(None),
+                lifecycle_lock: Mutex::new(()),
                 worker: Mutex::new(None),
+                shutting_down: AtomicBool::new(false),
                 mic_muted: Arc::new(AtomicBool::new(false)),
             }
+        }
+
+        fn begin_shutdown(&self) {
+            self.shutting_down.store(true, Ordering::Release);
+        }
+
+        fn start_buffer_locked(&self) -> Result<(), RetraceError> {
+            if self.shutting_down.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            let Some(handle) = self.current_engine_handle() else {
+                return Err(RetraceError::Capture(
+                    "engine handle not yet attached".to_string(),
+                ));
+            };
+            if handle.is_shutdown_requested() {
+                return Ok(());
+            }
+
+            let mut guard = self.worker.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.is_some() {
+                return Ok(());
+            }
+
+            let cfg = self
+                .shared_config
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let stop_flag = Arc::new(AtomicBool::new(false));
+            let thread_stop = Arc::clone(&stop_flag);
+            let thread_mic = Arc::clone(&self.mic_muted);
+
+            let join = thread::Builder::new()
+                .name("retrace-capture-encode".to_string())
+                .spawn(move || {
+                    run_capture_encode_worker(cfg, handle, thread_stop, thread_mic);
+                })
+                .map_err(|e| {
+                    RetraceError::Capture(format!("failed to spawn capture/encode worker: {e}"))
+                })?;
+
+            *guard = Some(ActiveCaptureWorker {
+                stop_flag,
+                handle: Some(join),
+            });
+            Ok(())
+        }
+
+        fn stop_buffer_locked(&self) -> Result<(), RetraceError> {
+            let mut guard = self.worker.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(mut worker) = guard.take() {
+                worker.stop();
+            }
+            Ok(())
         }
 
         fn attach_engine_handle(&self, handle: EngineHandle) {
@@ -471,10 +530,17 @@ mod win_main {
                 .clone()
         }
 
-        /// Clears cyclic `EngineHandle` and `GlobalHotkeyService` references on shutdown so all
-        /// `Arc`s (including `GlobalHotkeyService`, `ToastPillOverlay`, `ChimePlayer`, and
-        /// `GalleryStore`) drop deterministically.
+        /// Stops any remaining capture worker and clears cyclic `EngineHandle` and
+        /// `GlobalHotkeyService` references on shutdown so all `Arc`s drop deterministically.
         fn detach(&self) {
+            self.begin_shutdown();
+            {
+                let _lifecycle = self
+                    .lifecycle_lock
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let _ = self.stop_buffer_locked();
+            }
             let _ = self
                 .engine_handle
                 .lock()
@@ -511,48 +577,19 @@ mod win_main {
         }
 
         fn start_buffer(&self) -> Result<(), RetraceError> {
-            let Some(handle) = self.current_engine_handle() else {
-                return Err(RetraceError::Capture(
-                    "engine handle not yet attached".to_string(),
-                ));
-            };
-
-            let mut guard = self.worker.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.is_some() {
-                return Ok(());
-            }
-
-            let cfg = self
-                .shared_config
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
-            let stop_flag = Arc::new(AtomicBool::new(false));
-            let thread_stop = Arc::clone(&stop_flag);
-            let thread_mic = Arc::clone(&self.mic_muted);
-
-            let join = thread::Builder::new()
-                .name("retrace-capture-encode".to_string())
-                .spawn(move || {
-                    run_capture_encode_worker(cfg, handle, thread_stop, thread_mic);
-                })
-                .map_err(|e| {
-                    RetraceError::Capture(format!("failed to spawn capture/encode worker: {e}"))
-                })?;
-
-            *guard = Some(ActiveCaptureWorker {
-                stop_flag,
-                handle: Some(join),
-            });
-            Ok(())
+            let _lifecycle = self
+                .lifecycle_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            self.start_buffer_locked()
         }
 
         fn stop_buffer(&self) -> Result<(), RetraceError> {
-            let mut guard = self.worker.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(mut worker) = guard.take() {
-                worker.stop();
-            }
-            Ok(())
+            let _lifecycle = self
+                .lifecycle_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            self.stop_buffer_locked()
         }
 
         fn apply_config(&self, config: &RetraceConfig) -> Result<(), RetraceError> {
@@ -584,14 +621,18 @@ mod win_main {
                 || prev.audio != config.audio;
 
             if pipeline_changed {
+                let _lifecycle = self
+                    .lifecycle_lock
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 let was_running = self
                     .worker
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .is_some();
-                if was_running {
-                    self.stop_buffer()?;
-                    self.start_buffer()?;
+                if was_running && !self.shutting_down.load(Ordering::Acquire) {
+                    self.stop_buffer_locked()?;
+                    self.start_buffer_locked()?;
                 }
             }
 
@@ -870,12 +911,14 @@ mod win_main {
                 }
                 Err(err) => {
                     tracing::warn!(error = %err, "WASAPI audio start failed; continuing video-only");
+                    handle.notify_error("Ses Yakalama Hatası", &err.to_string());
                     handle.update_audio_tracks(Vec::new());
                     None
                 }
             },
             Err(err) => {
                 tracing::warn!(error = %err, "WASAPI audio init failed; continuing video-only");
+                handle.notify_error("Ses Yakalama Hatası", &err.to_string());
                 handle.update_audio_tracks(Vec::new());
                 None
             }
@@ -1197,6 +1240,8 @@ mod win_main {
         });
 
         let mut background_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+        let toggle_tasks: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>> =
+            Arc::new(Mutex::new(Vec::new()));
 
         // Start Global Hotkey listener (RegisterHotKey + optional WM_INPUT fallback).
         let hotkey_guard = match GlobalHotkeyService::start(&hotkey_cfg) {
@@ -1205,6 +1250,7 @@ mod win_main {
                 hardware.attach_hotkey_service(Arc::clone(&svc));
                 let hk_handle = handle.clone();
                 let hk_hw = Arc::clone(&hardware);
+                let hk_toggle_tasks = Arc::clone(&toggle_tasks);
                 let mut hk_shutdown = handle.subscribe_shutdown();
                 let task = tokio::spawn(async move {
                     loop {
@@ -1231,8 +1277,11 @@ mod win_main {
                                         });
                                     }
                                     HotkeyEvent::Triggered(HotkeyAction::ToggleBuffer) => {
+                                        if *hk_shutdown.borrow() {
+                                            break;
+                                        }
                                         let toggle_h = hk_handle.clone();
-                                        tokio::spawn(async move {
+                                        let t = tokio::spawn(async move {
                                             if let Err(err) = toggle_h.toggle_buffer_async().await {
                                                 tracing::warn!(error = %err, "hotkey ToggleBuffer failed");
                                                 toggle_h.notify_error(
@@ -1241,6 +1290,11 @@ mod win_main {
                                                 );
                                             }
                                         });
+                                        let mut guard = hk_toggle_tasks
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner());
+                                        guard.retain(|h| !h.is_finished());
+                                        guard.push(t);
                                     }
                                     HotkeyEvent::Triggered(HotkeyAction::ToggleMicMute) => {
                                         if let Err(err) = hk_hw.toggle_mic_mute() {
@@ -1275,6 +1329,7 @@ mod win_main {
                 let tray = Arc::new(tray);
                 let tray_handle = handle.clone();
                 let tray_hw = Arc::clone(&hardware);
+                let tray_toggle_tasks = Arc::clone(&toggle_tasks);
                 let mut action_shutdown = handle.subscribe_shutdown();
                 let action_task = tokio::spawn(async move {
                     loop {
@@ -1316,8 +1371,11 @@ mod win_main {
                                         });
                                     }
                                     TrayAction::ToggleBuffer => {
+                                        if *action_shutdown.borrow() {
+                                            break;
+                                        }
                                         let toggle_h = tray_handle.clone();
-                                        tokio::spawn(async move {
+                                        let t = tokio::spawn(async move {
                                             if let Err(err) = toggle_h.toggle_buffer_async().await {
                                                 tracing::warn!(error = %err, "tray ToggleBuffer failed");
                                                 toggle_h.notify_error(
@@ -1326,6 +1384,11 @@ mod win_main {
                                                 );
                                             }
                                         });
+                                        let mut guard = tray_toggle_tasks
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner());
+                                        guard.retain(|h| !h.is_finished());
+                                        guard.push(t);
                                     }
                                     TrayAction::OpenClipsFolder => {
                                         let dir = tray_handle.get_config().replay.output_dir;
@@ -1345,8 +1408,9 @@ mod win_main {
                                         });
                                     }
                                     TrayAction::Exit => {
-                                        let _ = tray_handle.stop_buffer_async().await;
                                         tray_handle.request_shutdown();
+                                        tray_hw.begin_shutdown();
+                                        let _ = tray_handle.stop_buffer_async().await;
                                         break;
                                     }
                                 }
@@ -1435,16 +1499,31 @@ mod win_main {
         let run_result = orchestrator.run().await;
 
         // Deterministic teardown order:
-        // 1. Signal shutdown so hotkey/tray tasks exit promptly.
+        // 1. Signal shutdown on both EngineState and WindowsHardwareRuntime so no new
+        //    capture worker or ToggleBuffer task can start.
         // 2. Stop capture worker on blocking pool so its EngineHandle drops cleanly.
-        // 3. Join (or abort on timeout) all background tasks so all Arc<TrayController> &
-        //    Arc<EngineState> references held by tasks are released.
-        // 4. Detach hardware cyclic references before dropping tray/hotkey guards and state.
+        // 3. Join (or abort on timeout) all background loops so no more ToggleBuffer tasks spawn.
+        // 4. Join (or abort on timeout) all tracked ToggleBuffer tasks.
+        // 5. Detach hardware cyclic references (re-joining any remaining worker) before dropping guards.
         handle.request_shutdown();
+        hardware.begin_shutdown();
         let stop_hw = Arc::clone(&hardware);
         let _ = tokio::task::spawn_blocking(move || stop_hw.stop_buffer()).await;
 
         for mut task in background_tasks {
+            if tokio::time::timeout(Duration::from_secs(2), &mut task)
+                .await
+                .is_err()
+            {
+                task.abort();
+                let _ = task.await;
+            }
+        }
+        let pending_toggles = {
+            let mut guard = toggle_tasks.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        for mut task in pending_toggles {
             if tokio::time::timeout(Duration::from_secs(2), &mut task)
                 .await
                 .is_err()
