@@ -605,16 +605,21 @@ pub struct PlayerStopHandle {
 }
 
 impl PlayerStopHandle {
+    /// Enqueues `StopAndAck` synchronously on the caller's thread and returns a receiver that
+    /// resolves strictly after `ClipDecoder` (and its OS file handle) has been dropped.
+    pub fn enqueue_stop(&self) -> Option<mpsc::Receiver<()>> {
+        self.shared.clear_frame();
+        let tx = self.tx.as_ref()?;
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        tx.send(PlayerCommand::StopAndAck(ack_tx)).ok()?;
+        Some(ack_rx)
+    }
+
     /// Stops playback, waits until the background worker has dropped `ClipDecoder` (closing the
     /// underlying OS file handle), clears the pending frame, and resets state to
     /// [`PlayerStatus::Idle`].
     pub fn stop_and_wait(&self) {
-        self.shared.clear_frame();
-        let Some(tx) = &self.tx else {
-            return;
-        };
-        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
-        if tx.send(PlayerCommand::StopAndAck(ack_tx)).is_ok() {
+        if let Some(ack_rx) = self.enqueue_stop() {
             let _ = ack_rx.recv();
         }
     }
@@ -786,10 +791,18 @@ impl ClipPlayerController {
         self.send(PlayerCommand::Stop);
     }
 
+    /// Enqueues `StopAndAck` synchronously on the caller's thread and returns a receiver that
+    /// resolves strictly after `ClipDecoder` (and its OS file handle) has been dropped.
+    pub fn enqueue_stop(&self) -> Option<mpsc::Receiver<()>> {
+        self.stop_handle().enqueue_stop()
+    }
+
     /// Stops playback and blocks until the background worker has dropped `ClipDecoder` and
     /// closed its underlying OS file handle.
     pub fn stop_and_wait(&self) {
-        self.stop_handle().stop_and_wait();
+        if let Some(ack_rx) = self.enqueue_stop() {
+            let _ = ack_rx.recv();
+        }
     }
 
     /// Returns a cloneable [`PlayerStopHandle`] for off-thread synchronous stop before deletion.
@@ -1368,9 +1381,11 @@ mod audio {
         queue.clear();
         if *started {
             let _ = audio_client.stop_stream();
-            let _ = audio_client.reset_stream();
             *started = false;
         }
+        // Always flush the WASAPI hardware buffer even if `Pause` already stopped the stream so
+        // a subsequent `Seek`/`Load`/`Stop` cannot emit stale buffered samples on resume.
+        let _ = audio_client.reset_stream();
     }
 
     fn wasapi_render_loop(

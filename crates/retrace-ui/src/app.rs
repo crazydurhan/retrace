@@ -703,16 +703,18 @@ impl RetraceApp {
         let data_dir = self.data_dir.clone();
         let clip_id = clip.id;
         let clip_name = clip.file_name;
-        let stop_handle = self.player.stop_handle();
+        // Enqueue `StopAndAck` synchronously on the UI thread so if the user immediately clicks
+        // another clip before the background task runs, `Load(B)` stays strictly behind the stop
+        // barrier in the FIFO command queue and is never killed by clip A's deletion.
+        let stop_ack = self.player.enqueue_stop();
 
         let task = cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    // Always stop and wait for the decode worker to drop `ClipDecoder` first so
-                    // Windows never fails `remove_file` with `ERROR_SHARING_VIOLATION` even when a
-                    // `Load` command was still queued and absent from `player_snapshot`.
-                    stop_handle.stop_and_wait();
+                    if let Some(ack_rx) = stop_ack {
+                        let _ = ack_rx.recv();
+                    }
                     delete_clip_from_store(&data_dir, clip_id)
                 })
                 .await;
