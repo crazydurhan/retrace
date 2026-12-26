@@ -13,20 +13,13 @@ use gpui_kit::{
     AppContext, Bounds, SharedString, TaskExt, TitlebarOptions, WindowBounds, WindowOptions, px,
     size,
 };
+use retrace_core::{LOG_DIR_NAME, init_logging};
+use retrace_ui::state::default_data_dir;
 use retrace_ui::theme;
 
 use crate::app::RetraceApp;
 
 const WINDOW_TITLE: &str = "Retrace";
-
-fn init_tracing() {
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_target(true)
-        .try_init();
-}
 
 #[cfg(windows)]
 mod singleton {
@@ -199,7 +192,7 @@ mod singleton {
 }
 
 fn main() {
-    init_tracing();
+    init_logging("retrace-ui", &default_data_dir().join(LOG_DIR_NAME));
 
     #[cfg(windows)]
     let _singleton_guard = match singleton::UiSingletonGuard::try_acquire_or_focus() {

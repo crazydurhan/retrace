@@ -23,6 +23,7 @@ fn sample_rtx5060_telemetry(hdr_tonemap: bool, conflict_hotkey: Option<&str>) ->
         buffered_secs: 60.0,
         target_secs: 60,
         buffer_ram_mb: 134.0,
+        memory_limited: false,
         dropped_frames: 0,
         audio_mode: AudioMode::SingleMix,
         hotkey_conflict: conflict_hotkey.map(|hk| format!("{hk}: already registered")),
@@ -410,4 +411,42 @@ fn config_and_formatting_helpers() {
 
     let clip = sample_clip(1, "Valorant", 60_000, 42 * 1024 * 1024);
     assert_eq!(format_clip_subtitle(&clip), "01:00, 42 MB");
+}
+
+#[test]
+fn memory_limit_notice_suggests_enough_memory_for_the_target() {
+    let mut st = UiAppState::new_disconnected();
+    st.set_connection_status(ConnectionStatus::Connected);
+    let mut cfg = RetraceConfig::default();
+    cfg.replay.duration_secs = 600;
+    cfg.replay.max_memory_mb = 1024;
+    st.apply_config(cfg.clone());
+
+    let mut tel = sample_rtx5060_telemetry(false, None);
+    tel.target_secs = 600;
+    tel.buffered_secs = 300.0;
+    tel.buffer_ram_mb = 1020.0;
+    st.apply_event(EngineEvent::TelemetryTick(tel.clone()));
+    assert!(st.memory_limit_notice().is_none(), "still filling up");
+
+    tel.memory_limited = true;
+    st.apply_event(EngineEvent::TelemetryTick(tel.clone()));
+    let notice = st.memory_limit_notice().expect("limit reached");
+    assert!(
+        notice.message.contains("5 min of 10 min"),
+        "{}",
+        notice.message
+    );
+    // Twice the footage needs about 2040 MB, plus headroom, in steps of 256 MB.
+    assert_eq!(notice.suggested_mb, Some(2560));
+    assert!(!st.status_detail().contains("Filling up"));
+
+    // Nothing to suggest once the limit is at its maximum.
+    cfg.replay.max_memory_mb = 8192;
+    st.apply_config(cfg);
+    assert_eq!(st.memory_limit_notice().unwrap().suggested_mb, None);
+
+    tel.state = ReplayState::Stopped;
+    st.apply_event(EngineEvent::TelemetryTick(tel));
+    assert!(st.memory_limit_notice().is_none());
 }

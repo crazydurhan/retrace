@@ -217,6 +217,7 @@ impl EngineState {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         tel.buffered_secs = (stats.buffered_duration_us as f64 / 1_000_000.0) as f32;
+        tel.memory_limited = stats.memory_limited;
         tel.target_secs = target_secs;
         tel.buffer_ram_mb = (stats.memory_bytes as f64 / (1024.0 * 1024.0)) as f32;
         tel.audio_mode = audio_mode;
@@ -458,7 +459,15 @@ impl EngineState {
                 let meta = ClipMuxer::write_snapshot_atomic(&snapshot, container, &dest_path)?;
                 {
                     let mut store = gallery.lock().unwrap_or_else(|e| e.into_inner());
-                    store.register_clip(&meta.path, &app_name)?;
+                    // The clip is already safe on disk. The next gallery sync picks it up, so an
+                    // indexing problem must not be reported as a failed save.
+                    if let Err(err) = store.register_clip(&meta.path, &app_name) {
+                        tracing::warn!(
+                            path = %meta.path.display(),
+                            error = %err,
+                            "clip saved but not added to the gallery"
+                        );
+                    }
                 }
                 Ok(SavedReplayInfo {
                     path: meta.path,

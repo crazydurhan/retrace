@@ -98,6 +98,17 @@ fn render_notices(state: &UiAppState, cx: &mut Context<RetraceApp>) -> Vec<AnyEl
         );
     }
 
+    if let Some(limit) = state.memory_limit_notice() {
+        notices.push(
+            notice("memory-limit-notice", NoticeKind::Warning, limit.message)
+                .children(limit.suggested_mb.map(|mb| {
+                    key("raise-memory-limit-btn", format!("Allow {mb} MB"))
+                        .on_click(cx.listener(move |this, _, _, cx| this.set_memory_limit(mb, cx)))
+                }))
+                .into_any_element(),
+        );
+    }
+
     if let Some(saved) = state.last_saved_clip_notice.as_deref() {
         notices.push(
             notice("clip-saved-notice", NoticeKind::Info, saved.to_string())

@@ -3,11 +3,13 @@
 
 pub mod clock;
 pub mod error;
+pub mod logging;
 pub mod packet;
 pub mod traits;
 
 pub use clock::ClockUs;
 pub use error::{RetraceError, RetraceResult};
+pub use logging::{LOG_DIR_NAME, init_logging};
 pub use packet::{
     AudioCodec, AudioDeviceInfo, AudioTrackMetadata, CaptureTarget, CodecExtradata,
     ContainerFormat, EncodedAudioPacket, EncodedVideoPacket, EncoderBackendKind, EncoderCapability,

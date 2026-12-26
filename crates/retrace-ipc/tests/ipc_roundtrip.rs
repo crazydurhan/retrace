@@ -31,6 +31,7 @@ fn sample_telemetry() -> EngineTelemetry {
         buffered_secs: 59.5,
         target_secs: 60,
         buffer_ram_mb: 134.25,
+        memory_limited: true,
         dropped_frames: 2,
         audio_mode: AudioMode::MultiTrack,
         hotkey_conflict: Some("Alt+F10 already registered".to_string()),

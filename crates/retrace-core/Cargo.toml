@@ -9,6 +9,9 @@ description = "Platform-independent core types, clock primitives, packet structu
 serde.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+tracing-appender = "0.2"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [dev-dependencies]
 serde_json.workspace = true
+tempfile.workspace = true

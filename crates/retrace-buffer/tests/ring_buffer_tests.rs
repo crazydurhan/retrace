@@ -185,6 +185,7 @@ fn drops_leading_non_keyframes_until_first_idr_and_tracks_stats_cleanly() {
             video_packets: 0,
             audio_packets: 0,
             gop_count: 0,
+            memory_limited: false,
         }
     );
     assert_eq!(rb.oldest_keyframe_pts_us(), None);
@@ -587,4 +588,59 @@ fn mid_session_high_pts_and_negative_dts_work_without_overflow() {
     assert!(snap.video_packets[0].is_keyframe);
     assert_eq!(snap.anchor_pts_us, ClockUs(base + 10_000_000));
     assert_eq!(snap.video_packets.len(), 3); // GOPs at +10s, +12s, +14s
+}
+
+#[test]
+fn encoder_restart_without_headers_keeps_the_buffer() {
+    let headers = |bytes: Vec<u8>| CodecExtradata::new(VideoCodec::H264, 1920, 1080, 60, 1, bytes);
+    let known = headers(vec![0, 0, 0, 1, 0x67, 0x64]);
+    let mut rb = ReplayRingBuffer::new(60, 16 * 1024 * 1024, known.clone(), default_audio_tracks());
+    rb.push_video(fake_video_pkt(0, true, 4096));
+
+    // The restarted encoder has no headers yet, then reports the same ones as before.
+    rb.update_extradata(headers(Vec::new()));
+    assert_eq!(rb.stats().gop_count, 1);
+    assert_eq!(rb.snapshot(10).unwrap().video_extradata, known);
+    rb.update_extradata(known.clone());
+    assert_eq!(rb.stats().gop_count, 1);
+
+    // Different headers after such a restart are still incompatible with the old video.
+    rb.update_extradata(headers(Vec::new()));
+    rb.update_extradata(headers(vec![0, 0, 0, 1, 0x67, 0x99]));
+    assert_eq!(rb.stats().gop_count, 0);
+
+    // A new resolution clears the buffer even without headers.
+    rb.push_video(fake_video_pkt(2_000_000, true, 4096));
+    rb.update_extradata(CodecExtradata::new(
+        VideoCodec::H264,
+        2560,
+        1440,
+        60,
+        1,
+        Vec::<u8>::new(),
+    ));
+    assert_eq!(rb.stats().gop_count, 0);
+}
+
+#[test]
+fn stats_report_when_memory_cuts_the_replay_short() {
+    let mut rb = make_test_buffer(10, 64 * 1024);
+    for gop in 0..3 {
+        rb.push_video(fake_video_pkt(gop * 1_000_000, true, 16 * 1024));
+    }
+    assert!(!rb.stats().memory_limited, "still filling up");
+
+    for gop in 3..8 {
+        rb.push_video(fake_video_pkt(gop * 1_000_000, true, 16 * 1024));
+    }
+    assert!(rb.stats().memory_limited);
+
+    // Raising the limit lets the buffer reach its full length again.
+    rb.set_limits(10, 1024 * 1024);
+    assert!(!rb.stats().memory_limited);
+    for gop in 8..30 {
+        rb.push_video(fake_video_pkt(gop * 1_000_000, true, 16 * 1024));
+    }
+    assert!(!rb.stats().memory_limited);
+    assert!(rb.stats().buffered_duration_us >= 10_000_000);
 }

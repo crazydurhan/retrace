@@ -13,17 +13,8 @@
 use std::path::{Path, PathBuf};
 
 use retrace_config::{ConfigLoadStatus, ConfigStore, RetraceConfig, default_config_path};
-use retrace_core::CodecExtradata;
+use retrace_core::{CodecExtradata, LOG_DIR_NAME, init_logging};
 use retrace_ipc::default_endpoint;
-
-fn init_tracing() {
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_target(true)
-        .try_init();
-}
 
 fn default_data_dir() -> PathBuf {
     #[cfg(windows)]
@@ -99,7 +90,7 @@ fn placeholder_video_extradata(cfg: &RetraceConfig) -> CodecExtradata {
 
 #[tokio::main]
 async fn main() {
-    init_tracing();
+    init_logging("retrace-engine", &default_data_dir().join(LOG_DIR_NAME));
 
     #[cfg(windows)]
     {
@@ -178,6 +169,7 @@ mod unix_main {
 mod win_main {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::path::Path;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, RwLock};
@@ -207,6 +199,7 @@ mod win_main {
         EngineHandle, EngineHardwareProvider, EngineOrchestrator, EngineOrchestratorOptions,
         HardwareInventory,
     };
+    use retrace_engine::pipeline_health::{EncodeWatchdog, RebuildPolicy};
     use retrace_engine::toast_pill::{PillAccent, ToastPillOverlay};
     use retrace_engine::tray::{
         TrayAction, TrayController, TrayStatus, format_tray_tooltip, open_clips_folder,
@@ -817,23 +810,42 @@ mod win_main {
         mic_muted: Arc<AtomicBool>,
     ) {
         let _com = ComMtaGuard::enter();
-        let mut rebuild_backoff_ms: u64 = 150;
+        let mut policy = RebuildPolicy::default();
 
         while !stop_flag.load(Ordering::Acquire) {
-            match run_capture_encode_session(&cfg, &handle, &stop_flag, &mic_muted) {
+            let mut recorded_packets = 0u32;
+            // A panic must not leave the engine reporting "Buffering" with no worker behind it.
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                run_capture_encode_session(
+                    &cfg,
+                    &handle,
+                    &stop_flag,
+                    &mic_muted,
+                    &mut recorded_packets,
+                )
+            }))
+            .unwrap_or_else(|_| {
+                Err(RetraceError::Capture(
+                    "the recording worker stopped unexpectedly".to_string(),
+                ))
+            });
+            match result {
                 Ok(()) => break,
                 Err(err) => {
                     if stop_flag.load(Ordering::Acquire) {
                         break;
                     }
+                    let step = policy.on_failure(recorded_packets, cfg.video.fps);
                     tracing::warn!(
                         error = %err,
-                        backoff_ms = rebuild_backoff_ms,
+                        backoff_ms = step.backoff.as_millis() as u64,
                         "capture/encode pipeline interrupted; recovering automatically"
                     );
                     handle.set_replay_state(ReplayState::Recovering, Some(err.to_string()));
-                    sleep_interruptible(Duration::from_millis(rebuild_backoff_ms), &stop_flag);
-                    rebuild_backoff_ms = (rebuild_backoff_ms * 2).min(2_000);
+                    if step.notify_user {
+                        handle.notify_error("Recording interrupted", &err.to_string());
+                    }
+                    sleep_interruptible(step.backoff, &stop_flag);
                 }
             }
         }
@@ -844,6 +856,7 @@ mod win_main {
         handle: &EngineHandle,
         stop_flag: &AtomicBool,
         mic_muted: &AtomicBool,
+        recorded_packets: &mut u32,
     ) -> Result<(), RetraceError> {
         let adapters = enumerate_adapters()?;
         let monitors = enumerate_monitors()?;
@@ -922,7 +935,6 @@ mod win_main {
             capture.is_hdr_active(),
             optimus_active,
         );
-        handle.set_replay_state(ReplayState::Buffering, None);
 
         // Start optional WASAPI multi-track audio pipeline (never fatally blocks video if no audio device).
         let initial_mic_muted = mic_muted.load(Ordering::Acquire);
@@ -952,6 +964,7 @@ mod win_main {
 
         let mut supervisor = CaptureSupervisor::new(100, 500);
         let mut pacer = FramePacer::new(fps);
+        let mut watchdog = EncodeWatchdog::new(fps);
         let mut last_state = ReplayState::Buffering;
         let mut last_hdr = capture.is_hdr_active();
         let mut last_mic_muted = initial_mic_muted;
@@ -1119,8 +1132,22 @@ mod win_main {
                         handle.update_video_extradata(current_extradata.clone());
                         last_extradata = current_extradata;
                     }
+                    if packets.is_empty() {
+                        if watchdog.on_silence() {
+                            return Err(RetraceError::Encoder(
+                                "the video encoder stopped producing output".to_string(),
+                            ));
+                        }
+                    } else {
+                        watchdog.on_output();
+                    }
                     for pkt in packets {
                         handle.push_video_packet(pkt);
+                        // After a rebuild, report "Buffering" only once video is really arriving.
+                        if *recorded_packets == 0 {
+                            handle.set_replay_state(last_state, None);
+                        }
+                        *recorded_packets = recorded_packets.saturating_add(1);
                     }
                 }
                 Err(RetraceError::DeviceLost) => {
@@ -1130,8 +1157,14 @@ mod win_main {
                     return Err(RetraceError::DeviceLost);
                 }
                 Err(err) => {
-                    tracing::warn!(error = %err, "video encoder frame submission failed");
                     handle.record_dropped_frames(1);
+                    let give_up = watchdog.on_error();
+                    if watchdog.is_first_error() {
+                        tracing::warn!(error = %err, "video encoder frame submission failed");
+                    }
+                    if give_up {
+                        return Err(err);
+                    }
                 }
             }
         }

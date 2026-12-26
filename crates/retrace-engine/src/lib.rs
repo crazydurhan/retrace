@@ -6,6 +6,7 @@ pub mod chime;
 pub mod filename;
 pub mod hotkey;
 pub mod orchestrator;
+pub mod pipeline_health;
 pub mod toast_pill;
 pub mod tray;
 

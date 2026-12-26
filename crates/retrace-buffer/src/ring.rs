@@ -21,6 +21,8 @@ pub struct BufferStats {
     pub audio_packets: usize,
     /// Number of complete or in-progress GOPs (IDR keyframes) currently buffered.
     pub gop_count: usize,
+    /// Whether the RAM ceiling, not the target duration, currently decides how much is retained.
+    pub memory_limited: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,6 +66,7 @@ pub struct ReplayRingBuffer {
     audio_packet_count: usize,
     audio_memory_bytes: usize,
     memory_bytes: usize,
+    memory_limited: bool,
 }
 
 impl ReplayRingBuffer {
@@ -89,6 +92,7 @@ impl ReplayRingBuffer {
             audio_packet_count: 0,
             audio_memory_bytes: 0,
             memory_bytes: 0,
+            memory_limited: false,
         }
     }
 
@@ -195,7 +199,8 @@ impl ReplayRingBuffer {
     /// mid-session (e.g. display resolution change or encoder fallback), all incompatible
     /// buffered GOPs and audio packets are cleared so a snapshot never mixes two incompatible
     /// video parameter sets. Initial lazy header population (when previous `header_bytes` was
-    /// empty and stream parameters match) preserves buffered packets.
+    /// empty and stream parameters match) preserves buffered packets, and so does an encoder
+    /// restart that has no headers to report yet.
     pub fn update_extradata(&mut self, video_extradata: CodecExtradata) {
         if self.video_extradata == video_extradata {
             return;
@@ -206,6 +211,12 @@ impl ReplayRingBuffer {
             && self.video_extradata.height == video_extradata.height
             && self.video_extradata.fps_num == video_extradata.fps_num
             && self.video_extradata.fps_den == video_extradata.fps_den;
+        // A restarted encoder may only learn its headers from its first keyframe. Until then keep
+        // the known ones: the caller reports the real headers before pushing that keyframe, and
+        // they clear the buffer below if they turn out to be incompatible.
+        if same_stream_params && video_extradata.header_bytes.is_empty() {
+            return;
+        }
         let lazy_header_fill = same_stream_params && self.video_extradata.header_bytes.is_empty();
 
         if !lazy_header_fill {
@@ -241,6 +252,7 @@ impl ReplayRingBuffer {
     pub fn set_limits(&mut self, max_duration_secs: u32, max_memory_bytes: usize) {
         self.max_duration_secs = max_duration_secs;
         self.max_memory_bytes = max_memory_bytes;
+        self.memory_limited = false;
         self.enforce_limits();
     }
 
@@ -255,6 +267,7 @@ impl ReplayRingBuffer {
         self.audio_packet_count = 0;
         self.audio_memory_bytes = 0;
         self.memory_bytes = 0;
+        self.memory_limited = false;
     }
 
     /// Takes an immutable, zero-payload-copy [`ReplaySnapshot`] covering `requested_duration_secs`
@@ -339,6 +352,7 @@ impl ReplayRingBuffer {
             video_packets: self.video_packets.len(),
             audio_packets: self.audio_packet_count,
             gop_count: self.gops.len(),
+            memory_limited: self.memory_limited,
         }
     }
 
@@ -412,6 +426,7 @@ impl ReplayRingBuffer {
             if !over_memory && !over_duration {
                 break;
             }
+            self.memory_limited = !over_duration;
             self.evict_oldest_gop();
         }
 

@@ -59,6 +59,10 @@ The yellow strip is the recording held in memory, with the present at the right 
 
 Uninstalling Retrace does not delete your saved clips.
 
+### Reporting a problem
+
+Retrace writes log files to `%AppData%\Retrace\logs` and keeps the last seven days. They stay on your computer. If something goes wrong, open an [issue](https://github.com/crazydurhan/retrace/issues) and attach the newest `retrace-engine` file. Logs can contain folder paths and app names, so check them before you share them.
+
 ### System requirements
 
 | | Requirement |

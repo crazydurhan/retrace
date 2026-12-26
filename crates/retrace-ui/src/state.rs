@@ -6,7 +6,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use retrace_config::{AudioMode, RetraceConfig};
+use retrace_config::{AudioMode, MAX_MEMORY_MB_RANGE, RetraceConfig};
 use retrace_core::{CaptureTarget, EncoderBackendKind, ReplayState, RetraceError};
 use retrace_gallery::{ClipRecord, GalleryFilter, GalleryStore};
 use retrace_ipc::{EngineEvent, EngineTelemetry};
@@ -332,7 +332,9 @@ impl UiAppState {
         }
         let target = self.telemetry.target_secs;
         let held = self.buffered_secs();
-        if held < target {
+        if self.telemetry.memory_limited {
+            format!("The last {} are ready to save.", format_span(held))
+        } else if held < target {
             format!(
                 "Filling up, {} of {} held.",
                 format_duration_ms(u64::from(held) * 1000),
@@ -341,6 +343,36 @@ impl UiAppState {
         } else {
             format!("The last {} are ready to save.", format_span(target))
         }
+    }
+
+    /// Explains why less than the configured length is kept when the memory limit is in the way.
+    pub fn memory_limit_notice(&self) -> Option<MemoryLimitNotice> {
+        /// Room for scenes that need more data than what is buffered right now.
+        const HEADROOM: f32 = 1.15;
+        const STEP_MB: u32 = 256;
+
+        let tel = &self.telemetry;
+        if !self.is_buffering() || !self.config_loaded || !tel.memory_limited {
+            return None;
+        }
+        let limit = self.config.replay.max_memory_mb;
+        let highest = *MAX_MEMORY_MB_RANGE.end();
+        let needed =
+            tel.buffer_ram_mb * tel.target_secs as f32 / tel.buffered_secs.max(1.0) * HEADROOM;
+        let suggested = (needed as u32)
+            .max(limit.saturating_add(1))
+            .div_ceil(STEP_MB)
+            .saturating_mul(STEP_MB)
+            .min(highest);
+
+        Some(MemoryLimitNotice {
+            message: format!(
+                "The {limit} MB memory limit holds {} of {}.",
+                format_span(self.buffered_secs()),
+                format_span(tel.target_secs)
+            ),
+            suggested_mb: (limit < highest).then_some(suggested),
+        })
     }
 
     /// Whole seconds of recording currently held in memory, capped at the target length.
@@ -467,6 +499,15 @@ pub fn format_span(secs: u32) -> String {
         (mins, 0) => format!("{mins} min"),
         (mins, rest) => format!("{mins} min {rest} s"),
     }
+}
+
+/// Shown on the dashboard while the memory limit keeps the replay shorter than configured.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemoryLimitNotice {
+    /// Sentence naming the limit and how much replay fits.
+    pub message: String,
+    /// Limit in MB expected to fit the configured length, unless it is already at its maximum.
+    pub suggested_mb: Option<u32>,
 }
 
 /// Formats a millisecond duration as `MM:SS` or `HH:MM:SS` when at least one hour long.

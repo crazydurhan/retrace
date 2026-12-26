@@ -999,6 +999,18 @@ impl RetraceApp {
         cx.notify();
     }
 
+    pub(crate) fn set_memory_limit(&mut self, max_memory_mb: u32, cx: &mut Context<Self>) {
+        if !self.state.can_edit_quick_settings() {
+            return;
+        }
+        let mut updated = self.state.config.clone();
+        updated.replay.max_memory_mb = max_memory_mb;
+        if let Some(ipc) = &self.ipc {
+            ipc.send_request(IpcRequest::UpdateConfig(updated));
+        }
+        cx.notify();
+    }
+
     pub(crate) fn open_clips_folder(&mut self, cx: &mut Context<Self>) {
         if let Some(ipc) = &self.ipc {
             ipc.send_request(IpcRequest::OpenClipsFolder);

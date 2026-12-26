@@ -33,6 +33,12 @@ flowchart LR
 5. **Buffering:** Encoded packets are kept in a RAM ring buffer limited by both duration and memory use.
 6. **Saving:** The hotkey takes a snapshot of the buffer. A background task writes it to a temporary file, then renames it when the clip is complete.
 
+## Recovery
+
+If the encoder keeps rejecting frames for a second, or produces nothing for five, the engine rebuilds the capture and encoding pipeline. Compatible recording already in memory is kept. The status stays at "Recovering" until new video arrives, and the user is alerted when several attempts in a row fail.
+
+Both processes write daily log files to `%AppData%\Retrace\logs`.
+
 ## Workspace
 
 | Crate | Responsibility |

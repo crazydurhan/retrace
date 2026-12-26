@@ -19,7 +19,6 @@ retrace-ipc = { path = "../retrace-ipc" }
 retrace-media = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "signal", "sync", "time"] }
 tracing = { workspace = true }
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [target.'cfg(windows)'.dependencies]
 retrace-audio-win = { path = "../retrace-audio-win" }
@@ -45,3 +44,4 @@ winresource = "0.1"
 
 [dev-dependencies]
 tempfile = { workspace = true }
+rusqlite = "0.44"

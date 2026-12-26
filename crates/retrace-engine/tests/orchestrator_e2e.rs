@@ -582,6 +582,33 @@ async fn save_replay_over_ipc_flushes_valid_mp4_registers_gallery_and_notifies()
     env.shutdown().await;
 }
 
+#[cfg(feature = "ffmpeg")]
+#[tokio::test]
+async fn gallery_failure_does_not_report_a_saved_clip_as_failed() {
+    let mut env = TestEngineHarness::start_with_mock_h264_aac_stream().await;
+    env.feed_seconds(3).await;
+    rusqlite::Connection::open(&env.gallery_db_path)
+        .and_then(|db| db.execute_batch("DROP TABLE clips"))
+        .expect("break the gallery index");
+
+    let resp = env
+        .client
+        .request(IpcRequest::SaveReplay {
+            duration_override_secs: Some(2),
+        })
+        .await
+        .unwrap();
+
+    let IpcResponse::ReplaySaved { path, .. } = resp else {
+        panic!("expected ReplaySaved, got {resp:?}")
+    };
+    assert!(path.exists());
+    assert!(env.notifier.error_notifications().is_empty());
+    assert_eq!(env.notifier.saved_notifications().len(), 1);
+
+    env.shutdown().await;
+}
+
 #[tokio::test]
 async fn hotkey_conflict_sets_telemetry_and_broadcasts_event() {
     let mut env = TestEngineHarness::start_with_hotkey_conflict("Alt+F10").await;

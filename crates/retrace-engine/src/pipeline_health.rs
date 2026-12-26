@@ -1,0 +1,185 @@
+//! Failure detection and retry policy for the capture/encode worker.
+//!
+//! Kept free of platform APIs so the rules that decide when recording has really stopped can be
+//! tested everywhere.
+
+use std::time::Duration;
+
+/// Detects an encoder that is still being fed frames but no longer produces video.
+///
+/// Counts frames rather than wall-clock time, so pauses in capture (UAC prompts, protected
+/// content, display changes) never look like an encoder failure.
+#[derive(Debug, Clone)]
+pub struct EncodeWatchdog {
+    fps: u32,
+    failed_frames: u32,
+    silent_frames: u32,
+}
+
+impl EncodeWatchdog {
+    /// Seconds of consecutive submission errors tolerated before the pipeline is rebuilt.
+    const MAX_FAILING_SECS: u32 = 1;
+    /// Seconds without output tolerated, well above any lookahead or B-frame delay.
+    const MAX_SILENT_SECS: u32 = 5;
+
+    /// Creates a watchdog for an encoder fed at `fps` frames per second.
+    pub fn new(fps: u32) -> Self {
+        Self {
+            fps: fps.max(1),
+            failed_frames: 0,
+            silent_frames: 0,
+        }
+    }
+
+    /// Records a submitted frame that produced at least one packet.
+    pub fn on_output(&mut self) {
+        self.failed_frames = 0;
+        self.silent_frames = 0;
+    }
+
+    /// Records an accepted frame that produced no packet. Returns `true` once the encoder has
+    /// been silent for too long.
+    pub fn on_silence(&mut self) -> bool {
+        self.failed_frames = 0;
+        self.silent_frames = self.silent_frames.saturating_add(1);
+        self.is_silent_too_long()
+    }
+
+    /// Records a frame the encoder rejected. Returns `true` once errors have persisted for too
+    /// long.
+    pub fn on_error(&mut self) -> bool {
+        self.failed_frames = self.failed_frames.saturating_add(1);
+        self.silent_frames = self.silent_frames.saturating_add(1);
+        self.failed_frames >= self.fps.saturating_mul(Self::MAX_FAILING_SECS)
+            || self.is_silent_too_long()
+    }
+
+    /// Returns `true` when the latest error is the first of its streak, so callers log it once
+    /// instead of once per frame.
+    pub fn is_first_error(&self) -> bool {
+        self.failed_frames == 1
+    }
+
+    fn is_silent_too_long(&self) -> bool {
+        self.silent_frames >= self.fps.saturating_mul(Self::MAX_SILENT_SECS)
+    }
+}
+
+/// What the worker should do after a pipeline session ended with an error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RebuildStep {
+    /// Delay before the next rebuild attempt.
+    pub backoff: Duration,
+    /// `true` exactly once per outage, when retries alone are not fixing it.
+    pub notify_user: bool,
+}
+
+/// Backoff and user alert policy across consecutive pipeline rebuilds.
+#[derive(Debug, Clone, Default)]
+pub struct RebuildPolicy {
+    consecutive_failures: u32,
+}
+
+impl RebuildPolicy {
+    const INITIAL_BACKOFF_MS: u64 = 150;
+    const MAX_BACKOFF_MS: u64 = 2_000;
+    const NOTIFY_AFTER_FAILURES: u32 = 3;
+
+    /// Seconds of video a session must record before its failure counts as a new outage. A
+    /// pipeline that keeps dying after a few frames is still the same one.
+    const HEALTHY_SECS: u32 = 5;
+
+    /// Registers a failed session that had recorded `packets` video packets at `fps`.
+    pub fn on_failure(&mut self, packets: u32, fps: u32) -> RebuildStep {
+        if packets >= fps.max(1).saturating_mul(Self::HEALTHY_SECS) {
+            self.consecutive_failures = 0;
+        }
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+
+        let doublings = (self.consecutive_failures - 1).min(8);
+        let backoff_ms = (Self::INITIAL_BACKOFF_MS << doublings).min(Self::MAX_BACKOFF_MS);
+        RebuildStep {
+            backoff: Duration::from_millis(backoff_ms),
+            notify_user: self.consecutive_failures == Self::NOTIFY_AFTER_FAILURES,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn persistent_encoder_errors_trip_after_one_second_of_frames() {
+        let mut dog = EncodeWatchdog::new(60);
+        for frame in 1..60 {
+            assert!(!dog.on_error(), "tripped early at frame {frame}");
+        }
+        assert!(dog.on_error());
+    }
+
+    #[test]
+    fn only_the_first_error_of_a_streak_is_reported() {
+        let mut dog = EncodeWatchdog::new(60);
+        dog.on_error();
+        assert!(dog.is_first_error());
+        dog.on_error();
+        assert!(!dog.is_first_error());
+        dog.on_output();
+        dog.on_error();
+        assert!(dog.is_first_error());
+    }
+
+    #[test]
+    fn occasional_errors_between_good_frames_never_trip() {
+        let mut dog = EncodeWatchdog::new(60);
+        for _ in 0..1_000 {
+            assert!(!dog.on_error());
+            dog.on_output();
+        }
+    }
+
+    #[test]
+    fn lookahead_delay_is_tolerated_but_lasting_silence_trips() {
+        let mut dog = EncodeWatchdog::new(15);
+        for _ in 0..40 {
+            assert!(!dog.on_silence());
+        }
+        dog.on_output();
+        for _ in 0..74 {
+            assert!(!dog.on_silence());
+        }
+        assert!(dog.on_silence());
+    }
+
+    #[test]
+    fn errors_mixed_with_silence_still_trip() {
+        let mut dog = EncodeWatchdog::new(60);
+        let tripped = (0..300).any(|n| {
+            if n % 2 == 0 {
+                dog.on_error()
+            } else {
+                dog.on_silence()
+            }
+        });
+        assert!(tripped);
+    }
+
+    #[test]
+    fn rebuilds_back_off_and_alert_once_per_outage() {
+        let mut policy = RebuildPolicy::default();
+        let steps: Vec<RebuildStep> = (0..7).map(|n| policy.on_failure(n * 10, 60)).collect();
+        let backoffs: Vec<u128> = steps.iter().map(|s| s.backoff.as_millis()).collect();
+        assert_eq!(backoffs, [150, 300, 600, 1_200, 2_000, 2_000, 2_000]);
+        let alerts: Vec<bool> = steps.iter().map(|s| s.notify_user).collect();
+        assert_eq!(alerts, [false, false, true, false, false, false, false]);
+
+        // A session that recorded for a while ends the outage: retries are quick again, and a new
+        // lasting failure alerts again.
+        let first = policy.on_failure(300, 60);
+        assert_eq!(first.backoff, Duration::from_millis(150));
+        assert!(!first.notify_user);
+        assert!(!policy.on_failure(0, 60).notify_user);
+        assert!(policy.on_failure(0, 60).notify_user);
+    }
+}

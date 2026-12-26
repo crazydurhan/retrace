@@ -192,6 +192,9 @@ pub struct EngineTelemetry {
     pub target_secs: u32,
     /// Current compressed ring buffer memory footprint in MiB.
     pub buffer_ram_mb: f32,
+    /// Whether the memory limit, not the target duration, decides how much replay is kept.
+    #[serde(default)]
+    pub memory_limited: bool,
     /// Total dropped video frames since the current buffering session started.
     pub dropped_frames: u64,
     /// Active audio track mode (`SingleMix` or `MultiTrack`).
@@ -215,6 +218,7 @@ impl Default for EngineTelemetry {
             buffered_secs: 0.0,
             target_secs: 0,
             buffer_ram_mb: 0.0,
+            memory_limited: false,
             dropped_frames: 0,
             audio_mode: AudioMode::SingleMix,
             hotkey_conflict: None,
