@@ -53,7 +53,7 @@ pub fn process_name_matches(exe_name: &str, target: &str) -> bool {
 /// Selects the root process ID for `target` from a slice of `(pid, parent_pid, exe_name)`
 /// snapshot tuples.
 ///
-/// Multi-process applications (such as Electron/Chromium/Discord/browsers) spawn multiple
+/// Multi-process applications (such as Electron/Chromium/browsers) spawn multiple
 /// processes sharing the same executable name. Passing a child PID to
 /// `PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE` or
 /// `PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE` would miss sibling renderer/audio
@@ -150,7 +150,7 @@ mod win_impl {
         }
     }
 
-    /// Resolves a target process executable name (e.g. `"Discord.exe"` or `"Spotify"`) to its
+    /// Resolves a target process executable name (e.g. `"VoiceApp.exe"` or `"MusicApp"`) to its
     /// root Windows PID using `CreateToolhelp32Snapshot` / `Process32FirstW` / `Process32NextW`.
     ///
     /// Performs case-insensitive `.exe` matching and returns `Ok(None)` when no matching

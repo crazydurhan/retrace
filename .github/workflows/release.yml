@@ -4,16 +4,16 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.1.0)"
+        description: "Release tag (e.g. v0.1.1)"
         required: true
-        default: "v0.1.0"
+        default: "v0.1.1"
       run_id:
-        description: "CI workflow run ID containing Retrace-Setup-0.1.0-x64 artifact"
+        description: "CI workflow run ID containing Retrace-Setup-0.1.1-x64 artifact"
         required: true
       artifact_name:
         description: "Artifact name to publish"
         required: true
-        default: "Retrace-Setup-0.1.0-x64"
+        default: "Retrace-Setup-0.1.1-x64"
 
 permissions:
   contents: write

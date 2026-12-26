@@ -812,7 +812,40 @@ mod win_impl {
             let _ = UnregisterClassW(PCWSTR(class_name.as_ptr()), Some(hinstance));
         }
     }
+
+    const TEMP_PROBE_HOTKEY_ID: i32 = 0x5E77;
+
+    /// Safely probes whether a hotkey chord can be registered with Windows `RegisterHotKey`
+    /// without installing hooks, injecting DLLs, or inspecting other processes.
+    pub fn probe_hotkey_availability(chord_str: &str) -> (bool, Option<String>) {
+        let chord = match parse_hotkey_chord(chord_str) {
+            Ok(c) => c,
+            Err(err) => return (false, Some(err.to_string())),
+        };
+        let mods = to_win32_modifiers(chord.modifiers) | MOD_NOREPEAT;
+        match unsafe { RegisterHotKey(None, TEMP_PROBE_HOTKEY_ID, mods, chord.vk_code) } {
+            Ok(()) => {
+                unsafe {
+                    let _ = UnregisterHotKey(None, TEMP_PROBE_HOTKEY_ID);
+                }
+                (true, None)
+            }
+            Err(err) => {
+                let last_err = unsafe { GetLastError() };
+                let is_conflict = last_err == ERROR_HOTKEY_ALREADY_REGISTERED
+                    || err.code() == ERROR_HOTKEY_ALREADY_REGISTERED.to_hresult();
+                if is_conflict {
+                    (
+                        false,
+                        Some("Bu kısayol başka bir uygulama tarafından kullanılıyor.".to_string()),
+                    )
+                } else {
+                    (false, Some(format!("Kısayol kontrol edilemedi: {err}")))
+                }
+            }
+        }
+    }
 }
 
 #[cfg(windows)]
-pub use win_impl::GlobalHotkeyService;
+pub use win_impl::{GlobalHotkeyService, probe_hotkey_availability};

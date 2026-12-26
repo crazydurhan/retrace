@@ -1,5 +1,5 @@
 //! WASAPI multi-source audio capture, Windows 10 Build 20348+ Process Loopback gate,
-//! OBS-style 6-track stereo audio mixer with bounded QPC drift compensation, and
+//! 6-track stereo audio mixer with bounded QPC drift compensation, and
 //! Windows Media Foundation AAC-LC encoder for Retrace.
 //!
 //! ## Architecture

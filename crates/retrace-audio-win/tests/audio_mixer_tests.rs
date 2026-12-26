@@ -119,20 +119,20 @@ fn multi_track_six_track_matrix_emits_only_routed_tracks_and_metadata() {
         "Master".into(),
         "Game".into(),
         "Unused3".into(),
-        "Discord".into(),
+        "VoiceApp".into(),
         "Unused5".into(),
         "MicOnly".into(),
     ];
     cfg.sources = vec![
         AudioSourceConfig::DesktopLoopback {
             device_id: None,
-            exclude_process_name: Some("Spotify.exe".into()),
+            exclude_process_name: Some("MusicApp.exe".into()),
             gain_db: 0.0,
             muted: false,
             tracks: [true, true, false, false, false, false],
         },
         AudioSourceConfig::AppProcessInclude {
-            process_name: "Discord.exe".into(),
+            process_name: "VoiceApp.exe".into(),
             gain_db: 0.0,
             muted: false,
             tracks: [true, false, false, true, false, false],
@@ -161,7 +161,7 @@ fn multi_track_six_track_matrix_emits_only_routed_tracks_and_metadata() {
     assert_eq!(meta[1].track_index, 1);
     assert_eq!(meta[1].name, "Game");
     assert_eq!(meta[2].track_index, 3);
-    assert_eq!(meta[2].name, "Discord");
+    assert_eq!(meta[2].name, "VoiceApp");
     assert_eq!(meta[3].track_index, 5);
     assert_eq!(meta[3].name, "MicOnly");
 
@@ -406,28 +406,28 @@ fn drift_compensator_bounds_ratio_within_half_percent_and_resamples_seamlessly()
 #[test]
 fn process_name_matching_and_root_tree_pid_selection() {
     assert_eq!(
-        normalize_process_name("  C:\\Apps\\Discord.EXE "),
-        "discord.exe"
+        normalize_process_name("  C:\\Apps\\VoiceApp.EXE "),
+        "voiceapp.exe"
     );
-    assert_eq!(normalize_process_name("Spotify"), "spotify.exe");
-    assert!(process_name_matches("Discord.exe", "discord"));
+    assert_eq!(normalize_process_name("MusicApp"), "musicapp.exe");
+    assert!(process_name_matches("VoiceApp.exe", "voiceapp"));
     assert!(process_name_matches(
         "VALORANT-Win64-Shipping.exe",
         "valorant-win64-shipping.exe"
     ));
     assert!(!process_name_matches("chrome.exe", "firefox.exe"));
 
-    // Multi-process app tree: root Discord.exe (PID 2000, parent explorer 500)
+    // Multi-process app tree: root VoiceApp.exe (PID 2000, parent explorer 500)
     // spawns audio/renderer children (PID 2100 & 2200, parent 2000).
     let entries = vec![
         (500, 4, "explorer.exe".to_string()),
-        (2200, 2000, "Discord.exe".to_string()),
-        (2100, 2000, "Discord.exe".to_string()),
-        (2000, 500, "Discord.exe".to_string()),
-        (3000, 500, "Spotify.exe".to_string()),
+        (2200, 2000, "VoiceApp.exe".to_string()),
+        (2100, 2000, "VoiceApp.exe".to_string()),
+        (2000, 500, "VoiceApp.exe".to_string()),
+        (3000, 500, "MusicApp.exe".to_string()),
     ];
-    assert_eq!(select_root_process_id(&entries, "discord.exe"), Some(2000));
-    assert_eq!(select_root_process_id(&entries, "SPOTIFY"), Some(3000));
+    assert_eq!(select_root_process_id(&entries, "voiceapp.exe"), Some(2000));
+    assert_eq!(select_root_process_id(&entries, "MUSICAPP"), Some(3000));
     assert_eq!(select_root_process_id(&entries, "obs64.exe"), None);
 }
 
@@ -517,14 +517,14 @@ fn validate_audio_capture_config_enforces_single_excluded_desktop_loopback() {
         sources: vec![
             AudioSourceConfig::DesktopLoopback {
                 device_id: None,
-                exclude_process_name: Some("Spotify.exe".into()),
+                exclude_process_name: Some("MusicApp.exe".into()),
                 gain_db: 0.0,
                 muted: false,
                 tracks: [true, false, false, false, false, false],
             },
             AudioSourceConfig::DesktopLoopback {
                 device_id: None,
-                exclude_process_name: Some("Discord.exe".into()),
+                exclude_process_name: Some("VoiceApp.exe".into()),
                 gain_db: 0.0,
                 muted: false,
                 tracks: [false, true, false, false, false, false],
@@ -748,7 +748,7 @@ fn short_wasapi_loopback_silence_gaps_never_bias_drift_compensator() {
     let mut drift = DriftCompensator::new(MIXER_SAMPLE_RATE);
     let mut now_us: i64 = 1_000_000;
 
-    // Simulate intermittent Discord / game audio: short 100 ms bursts separated by 80..240 ms
+    // Simulate intermittent voice chat / game audio: short 100 ms bursts separated by 80..240 ms
     // WASAPI loopback silence gaps (where WASAPI delivers zero packets).
     let silence_gaps_us = [80_000_i64, 120_000, 180_000, 240_000, 95_000, 210_000];
     for &gap_us in &silence_gaps_us {

@@ -25,7 +25,7 @@ use smallvec::smallvec;
 /// shorter than `500 ms`.
 pub const MIN_TRIM_WINDOW_MS: u64 = 500;
 
-/// Default target bitrate in kbps for Discord-compatible stereo AAC-LC audio downmix exports.
+/// Default target bitrate in kbps for single-track stereo AAC-LC audio downmix exports.
 pub const DEFAULT_DOWNMIX_BITRATE_KBPS: u32 = 192;
 
 /// Maximum preview frame width uploaded to GPUI's texture atlas.
@@ -122,13 +122,13 @@ pub struct TrimRangeState {
     pub track_names: Vec<String>,
     /// Per-track inclusion toggles controlling both live preview audio and trim export.
     pub enabled_tracks: Vec<bool>,
-    /// Whether to downmix selected tracks into a single stereo AAC stream (Discord compatibility).
+    /// Whether to downmix selected tracks into a single stereo AAC stream for easy sharing.
     pub downmix_to_stereo: bool,
 }
 
 impl TrimRangeState {
     /// Creates default trim state spanning the full clip with all tracks enabled and stereo
-    /// Discord-ready AAC downmix selected by default.
+    /// Share-ready single stereo AAC downmix selected by default.
     pub fn for_clip(duration_ms: u64, track_names: Vec<String>) -> Self {
         let enabled_tracks = vec![true; track_names.len()];
         Self {
@@ -1673,7 +1673,7 @@ fn normalize_win_path(path: &Path) -> String {
 }
 
 /// Copies `path` to the Windows clipboard as `CF_HDROP` so users can paste the video file directly
-/// into Discord, Slack, or File Explorer.
+/// into chat apps or File Explorer.
 pub fn copy_file_to_clipboard(path: &Path) -> Result<(), RetraceError> {
     if !path.exists() {
         return Err(RetraceError::InvalidArgument(format!(

@@ -104,7 +104,7 @@ fn generate_ffmpeg_fixture_mp4(
             let title = match idx {
                 0 => "Oyun",
                 1 => "Mikrofon",
-                _ => "Discord",
+                _ => "VoiceApp",
             };
             cmd.args([&format!("-metadata:s:a:{idx}"), &format!("title={title}")]);
         }
@@ -663,7 +663,7 @@ fn trimmer_lossless_copy_and_discord_stereo_downmix_produce_valid_clips() {
         1
     );
 
-    // 3. Downmix both tracks into single stereo AAC-LC (Discord sharing mode)
+    // 3. Downmix both tracks into single stereo AAC-LC (single-track sharing mode)
     let mix = dir.path().join("discord_mix.mp4");
     let mix_res = LosslessTrimmer::trim_clip(
         &src,

@@ -649,6 +649,32 @@ mod win_main {
             tracing::info!(muted = now_muted, "toggled microphone mute state");
             Ok(now_muted)
         }
+
+        fn check_hotkey_availability(&self, hotkey: &str) -> (bool, Option<String>) {
+            let Ok(candidate) = retrace_engine::hotkey::parse_hotkey_chord(hotkey) else {
+                return (false, Some("Geçersiz kısayol kombinasyonu.".to_string()));
+            };
+            let current_cfg = self
+                .shared_config
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .hotkeys
+                .clone();
+            let own_bindings = [
+                Some(current_cfg.save_replay.as_str()),
+                current_cfg.toggle_buffer.as_deref(),
+                current_cfg.toggle_mic_mute.as_deref(),
+            ];
+            for bound in own_bindings.into_iter().flatten() {
+                if let Ok(existing) = retrace_engine::hotkey::parse_hotkey_chord(bound)
+                    && existing.modifiers == candidate.modifiers
+                    && existing.vk_code == candidate.vk_code
+                {
+                    return (true, None);
+                }
+            }
+            retrace_engine::hotkey::probe_hotkey_availability(hotkey)
+        }
     }
 
     enum WinCaptureInner {

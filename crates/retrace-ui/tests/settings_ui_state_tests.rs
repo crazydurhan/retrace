@@ -18,12 +18,13 @@ fn settings_editor_gates_process_loopback_and_blocks_invalid_config() {
 }
 
 #[test]
-fn section_labels_match_obs_turkish_spec() {
+fn section_labels_match_retrace_turkish_spec() {
     let labels: Vec<&str> = SettingsSection::ALL.iter().map(|s| s.label()).collect();
     assert_eq!(
         labels,
         vec![
             "Genel",
+            "Görünüm",
             "Video",
             "Kodlayıcı",
             "Ses",
@@ -110,13 +111,13 @@ fn process_loopback_include_and_exclude_are_strictly_os_gated() {
     assert_eq!(tooltip, PROCESS_LOOPBACK_MIN_OS_TOOLTIP);
 
     let err_inc = old_win10
-        .add_app_process_include("Discord.exe".to_string())
+        .add_app_process_include("VoiceApp.exe".to_string())
         .unwrap_err();
     assert!(err_inc.contains("20348"));
     assert_eq!(old_win10.draft.audio.sources.len(), 2);
 
     let err_exc = old_win10
-        .set_desktop_exclude_process(Some("Spotify.exe".to_string()))
+        .set_desktop_exclude_process(Some("MusicApp.exe".to_string()))
         .unwrap_err();
     assert!(err_exc.contains("20348"));
     assert!(!old_win10.dirty);
@@ -128,24 +129,24 @@ fn process_loopback_include_and_exclude_are_strictly_os_gated() {
 
     assert!(win11.add_app_process_include("   ".to_string()).is_err());
     win11
-        .add_app_process_include("Discord.exe".to_string())
+        .add_app_process_include("VoiceApp.exe".to_string())
         .expect("Win11 should allow adding process loopback source");
     assert!(win11.dirty);
     assert_eq!(win11.draft.audio.sources.len(), 3);
     assert!(
         win11
-            .add_app_process_include("discord.exe".to_string())
+            .add_app_process_include("voiceapp.exe".to_string())
             .is_err()
     );
 
     win11
-        .set_desktop_exclude_process(Some("Spotify.exe".to_string()))
+        .set_desktop_exclude_process(Some("MusicApp.exe".to_string()))
         .expect("Win11 should allow excluding 1 process tree");
     match &win11.draft.audio.sources[0] {
         AudioSourceConfig::DesktopLoopback {
             exclude_process_name,
             ..
-        } => assert_eq!(exclude_process_name.as_deref(), Some("Spotify.exe")),
+        } => assert_eq!(exclude_process_name.as_deref(), Some("MusicApp.exe")),
         other => panic!("expected DesktopLoopback at index 0, got {other:?}"),
     }
 
@@ -176,7 +177,7 @@ fn desktop_exclude_can_be_cleared_on_old_os_for_imported_configs() {
         ..
     } = &mut cfg.audio.sources[0]
     {
-        *exclude_process_name = Some("Spotify.exe".to_string());
+        *exclude_process_name = Some("MusicApp.exe".to_string());
     }
     let mut editor = SettingsEditorState::new(cfg, false);
     assert!(
@@ -449,4 +450,97 @@ fn validation_reports_multiple_section_errors_and_exact_field_boundaries() {
         editor.section_error_count(SettingsSection::Notifications),
         1
     );
+}
+
+#[test]
+fn format_keystroke_chord_handles_modifiers_cancel_clear_and_validation() {
+    use retrace_ui::settings::{HotkeyCaptureOutcome, format_keystroke_chord};
+
+    // Bare modifier keys keep listening.
+    for mod_key in ["control", "alt", "shift", "platform", "super", "capslock"] {
+        assert_eq!(
+            format_keystroke_chord(mod_key, true, false, false, false),
+            HotkeyCaptureOutcome::IgnoreModifierOnly
+        );
+    }
+
+    // Bare Escape cancels; modified Escape binds.
+    assert_eq!(
+        format_keystroke_chord("escape", false, false, false, false),
+        HotkeyCaptureOutcome::Cancel
+    );
+    assert_eq!(
+        format_keystroke_chord("escape", true, false, false, false),
+        HotkeyCaptureOutcome::Captured("Ctrl+Escape".to_string())
+    );
+
+    // Bare Backspace/Delete clears; modified binds.
+    assert_eq!(
+        format_keystroke_chord("backspace", false, false, false, false),
+        HotkeyCaptureOutcome::Clear
+    );
+    assert_eq!(
+        format_keystroke_chord("delete", false, false, false, false),
+        HotkeyCaptureOutcome::Clear
+    );
+
+    // Canonical modifier sorting (Ctrl+Alt+Shift+Win) and key capitalization.
+    assert_eq!(
+        format_keystroke_chord("r", true, true, false, false),
+        HotkeyCaptureOutcome::Captured("Ctrl+Alt+R".to_string())
+    );
+    assert_eq!(
+        format_keystroke_chord("f9", false, false, false, false),
+        HotkeyCaptureOutcome::Captured("F9".to_string())
+    );
+    assert_eq!(
+        format_keystroke_chord("s", true, false, true, false),
+        HotkeyCaptureOutcome::Captured("Ctrl+Shift+S".to_string())
+    );
+    assert_eq!(
+        format_keystroke_chord("printscreen", false, true, false, true),
+        HotkeyCaptureOutcome::Captured("Alt+Win+PrintScreen".to_string())
+    );
+    assert_eq!(
+        format_keystroke_chord("-", true, true, false, false),
+        HotkeyCaptureOutcome::Captured("Ctrl+Alt+Minus".to_string())
+    );
+
+    // Captured chord must always pass retrace-config validation.
+    let mut cfg = RetraceConfig::default();
+    if let HotkeyCaptureOutcome::Captured(chord) =
+        format_keystroke_chord("r", true, true, false, false)
+    {
+        cfg.hotkeys.save_replay = chord;
+    } else {
+        panic!("expected captured chord");
+    }
+    assert!(retrace_config::validate_config(&cfg).is_ok());
+
+    // Unsupported keys report Unrecognized.
+    assert!(matches!(
+        format_keystroke_chord("unknownkey99", false, false, false, false),
+        HotkeyCaptureOutcome::Unrecognized(_)
+    ));
+}
+
+#[test]
+fn theme_palette_adapts_to_ui_config_presets() {
+    use retrace_config::{AccentColor, CornerRadiusStyle, ThemePreset, UiConfig, UiDensity};
+    use retrace_ui::theme::ThemePalette;
+
+    let def = ThemePalette::from_ui_config(&UiConfig::default());
+    let oled = ThemePalette::from_ui_config(&UiConfig {
+        theme_preset: ThemePreset::MidnightOled,
+        accent_color: AccentColor::Emerald,
+        density: UiDensity::Compact,
+        corner_radius: CornerRadiusStyle::Rounded,
+        show_telemetry_badges: false,
+        show_recent_clips: false,
+    });
+
+    assert_ne!(def.bg_window, oled.bg_window);
+    assert_ne!(def.accent_brand, oled.accent_brand);
+    assert!(oled.space_scale < def.space_scale);
+    assert!(oled.radius_md > def.radius_md);
 }

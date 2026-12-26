@@ -82,6 +82,12 @@ pub trait EngineHardwareProvider: Send + Sync {
     fn toggle_mic_mute(&self) -> Result<bool, RetraceError> {
         Ok(false)
     }
+
+    /// Safely probes whether a global hotkey chord is available for registration without hooks
+    /// or process inspection. Returns `(available, optional_reason)`.
+    fn check_hotkey_availability(&self, _hotkey: &str) -> (bool, Option<String>) {
+        (true, None)
+    }
 }
 
 /// Lightweight default [`EngineHardwareProvider`] for headless Linux daemons and tests.
@@ -1037,6 +1043,30 @@ async fn dispatch_request(state: &Arc<EngineState>, request: IpcRequest) -> IpcR
                 Err(err) => IpcResponse::error(
                     "OPEN_FOLDER_FAILED",
                     format!("open_clips_folder worker failed: {err}"),
+                ),
+            }
+        }
+        IpcRequest::CheckHotkeyAvailability { hotkey } => {
+            if let Err(err) = crate::hotkey::parse_hotkey_chord(&hotkey) {
+                return IpcResponse::HotkeyAvailability {
+                    hotkey,
+                    available: false,
+                    reason: Some(err.to_string()),
+                };
+            }
+            let hw = Arc::clone(&state.hardware);
+            let probe_key = hotkey.clone();
+            match tokio::task::spawn_blocking(move || hw.check_hotkey_availability(&probe_key))
+                .await
+            {
+                Ok((available, reason)) => IpcResponse::HotkeyAvailability {
+                    hotkey,
+                    available,
+                    reason,
+                },
+                Err(err) => IpcResponse::error(
+                    "HOTKEY_PROBE_FAILED",
+                    format!("hotkey availability check failed: {err}"),
                 ),
             }
         }

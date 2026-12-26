@@ -9,11 +9,11 @@ This document tracks the release milestones for **Retrace**, separating V1 found
 - **Zero-FPS-Loss Single-Monitor Capture:** DXGI `DuplicateOutput1` (SDR BGRA8 & HDR scRGB FP16) + Windows Graphics Capture (WGC) fallback, automatic HLSL HDR→SDR tone-mapping (`DISPLAYCONFIG_GET_SDR_WHITE_LEVEL`), D3D11 `VideoProcessor` NV12 scaling, Optimus/hybrid-GPU cross-adapter bridging, and continuous supervisor recovery across DRM/HDCP, Alt+Tab, UAC, and display mode changes.
 - **Universal 3-Vendor GPU Encoding + Native NVIDIA NVENC:**
   - Universal **Windows Media Foundation Hardware MFT (HMFT)** baseline supporting NVIDIA, AMD, and Intel GPUs out of the box (zero-copy D3D11 via `IMFDXGIDeviceManager`).
-  - **Native NVIDIA NVENC (`nvEncodeAPI64.dll`, D3D11 zero-copy)** supporting H.264, HEVC, and AV1 with OBS-grade knobs (P1–P7 presets, tuning, multipass, lookahead, spatial/temporal AQ, B-frames, CQP/VBR/CBR), validated on RTX 5060 Laptop (Blackwell / Optimus).
+  - **Native NVIDIA NVENC (`nvEncodeAPI64.dll`, D3D11 zero-copy)** supporting H.264, HEVC, and AV1 with full hardware tuning knobs (P1–P7 presets, tuning, multipass, lookahead, spatial/temporal AQ, B-frames, CQP/VBR/CBR), validated on RTX 5060 Laptop (Blackwell / Optimus).
   - Clean `VideoEncoder` trait boundaries and stub modules (`AmfStubEncoder`, `OneVplStubEncoder`) ready for V1.1 activation.
-- **Flexible WASAPI Audio:** Default single mixed stereo AAC-LC track (System + Mic) plus OBS-style Multi-Track mode (up to 6 tracks, unlimited `PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE` app sources, and up to 1 `PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE` desktop exclusion on Windows 10 21H2+ Build 20348+).
+- **Flexible WASAPI Audio:** Default single mixed stereo AAC-LC track (System + Mic) plus Retrace Multi-Track mode (up to 6 tracks, unlimited `PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE` app sources, and up to 1 `PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE` desktop exclusion on Windows 10 21H2+ Build 20348+).
 - **Zero-Idle-SSD-Wear RAM Ring Buffer & Crash-Safe Muxing:** GOP-aligned dual-limit (duration + RAM cap) ring buffer with `O(1)` `Arc` snapshots, crash-safe LGPL FFmpeg Fragmented MP4 / MKV writer with atomic temp-file rename.
-- **On-Demand GPUI App (`retrace-ui.exe`) & Headless Tray Engine (`retrace-engine.exe`):** 0% UI GPU usage during gameplay, Clip Gallery with SQLite index, D3D11VA hardware player, multi-track live audio toggles, and instant lossless GOP-aligned trimmer (keep tracks separate or Discord stereo downmix).
+- **On-Demand GPUI App (`retrace-ui.exe`) & Headless Tray Engine (`retrace-engine.exe`):** 0% UI GPU usage during gameplay, Clip Gallery with SQLite index, D3D11VA hardware player, multi-track live audio toggles, and instant lossless GOP-aligned trimmer (keep tracks separate or share-ready stereo downmix).
 - **Per-User Windows Installer:** Non-admin (Medium Integrity, no UAC) Inno Setup package with LGPL-2.1+ FFmpeg dynamic libraries.
 
 ---
@@ -24,12 +24,12 @@ The following items are **mandatory** V1.1 deliverables deferred from V1 strictl
 
 ### 1. Native AMD AMF Hardware Encoder (`amfrt64.dll`)
 - **Trait / Backend:** Implement `retrace_core::VideoEncoder` under `EncoderBackendKind::AmfNative` in `crates/retrace-encode-win/src/amf.rs`, replacing the V1 `AmfStubEncoder` (`RetraceError::DeferredToV1_1`).
-- **Capabilities:** Direct D3D11 zero-copy surface submission for H.264, HEVC, and AV1 with OBS-grade AMD knobs (Quality / Balanced / Speed presets, Pre-Analysis, VBAQ, High Motion Quality Boost, CQP/VBR/CBR, B-frames).
+- **Capabilities:** Direct D3D11 zero-copy surface submission for H.264, HEVC, and AV1 with full AMD tuning knobs (Quality / Balanced / Speed presets, Pre-Analysis, VBAQ, High Motion Quality Boost, CQP/VBR/CBR, B-frames).
 - **Validation:** Live hardware verification on AMD Radeon RDNA2/RDNA3/RDNA4 GPUs. *(AMD GPUs continue to work in V1 via Media Foundation HMFT.)*
 
 ### 2. Native Intel oneVPL / Quick Sync Video Hardware Encoder (`libvpl`)
 - **Trait / Backend:** Implement `retrace_core::VideoEncoder` under `EncoderBackendKind::OneVplNative` in `crates/retrace-encode-win/src/onevpl.rs`, replacing the V1 `OneVplStubEncoder` (`RetraceError::DeferredToV1_1`).
-- **Capabilities:** Direct D3D11 zero-copy surface submission for H.264, HEVC, and AV1 with OBS-grade Intel QSV knobs (Target Usage TU1–TU7, ICQ / LA_ICQ / VBR / CBR / CQP, Low-Power/VDENC mode, Lookahead, B-frames).
+- **Capabilities:** Direct D3D11 zero-copy surface submission for H.264, HEVC, and AV1 with full Intel QSV tuning knobs (Target Usage TU1–TU7, ICQ / LA_ICQ / VBR / CBR / CQP, Low-Power/VDENC mode, Lookahead, B-frames).
 - **Validation:** Live hardware verification on Intel Arc dGPU and Core Ultra iGPU hardware. *(Intel GPUs continue to work in V1 via Media Foundation HMFT.)*
 
 ### 3. Optional Elevated Admin Task Scheduler Mode + Named Pipe DACL + UI De-Elevation
@@ -37,7 +37,7 @@ The following items are **mandatory** V1.1 deliverables deferred from V1 strictl
 - **Design:**
   - Opt-in "Elevated Hotkey Compatibility Mode" installed via a Windows Task Scheduler logon task (no recurring UAC prompt at boot).
   - Explicit **Named Pipe DACL** on `\\.\pipe\retrace-ipc` granting the signed-in user's Medium-integrity `retrace-ui.exe` safe IPC access to the High-integrity `retrace-engine.exe` without exposing cross-user privileges.
-  - **UI De-Elevation:** When the elevated tray engine spawns `retrace-ui.exe`, de-elevate it via the Explorer shell token so `retrace-ui.exe` stays Medium Integrity and preserves Windows Explorer / Discord drag-and-drop.
+  - **UI De-Elevation:** When the elevated tray engine spawns `retrace-ui.exe`, de-elevate it via the Explorer shell token so `retrace-ui.exe` stays Medium Integrity and preserves Windows Explorer and app drag-and-drop.
 
 ---
 

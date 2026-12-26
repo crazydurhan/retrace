@@ -295,7 +295,7 @@ fn hardware_line_audio_mode_chips_and_fill_ratio() {
     multi_tel.buffered_secs = 90.0;
     multi_tel.target_secs = 60;
     st.apply_event(EngineEvent::TelemetryTick(multi_tel));
-    assert_eq!(st.audio_mode_label(), "Çok Kanallı (OBS)");
+    assert_eq!(st.audio_mode_label(), "Çok Kanallı (6 Kanal)");
     assert!((st.buffer_fill_ratio() - 1.0).abs() < f32::EPSILON);
 
     let mut nan_tel = sample_rtx5060_telemetry(false, None);
