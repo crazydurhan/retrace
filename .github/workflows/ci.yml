@@ -118,9 +118,15 @@ jobs:
           }
 
       - name: Build release workspace (MSVC)
+        env:
+          RUSTFLAGS: "-C link-arg=/STACK:16777216"
+          RUST_MIN_STACK: "16777216"
         run: cargo build --release --workspace
 
       - name: Run workspace unit/integration tests
+        env:
+          RUSTFLAGS: "-C link-arg=/STACK:16777216"
+          RUST_MIN_STACK: "16777216"
         run: cargo test --workspace --no-fail-fast
 
       - name: Audit LGPL FFmpeg DLLs and package Inno Setup installer
