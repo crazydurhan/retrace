@@ -120,7 +120,7 @@ impl RetraceApp {
                 match *request {
                     IpcRequest::SaveReplay { .. } => self.state.save_in_flight = false,
                     IpcRequest::StartBuffer | IpcRequest::StopBuffer => {
-                        self.state.buffer_toggle_in_flight = false;
+                        self.state.finish_buffer_toggle();
                     }
                     _ => {}
                 }
@@ -137,7 +137,7 @@ impl RetraceApp {
                     self.state.last_error_banner = None;
                 }
                 IpcRequest::StartBuffer | IpcRequest::StopBuffer => {
-                    self.state.buffer_toggle_in_flight = false;
+                    self.state.finish_buffer_toggle();
                     self.state.last_error_banner = None;
                 }
                 _ => {}
@@ -158,7 +158,7 @@ impl RetraceApp {
                 match request {
                     IpcRequest::SaveReplay { .. } => self.state.save_in_flight = false,
                     IpcRequest::StartBuffer | IpcRequest::StopBuffer => {
-                        self.state.buffer_toggle_in_flight = false;
+                        self.state.finish_buffer_toggle();
                     }
                     _ => {}
                 }
@@ -205,26 +205,30 @@ impl RetraceApp {
     }
 
     pub(crate) fn toggle_buffer(&mut self, cx: &mut Context<Self>) {
-        if self.state.buffer_toggle_in_flight {
+        if !self.state.connection_status.is_connected() || self.state.buffer_toggle_in_flight {
             return;
         }
-        let req = match self.state.telemetry.state {
+        let (req, target) = match self.state.telemetry.state {
             retrace_core::ReplayState::Buffering | retrace_core::ReplayState::Recovering => {
-                IpcRequest::StopBuffer
+                (IpcRequest::StopBuffer, retrace_core::ReplayState::Stopped)
             }
-            retrace_core::ReplayState::Stopped | retrace_core::ReplayState::Error => {
-                IpcRequest::StartBuffer
-            }
+            retrace_core::ReplayState::Stopped | retrace_core::ReplayState::Error => (
+                IpcRequest::StartBuffer,
+                retrace_core::ReplayState::Buffering,
+            ),
         };
         if let Some(ipc) = &self.ipc
             && ipc.send_request(req)
         {
-            self.state.buffer_toggle_in_flight = true;
+            self.state.begin_buffer_toggle(target);
             cx.notify();
         }
     }
 
     pub(crate) fn set_quick_duration(&mut self, secs: u32, cx: &mut Context<Self>) {
+        if !self.state.can_edit_quick_settings() {
+            return;
+        }
         let mut updated = self.state.config.clone();
         updated.replay.duration_secs = secs;
         if let Some(ipc) = &self.ipc {
@@ -439,6 +443,14 @@ impl Render for RetraceApp {
             .bg(theme::hex(theme::BG_WINDOW))
             .text_color(theme::hex(theme::TEXT_PRIMARY))
             .child(self.render_top_nav(cx))
-            .child(div().flex().flex_col().flex_1().min_h_0().child(content))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .child(content),
+            )
     }
 }

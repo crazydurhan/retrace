@@ -2,6 +2,7 @@
 
 use gpui_kit::component::Disableable;
 use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::{
     Context, InteractiveElement, IntoElement, ObjectFit, ParentElement, Rgba,
     StatefulInteractiveElement, Styled, StyledImage, div, img, px,
@@ -18,6 +19,7 @@ pub fn render_dashboard(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl 
     let state = &app.state;
 
     div()
+        .id("dashboard-scroll")
         .flex()
         .flex_col()
         .flex_1()
@@ -25,6 +27,7 @@ pub fn render_dashboard(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl 
         .w_full()
         .gap(px(theme::SPACE_LG))
         .p(px(theme::SPACE_XL))
+        .overflow_y_scrollbar()
         .children(render_banners(state, cx))
         .child(render_status_hero(state, cx))
         .child(render_telemetry_strip(state))
@@ -174,12 +177,17 @@ fn status_colors(state: ReplayState) -> (Rgba, Rgba, Rgba) {
 }
 
 fn render_status_hero(state: &UiAppState, cx: &mut Context<RetraceApp>) -> impl IntoElement {
-    let (dot_color, pill_bg, pill_border) = status_colors(state.telemetry.state);
     let connected = state.connection_status.is_connected();
-    let is_active_or_recovering = matches!(
-        state.telemetry.state,
-        ReplayState::Buffering | ReplayState::Recovering
-    );
+    let (dot_color, pill_bg, pill_border) = if connected {
+        status_colors(state.telemetry.state)
+    } else {
+        status_colors(ReplayState::Stopped)
+    };
+    let is_active_or_recovering = connected
+        && matches!(
+            state.telemetry.state,
+            ReplayState::Buffering | ReplayState::Recovering
+        );
 
     let sub_text = if !connected {
         format!(
@@ -286,7 +294,11 @@ fn render_status_hero(state: &UiAppState, cx: &mut Context<RetraceApp>) -> impl 
 }
 
 fn render_telemetry_strip(state: &UiAppState) -> impl IntoElement {
-    let (bar_color, _, _) = status_colors(state.telemetry.state);
+    let (bar_color, _, _) = if state.connection_status.is_connected() {
+        status_colors(state.telemetry.state)
+    } else {
+        status_colors(ReplayState::Stopped)
+    };
     let fill_ratio = state.buffer_fill_ratio();
 
     let mut chips = vec![
@@ -386,12 +398,19 @@ fn metric_pill(label: String, fg: Rgba, bg: Rgba, border: Rgba) -> impl IntoElem
 fn render_quick_settings(state: &UiAppState, cx: &mut Context<RetraceApp>) -> impl IntoElement {
     let active_duration = state.config.replay.duration_secs;
     let connected = state.connection_status.is_connected();
+    let editable = state.can_edit_quick_settings();
 
     let duration_chips = UiAppState::quick_duration_chips()
         .iter()
         .map(|&(secs, label)| {
-            let selected = active_duration == secs;
-            let (bg, border, fg) = if selected {
+            let selected = state.config_loaded && active_duration == secs;
+            let (bg, border, fg) = if !editable {
+                (
+                    theme::hex(theme::BG_ELEVATED),
+                    theme::hex(theme::BORDER_SUBTLE),
+                    theme::hex(theme::TEXT_MUTED),
+                )
+            } else if selected {
                 (
                     theme::hexa(theme::ACCENT_BRAND_BG),
                     theme::hexa(theme::ACCENT_BRAND_BORDER),
@@ -420,7 +439,7 @@ fn render_quick_settings(state: &UiAppState, cx: &mut Context<RetraceApp>) -> im
                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                 .text_color(fg);
 
-            if selected {
+            if selected && editable {
                 chip = chip.child(
                     div()
                         .w(px(6.0))
@@ -430,7 +449,7 @@ fn render_quick_settings(state: &UiAppState, cx: &mut Context<RetraceApp>) -> im
                 );
             }
 
-            if connected {
+            if editable {
                 chip = chip
                     .cursor_pointer()
                     .hover(|s| s.border_color(theme::hex(theme::BORDER_STRONG)))

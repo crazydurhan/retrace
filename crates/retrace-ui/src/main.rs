@@ -32,13 +32,20 @@ fn init_tracing() {
 mod singleton {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
+    use std::path::PathBuf;
 
-    use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE};
-    use windows::Win32::System::Threading::CreateMutexW;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow,
+    use windows::Win32::Foundation::{
+        CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM,
     };
-    use windows::core::PCWSTR;
+    use windows::Win32::System::Threading::{
+        CreateMutexW, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+        QueryFullProcessImageNameW,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+        IsWindowVisible, SW_RESTORE, SetForegroundWindow, ShowWindow,
+    };
+    use windows::core::{BOOL, PCWSTR, PWSTR};
 
     use super::WINDOW_TITLE;
 
@@ -50,7 +57,7 @@ mod singleton {
         /// Attempts to acquire the per-session UI singleton mutex.
         ///
         /// If another `retrace-ui.exe` instance already owns it, attempts to restore and focus
-        /// the existing window and returns `None`.
+        /// the existing window belonging to this executable and returns `None`.
         pub fn try_acquire_or_focus() -> Option<Self> {
             let wide_name: Vec<u16> = OsStr::new(UI_SINGLETON_MUTEX)
                 .encode_wide()
@@ -85,16 +92,103 @@ mod singleton {
         }
     }
 
+    struct SearchState {
+        current_pid: u32,
+        expected_exe: String,
+        found: Option<HWND>,
+    }
+
+    fn normalize_win_path(path: &str) -> String {
+        path.strip_prefix(r"\\?\").unwrap_or(path).to_string()
+    }
+
+    fn current_exe_normalized() -> Option<String> {
+        let exe: PathBuf = std::env::current_exe().ok()?;
+        let s = exe.to_str()?;
+        Some(normalize_win_path(s))
+    }
+
+    unsafe fn window_title_matches(hwnd: HWND, expected: &str) -> bool {
+        let len = unsafe { GetWindowTextLengthW(hwnd) };
+        if len <= 0 {
+            return false;
+        }
+        let mut buf = vec![0u16; len as usize + 1];
+        let copied = unsafe { GetWindowTextW(hwnd, &mut buf) };
+        if copied <= 0 {
+            return false;
+        }
+        String::from_utf16_lossy(&buf[..copied as usize]) == expected
+    }
+
+    unsafe fn process_matches_exe(pid: u32, expected_exe: &str) -> bool {
+        let Ok(proc_handle) =
+            (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) })
+        else {
+            return false;
+        };
+
+        let mut buf = vec![0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = unsafe {
+            QueryFullProcessImageNameW(
+                proc_handle,
+                PROCESS_NAME_WIN32,
+                PWSTR(buf.as_mut_ptr()),
+                &mut len,
+            )
+            .is_ok()
+        };
+        unsafe {
+            let _ = CloseHandle(proc_handle);
+        }
+
+        if !ok || len == 0 {
+            return false;
+        }
+        let image_path = String::from_utf16_lossy(&buf[..len as usize]);
+        normalize_win_path(&image_path).eq_ignore_ascii_case(expected_exe)
+    }
+
+    unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let state = unsafe { &mut *(lparam.0 as *mut SearchState) };
+        if unsafe { !IsWindowVisible(hwnd).as_bool() } {
+            return BOOL(1);
+        }
+
+        let mut pid = 0u32;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        }
+        if pid == 0 || pid == state.current_pid {
+            return BOOL(1);
+        }
+
+        if unsafe {
+            window_title_matches(hwnd, WINDOW_TITLE)
+                && process_matches_exe(pid, &state.expected_exe)
+        } {
+            state.found = Some(hwnd);
+            return BOOL(0);
+        }
+
+        BOOL(1)
+    }
+
     fn focus_existing_window() {
-        let wide_title: Vec<u16> = OsStr::new(WINDOW_TITLE)
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
+        let Some(expected_exe) = current_exe_normalized() else {
+            return;
+        };
+
+        let mut state = SearchState {
+            current_pid: std::process::id(),
+            expected_exe,
+            found: None,
+        };
 
         unsafe {
-            if let Ok(hwnd) = FindWindowW(None, PCWSTR(wide_title.as_ptr()))
-                && !hwnd.is_invalid()
-            {
+            let _ = EnumWindows(Some(enum_windows_proc), LPARAM(&raw mut state as isize));
+            if let Some(hwnd) = state.found {
                 if IsIconic(hwnd).as_bool() {
                     let _ = ShowWindow(hwnd, SW_RESTORE);
                 }
