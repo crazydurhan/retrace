@@ -837,10 +837,10 @@ mod win_impl {
                 if is_conflict {
                     (
                         false,
-                        Some("Bu kısayol başka bir uygulama tarafından kullanılıyor.".to_string()),
+                        Some("This hotkey is already used by another application.".to_string()),
                     )
                 } else {
-                    (false, Some(format!("Kısayol kontrol edilemedi: {err}")))
+                    (false, Some(format!("Could not check the hotkey: {err}")))
                 }
             }
         }

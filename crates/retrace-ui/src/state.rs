@@ -15,17 +15,17 @@ pub const MAX_RECENT_CLIPS: usize = 4;
 
 /// Preset replay buffer durations offered as quick-select chips on the dashboard.
 const QUICK_DURATION_CHIPS: &[(u32, &str)] =
-    &[(30, "30 sn"), (60, "60 sn"), (120, "2 dk"), (300, "5 dk")];
+    &[(30, "30 s"), (60, "60 s"), (120, "2 min"), (300, "5 min")];
 
 /// Top-level navigation tabs in the Retrace desktop window.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AppTab {
-    /// Control Center (`Kontrol`): status, live telemetry, quick settings, recent clips.
+    /// Control Center: status, live telemetry, quick settings, recent clips.
     #[default]
     Dashboard,
     /// Clip Gallery, D3D11VA Player, and lossless trimmer (`Klipler`).
     Clips,
-    /// Simple & Advanced settings panel (`Ayarlar`).
+    /// Simple & Advanced settings panel.
     Settings,
 }
 
@@ -34,9 +34,9 @@ impl AppTab {
     #[inline]
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Dashboard => "Kontrol",
-            Self::Clips => "Klipler",
-            Self::Settings => "Ayarlar",
+            Self::Dashboard => "Dashboard",
+            Self::Clips => "Clips",
+            Self::Settings => "Settings",
         }
     }
 }
@@ -65,10 +65,10 @@ impl ConnectionStatus {
     /// Returns a concise Turkish status label for the top bar indicator.
     pub fn label(&self) -> &str {
         match self {
-            Self::Disconnected => "Bağlantı Yok",
-            Self::Connecting => "Bağlanıyor…",
-            Self::Connected => "Bağlı",
-            Self::Error(_) => "Bağlantı Hatası",
+            Self::Disconnected => "Disconnected",
+            Self::Connecting => "Connecting…",
+            Self::Connected => "Connected",
+            Self::Error(_) => "Connection Error",
         }
     }
 }
@@ -156,13 +156,13 @@ impl UiAppState {
                 let label = if app_name.trim().is_empty() {
                     path.file_stem()
                         .and_then(|s| s.to_str())
-                        .unwrap_or("Klip")
+                        .unwrap_or("Clip")
                         .to_string()
                 } else {
                     app_name.trim().to_string()
                 };
                 self.last_saved_clip_notice = Some(format!(
-                    "✓ {label} kaydedildi • {} • {}",
+                    "✓ {label} saved • {} • {}",
                     format_duration_ms(duration_ms),
                     format_bytes(size_bytes)
                 ));
@@ -179,8 +179,9 @@ impl UiAppState {
             } => {
                 let req = short_backend_label(requested);
                 let act = short_backend_label(active);
-                self.encoder_fallback =
-                    Some(format!("Kodlayıcı yedeğe geçti: {req} → {act} ({reason})"));
+                self.encoder_fallback = Some(format!(
+                    "Encoder switched to fallback: {req} → {act} ({reason})"
+                ));
             }
             EngineEvent::RecoveryStateChanged { state, detail } => {
                 self.telemetry.state = state;
@@ -300,13 +301,13 @@ impl UiAppState {
     #[inline]
     pub fn status_headline(&self) -> &'static str {
         if !self.connection_status.is_connected() {
-            return "BAĞLANTI BEKLENİYOR";
+            return "WAITING FOR CONNECTION";
         }
         match self.telemetry.state {
-            ReplayState::Buffering => "REPLAY TAMPONU AKTİF",
-            ReplayState::Recovering => "TOPARLANIYOR",
-            ReplayState::Error => "HATA",
-            ReplayState::Stopped => "TAMPON DURDURULDU",
+            ReplayState::Buffering => "REPLAY BUFFER ACTIVE",
+            ReplayState::Recovering => "RECOVERING",
+            ReplayState::Error => "ERROR",
+            ReplayState::Stopped => "BUFFER STOPPED",
         }
     }
 
@@ -316,12 +317,12 @@ impl UiAppState {
         self.config.hotkeys.save_replay.as_str()
     }
 
-    /// Formats the RAM ring buffer fill summary (e.g. `"60/60 sn (134 MB RAM)"`).
+    /// Formats the RAM ring buffer fill summary (e.g. `"60/60 s (134 MB RAM)"`).
     pub fn formatted_buffer_summary(&self) -> String {
         let buffered = rounded_non_negative_u64(self.telemetry.buffered_secs);
         let ram_mb = rounded_non_negative_u64(self.telemetry.buffer_ram_mb);
         format!(
-            "{buffered}/{} sn ({ram_mb} MB RAM)",
+            "{buffered}/{} s ({ram_mb} MB RAM)",
             self.telemetry.target_secs
         )
     }
@@ -342,17 +343,17 @@ impl UiAppState {
             }
             (Some(gpu), None, Some(codec)) => format!("GPU: {gpu} ({codec})"),
             (Some(gpu), None, None) => format!("GPU: {gpu}"),
-            (None, _, _) => "GPU: Bekleniyor".to_string(),
+            (None, _, _) => "GPU: Waiting".to_string(),
         };
 
         if self.telemetry.width > 0 && self.telemetry.height > 0 && self.telemetry.fps > 0 {
             let res = format_resolution(self.telemetry.width, self.telemetry.height);
             format!(
-                "{gpu_segment} • {res} {} FPS • Tampon: {summary}",
+                "{gpu_segment} • {res} {} FPS • Buffer: {summary}",
                 self.telemetry.fps
             )
         } else {
-            format!("{gpu_segment} • Tampon: {summary}")
+            format!("{gpu_segment} • Buffer: {summary}")
         }
     }
 
@@ -374,16 +375,16 @@ impl UiAppState {
     #[inline]
     pub fn audio_mode_label(&self) -> &'static str {
         match self.telemetry.audio_mode {
-            AudioMode::SingleMix => "Tek Kanal",
-            AudioMode::MultiTrack => "Çok Kanallı (6 Kanal)",
+            AudioMode::SingleMix => "Single Track",
+            AudioMode::MultiTrack => "Multi-Track (6 Tracks)",
         }
     }
 
     /// Returns a concise display label for the currently configured capture monitor.
     pub fn active_monitor_label(&self) -> String {
         match &self.config.video.capture_target {
-            CaptureTarget::PrimaryMonitor => "Monitör 1".to_string(),
-            CaptureTarget::MonitorId(id) if id.trim().is_empty() => "Monitör 1".to_string(),
+            CaptureTarget::PrimaryMonitor => "Monitor 1".to_string(),
+            CaptureTarget::MonitorId(id) if id.trim().is_empty() => "Monitor 1".to_string(),
             CaptureTarget::MonitorId(id) => id.clone(),
         }
     }

@@ -23,14 +23,14 @@ fn section_labels_match_retrace_turkish_spec() {
     assert_eq!(
         labels,
         vec![
-            "Genel",
-            "Görünüm",
+            "General",
+            "Appearance",
             "Video",
-            "Kodlayıcı",
-            "Ses",
-            "Tekrar Tamponu",
-            "Kısayollar",
-            "Bildirimler",
+            "Encoder",
+            "Audio",
+            "Replay Buffer",
+            "Hotkeys",
+            "Notifications",
         ]
     );
 }
@@ -195,14 +195,14 @@ fn desktop_exclude_can_be_cleared_on_old_os_for_imported_configs() {
 fn encoder_backend_labels_show_v1_1_roadmap_for_amd_and_intel() {
     assert_eq!(
         SettingsEditorState::encoder_backend_label(EncoderBackendKind::AmfNative, GpuVendor::Amd),
-        "AMD AMF — V1.1'de geliyor (HMFT aktif)"
+        "AMD AMF — coming in V1.1 (HMFT active)"
     );
     assert_eq!(
         SettingsEditorState::encoder_backend_label(
             EncoderBackendKind::OneVplNative,
             GpuVendor::Intel
         ),
-        "Intel oneVPL — V1.1'de geliyor (HMFT aktif)"
+        "Intel oneVPL — coming in V1.1 (HMFT active)"
     );
     assert_eq!(
         SettingsEditorState::encoder_backend_label(
@@ -298,13 +298,13 @@ fn hardware_inventory_filters_devices_backends_and_codecs() {
         vec![
             AudioDeviceInfo {
                 id: "out-1".to_string(),
-                name: "Hoparlör".to_string(),
+                name: "Speakers".to_string(),
                 is_input: false,
                 is_default: true,
             },
             AudioDeviceInfo {
                 id: "in-1".to_string(),
-                name: "Mikrofon".to_string(),
+                name: "Microphone".to_string(),
                 is_input: true,
                 is_default: true,
             },
