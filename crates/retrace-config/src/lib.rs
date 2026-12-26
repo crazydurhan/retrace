@@ -1,16 +1,16 @@
-//! OBS-grade configuration schema, validation, and atomic TOML persistence for Retrace.
+//! Retrace configuration schema, validation, and atomic TOML persistence.
 
 pub mod schema;
 pub mod store;
 pub mod validate;
 
 pub use schema::{
-    AmfOptions, AmfQualityPreset, AmfUsage, AudioConfig, AudioMode, AudioSourceConfig,
-    CURRENT_CONFIG_VERSION, EncoderConfig, GeneralConfig, HmftOptions, HotkeyConfig,
-    MAX_AUDIO_TRACKS, NotificationConfig, NotificationCorner, NvencMultipass, NvencOptions,
-    NvencPreset, NvencTuning, OneVplOptions, OneVplRateControl, OneVplTargetUsage, ReplayConfig,
-    RetraceConfig, ScaleFilter, SettingsMode, VideoConfig, VideoProfile, default_config_path,
-    default_output_dir,
+    AccentColor, AmfOptions, AmfQualityPreset, AmfUsage, AudioConfig, AudioMode, AudioSourceConfig,
+    CURRENT_CONFIG_VERSION, CornerRadiusStyle, EncoderConfig, GeneralConfig, HmftOptions,
+    HotkeyConfig, MAX_AUDIO_TRACKS, NotificationConfig, NotificationCorner, NvencMultipass,
+    NvencOptions, NvencPreset, NvencTuning, OneVplOptions, OneVplRateControl, OneVplTargetUsage,
+    ReplayConfig, RetraceConfig, ScaleFilter, SettingsMode, ThemePreset, UiConfig, UiDensity,
+    VideoConfig, VideoProfile, default_config_path, default_output_dir,
 };
 pub use store::{ConfigError, ConfigLoadStatus, ConfigStore};
 pub use validate::{

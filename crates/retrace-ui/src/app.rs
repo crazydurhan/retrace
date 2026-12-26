@@ -1,6 +1,7 @@
 //! Root GPUI application view (`RetraceApp`), top navigation bar, gallery/player orchestration,
 //! and IPC polling loop.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -8,8 +9,9 @@ use std::time::Duration;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::{
-    AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render,
-    RenderImage, StatefulInteractiveElement, Styled, Subscription, Task, Window, div, px,
+    AppContext, Context, Entity, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent,
+    ParentElement, Render, RenderImage, StatefulInteractiveElement, Styled, Subscription, Task,
+    Window, div, px,
 };
 use retrace_gallery::ClipRecord;
 use retrace_ipc::{IpcRequest, IpcResponse};
@@ -19,7 +21,10 @@ use retrace_ui::player::{
     copy_file_to_clipboard, decoded_frame_to_render_image, delete_clip_from_store,
     load_gallery_snapshot, reveal_in_file_manager, trim_and_register_clip,
 };
-use retrace_ui::settings::{HardwareInventory, SettingsEditorState};
+use retrace_ui::settings::{
+    HardwareInventory, HotkeyAvailabilityState, HotkeyCaptureOutcome, HotkeyCaptureSlot,
+    SettingsEditorState, SettingsSection, format_keystroke_chord,
+};
 use retrace_ui::state::{
     AppTab, ConnectionStatus, UiAppState, default_data_dir, format_bytes, format_duration_ms,
     load_recent_clips_from_store,
@@ -79,7 +84,7 @@ pub struct RetraceApp {
     /// When set, the next gallery reload automatically selects and loads this clip ID.
     pending_select_clip_id: Option<i64>,
 
-    // OBS-grade Settings Editor state and text inputs
+    // Settings Editor state, text inputs, and interactive hotkey capture
     pub(crate) settings: SettingsEditorState,
     pub(crate) settings_inputs_need_sync: bool,
     pub(crate) settings_clear_app_input_pending: bool,
@@ -92,12 +97,13 @@ pub struct RetraceApp {
     pub(crate) settings_cqp_input: Entity<InputState>,
     pub(crate) settings_bitrate_input: Entity<InputState>,
     pub(crate) settings_max_bitrate_input: Entity<InputState>,
-    pub(crate) settings_hotkey_save_input: Entity<InputState>,
-    pub(crate) settings_hotkey_toggle_buf_input: Entity<InputState>,
-    pub(crate) settings_hotkey_mic_mute_input: Entity<InputState>,
     pub(crate) settings_notif_duration_input: Entity<InputState>,
     pub(crate) settings_app_include_input: Entity<InputState>,
     pub(crate) settings_desktop_exclude_input: Entity<InputState>,
+    pub(crate) active_hotkey_capture: Option<HotkeyCaptureSlot>,
+    pub(crate) hotkey_focus_handle: FocusHandle,
+    pub(crate) hotkey_capture_error: Option<(HotkeyCaptureSlot, String)>,
+    pub(crate) hotkey_availability: HashMap<HotkeyCaptureSlot, (String, HotkeyAvailabilityState)>,
 }
 
 impl RetraceApp {
@@ -194,18 +200,13 @@ impl RetraceApp {
         let settings_bitrate_input = cx.new(|cx| InputState::new(window, cx).placeholder("20000"));
         let settings_max_bitrate_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Varsayılan"));
-        let settings_hotkey_save_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Alt+F10"));
-        let settings_hotkey_toggle_buf_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("İsteğe bağlı"));
-        let settings_hotkey_mic_mute_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("İsteğe bağlı"));
         let settings_notif_duration_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("2500"));
         let settings_app_include_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("ör. Discord.exe"));
+            cx.new(|cx| InputState::new(window, cx).placeholder("ör. Sohbet.exe"));
         let settings_desktop_exclude_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("ör. Spotify.exe"));
+            cx.new(|cx| InputState::new(window, cx).placeholder("ör. Muzik.exe"));
+        let hotkey_focus_handle = cx.focus_handle();
 
         let mut subscriptions = vec![search_sub, scrub_sub, vol_sub];
         subscriptions.push(subscribe_setting_change(
@@ -252,21 +253,6 @@ impl RetraceApp {
             cx,
             &settings_max_bitrate_input,
             |s, val| s.draft.encoder.max_bitrate_kbps = parse_optional_u32(&val),
-        ));
-        subscriptions.push(subscribe_setting_change(
-            cx,
-            &settings_hotkey_save_input,
-            |s, val| s.draft.hotkeys.save_replay = val,
-        ));
-        subscriptions.push(subscribe_setting_change(
-            cx,
-            &settings_hotkey_toggle_buf_input,
-            |s, val| s.draft.hotkeys.toggle_buffer = parse_optional_text(val),
-        ));
-        subscriptions.push(subscribe_setting_change(
-            cx,
-            &settings_hotkey_mic_mute_input,
-            |s, val| s.draft.hotkeys.toggle_mic_mute = parse_optional_text(val),
         ));
         subscriptions.push(subscribe_setting_change(
             cx,
@@ -322,12 +308,13 @@ impl RetraceApp {
             settings_cqp_input,
             settings_bitrate_input,
             settings_max_bitrate_input,
-            settings_hotkey_save_input,
-            settings_hotkey_toggle_buf_input,
-            settings_hotkey_mic_mute_input,
             settings_notif_duration_input,
             settings_app_include_input,
             settings_desktop_exclude_input,
+            active_hotkey_capture: None,
+            hotkey_focus_handle,
+            hotkey_capture_error: None,
+            hotkey_availability: HashMap::new(),
         };
 
         app.refresh_recent_clips(cx);
@@ -581,6 +568,25 @@ impl RetraceApp {
                     audio_devices,
                     process_loopback_supported,
                 ));
+            }
+            IpcResponse::HotkeyAvailability {
+                hotkey,
+                available,
+                reason,
+            } => {
+                let next_state = if available {
+                    HotkeyAvailabilityState::Available
+                } else {
+                    HotkeyAvailabilityState::Conflict(reason.unwrap_or_else(|| {
+                        "Bu kısayol başka bir uygulama tarafından kullanılıyor.".to_string()
+                    }))
+                };
+                for (slot, (candidate, state)) in self.hotkey_availability.iter_mut() {
+                    if candidate.eq_ignore_ascii_case(&hotkey) {
+                        *state = next_state.clone();
+                        let _ = slot;
+                    }
+                }
             }
             IpcResponse::Error { code, message } => {
                 match request {
@@ -850,7 +856,7 @@ impl RetraceApp {
                 self.clips_status_banner = Some((
                     false,
                     format!(
-                        "✓ '{}' panoya kopyalandı (Ctrl+V ile Discord'a yapıştırabilirsiniz).",
+                        "✓ '{}' panoya kopyalandı (Ctrl+V ile paylaşabilirsiniz).",
                         clip.file_name
                     ),
                 ));
@@ -1010,8 +1016,135 @@ impl RetraceApp {
 
     pub(crate) fn revert_settings(&mut self, cx: &mut Context<Self>) {
         self.settings.reset_draft();
+        self.active_hotkey_capture = None;
+        self.hotkey_capture_error = None;
+        self.hotkey_availability.clear();
         self.settings_inputs_need_sync = true;
+        theme::apply_ui_config(&self.settings.draft.ui);
         cx.notify();
+    }
+
+    pub(crate) fn open_hotkeys_and_capture(
+        &mut self,
+        slot: HotkeyCaptureSlot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_settings_tab(cx);
+        self.settings.section = SettingsSection::Hotkeys;
+        self.begin_hotkey_capture(slot, window, cx);
+    }
+
+    pub(crate) fn begin_hotkey_capture(
+        &mut self,
+        slot: HotkeyCaptureSlot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_hotkey_capture = Some(slot);
+        self.hotkey_capture_error = None;
+        window.focus(&self.hotkey_focus_handle, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_hotkey_capture(&mut self, cx: &mut Context<Self>) {
+        self.active_hotkey_capture = None;
+        self.hotkey_capture_error = None;
+        cx.notify();
+    }
+
+    pub(crate) fn apply_hotkey_chord(
+        &mut self,
+        slot: HotkeyCaptureSlot,
+        chord: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        match slot {
+            HotkeyCaptureSlot::SaveReplay => {
+                if let Some(c) = chord.clone() {
+                    self.settings.draft.hotkeys.save_replay = c;
+                }
+            }
+            HotkeyCaptureSlot::ToggleBuffer => {
+                self.settings.draft.hotkeys.toggle_buffer = chord.clone();
+            }
+            HotkeyCaptureSlot::ToggleMicMute => {
+                self.settings.draft.hotkeys.toggle_mic_mute = chord.clone();
+            }
+        }
+        self.active_hotkey_capture = None;
+        self.hotkey_capture_error = None;
+        self.settings.refresh_validation();
+        if let Some(c) = chord {
+            self.probe_hotkey_slot(slot, c, cx);
+        } else {
+            self.hotkey_availability.remove(&slot);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn probe_hotkey_slot(
+        &mut self,
+        slot: HotkeyCaptureSlot,
+        chord: String,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(ipc) = &self.ipc
+            && self.state.connection_status.is_connected()
+        {
+            self.hotkey_availability
+                .insert(slot, (chord.clone(), HotkeyAvailabilityState::Checking));
+            ipc.send_request(IpcRequest::CheckHotkeyAvailability { hotkey: chord });
+        } else {
+            self.hotkey_availability.remove(&slot);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn handle_hotkey_capture_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(slot) = self.active_hotkey_capture else {
+            return;
+        };
+        cx.stop_propagation();
+        let ks = &event.keystroke;
+        match format_keystroke_chord(
+            &ks.key,
+            ks.modifiers.control,
+            ks.modifiers.alt,
+            ks.modifiers.shift,
+            ks.modifiers.platform,
+        ) {
+            HotkeyCaptureOutcome::IgnoreModifierOnly => {}
+            HotkeyCaptureOutcome::Cancel => {
+                self.cancel_hotkey_capture(cx);
+            }
+            HotkeyCaptureOutcome::Clear => {
+                if slot.is_optional() {
+                    self.apply_hotkey_chord(slot, None, cx);
+                } else {
+                    self.hotkey_capture_error = Some((
+                        slot,
+                        "Klip Kaydet kısayolu boş bırakılamaz; farklı bir tuşa basın veya Esc ile iptal edin."
+                            .to_string(),
+                    ));
+                    cx.notify();
+                }
+            }
+            HotkeyCaptureOutcome::Captured(chord) => {
+                self.apply_hotkey_chord(slot, Some(chord), cx);
+            }
+            HotkeyCaptureOutcome::Unrecognized(raw) => {
+                self.hotkey_capture_error = Some((
+                    slot,
+                    format!("'{raw}' tuşu desteklenmiyor. Farklı bir tuş deneyin."),
+                ));
+                cx.notify();
+            }
+        }
     }
 
     pub(crate) fn apply_settings(&mut self, cx: &mut Context<Self>) {
@@ -1078,9 +1211,6 @@ impl RetraceApp {
             .encoder
             .max_bitrate_kbps
             .map_or_else(String::new, |v| v.to_string());
-        let hk_save = d.hotkeys.save_replay.clone();
-        let hk_toggle = d.hotkeys.toggle_buffer.clone().unwrap_or_default();
-        let hk_mic = d.hotkeys.toggle_mic_mute.clone().unwrap_or_default();
         let notif_dur = d.notifications.duration_ms.to_string();
         let exclude_proc = self
             .settings
@@ -1106,12 +1236,6 @@ impl RetraceApp {
             .update(cx, |i, cx| i.set_value(bitrate, window, cx));
         self.settings_max_bitrate_input
             .update(cx, |i, cx| i.set_value(max_bitrate, window, cx));
-        self.settings_hotkey_save_input
-            .update(cx, |i, cx| i.set_value(hk_save, window, cx));
-        self.settings_hotkey_toggle_buf_input
-            .update(cx, |i, cx| i.set_value(hk_toggle, window, cx));
-        self.settings_hotkey_mic_mute_input
-            .update(cx, |i, cx| i.set_value(hk_mic, window, cx));
         self.settings_notif_duration_input
             .update(cx, |i, cx| i.set_value(notif_dur, window, cx));
         self.settings_desktop_exclude_input
@@ -1132,23 +1256,19 @@ impl RetraceApp {
                 let active = self.state.active_tab == tab;
                 let (bg, border, fg) = if active {
                     (
-                        theme::hexa(theme::ACCENT_BRAND_BG),
-                        theme::hexa(theme::ACCENT_BRAND_BORDER),
-                        theme::hex(theme::TEXT_PRIMARY),
+                        theme::accent_brand_bg(),
+                        theme::accent_brand_border(),
+                        theme::text_primary(),
                     )
                 } else {
-                    (
-                        theme::hex(theme::BG_NAV),
-                        theme::hex(theme::BG_NAV),
-                        theme::hex(theme::TEXT_SECONDARY),
-                    )
+                    (theme::bg_nav(), theme::bg_nav(), theme::text_secondary())
                 };
 
                 div()
                     .id(("nav-tab", tab as usize))
-                    .px(px(theme::SPACE_LG))
+                    .px(px(theme::space_lg()))
                     .py(px(7.0))
-                    .rounded(px(theme::RADIUS_SM))
+                    .rounded(px(theme::radius_sm()))
                     .bg(bg)
                     .border_1()
                     .border_color(border)
@@ -1164,18 +1284,19 @@ impl RetraceApp {
                         if active {
                             s
                         } else {
-                            s.bg(theme::hex(theme::BG_ELEVATED))
-                                .text_color(theme::hex(theme::TEXT_PRIMARY))
+                            s.bg(theme::bg_elevated()).text_color(theme::text_primary())
                         }
                     })
                     .on_click(cx.listener(move |this, _, _, cx| match tab {
                         AppTab::Clips => {
+                            this.cancel_hotkey_capture(cx);
                             this.open_clips_tab(this.state.selected_clip_id, cx);
                         }
                         AppTab::Settings => {
                             this.open_settings_tab(cx);
                         }
                         AppTab::Dashboard => {
+                            this.cancel_hotkey_capture(cx);
                             if this.state.active_tab == AppTab::Clips {
                                 this.player.pause();
                             }
@@ -1193,15 +1314,15 @@ impl RetraceApp {
             .justify_between()
             .w_full()
             .h(px(56.0))
-            .px(px(theme::SPACE_XL))
-            .bg(theme::hex(theme::BG_NAV))
+            .px(px(theme::space_xl()))
+            .bg(theme::bg_nav())
             .border_b_1()
-            .border_color(theme::hex(theme::BORDER_SUBTLE))
+            .border_color(theme::border_subtle())
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(theme::SPACE_SM + 2.0))
+                    .gap(px(theme::space_sm() + 2.0))
                     .child(
                         div()
                             .flex()
@@ -1209,18 +1330,18 @@ impl RetraceApp {
                             .justify_center()
                             .w(px(28.0))
                             .h(px(28.0))
-                            .rounded(px(theme::RADIUS_SM))
-                            .bg(theme::hex(theme::ACCENT_BRAND))
+                            .rounded(px(theme::radius_sm()))
+                            .bg(theme::accent_brand())
                             .text_sm()
                             .font_weight(gpui_kit::FontWeight::BOLD)
-                            .text_color(theme::hex(theme::TEXT_PRIMARY))
+                            .text_color(theme::text_primary())
                             .child("R"),
                     )
                     .child(
                         div()
                             .text_base()
                             .font_weight(gpui_kit::FontWeight::BOLD)
-                            .text_color(theme::hex(theme::TEXT_PRIMARY))
+                            .text_color(theme::text_primary())
                             .child("Retrace"),
                     ),
             )
@@ -1228,7 +1349,7 @@ impl RetraceApp {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(theme::SPACE_SM))
+                    .gap(px(theme::space_sm()))
                     .children(tabs),
             )
             .child(
@@ -1236,12 +1357,12 @@ impl RetraceApp {
                     .flex()
                     .items_center()
                     .gap(px(6.0))
-                    .px(px(theme::SPACE_MD))
+                    .px(px(theme::space_md()))
                     .py(px(5.0))
                     .rounded(px(theme::RADIUS_PILL))
-                    .bg(theme::hex(theme::BG_CARD))
+                    .bg(theme::bg_card())
                     .border_1()
-                    .border_color(theme::hex(theme::BORDER_SUBTLE))
+                    .border_color(theme::border_subtle())
                     .child(
                         div()
                             .w(px(8.0))
@@ -1252,7 +1373,7 @@ impl RetraceApp {
                     .child(
                         div()
                             .text_xs()
-                            .text_color(theme::hex(theme::TEXT_SECONDARY))
+                            .text_color(theme::text_secondary())
                             .child(self.state.connection_status.label().to_string()),
                     ),
             )
@@ -1261,6 +1382,8 @@ impl RetraceApp {
 
 impl Render for RetraceApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        theme::apply_ui_config(&self.settings.draft.ui);
+
         for stale in self.pending_drop_images.drain(..) {
             let _ = window.drop_image(stale);
         }
@@ -1277,11 +1400,16 @@ impl Render for RetraceApp {
         };
 
         div()
+            .id("retrace-root")
+            .track_focus(&self.hotkey_focus_handle)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                this.handle_hotkey_capture_key_down(event, cx);
+            }))
             .flex()
             .flex_col()
             .size_full()
-            .bg(theme::hex(theme::BG_WINDOW))
-            .text_color(theme::hex(theme::TEXT_PRIMARY))
+            .bg(theme::bg_window())
+            .text_color(theme::text_primary())
             .child(self.render_top_nav(cx))
             .child(
                 div()
@@ -1317,14 +1445,5 @@ fn parse_optional_u32(raw: &str) -> Option<u32> {
     } else {
         // Invalid non-empty input maps to `Some(0)` so `validate_config` flags it clearly.
         Some(trimmed.parse::<u32>().unwrap_or(0))
-    }
-}
-
-fn parse_optional_text(raw: String) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_string())
     }
 }

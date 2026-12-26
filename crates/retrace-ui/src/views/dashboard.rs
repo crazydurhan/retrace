@@ -9,30 +9,38 @@ use gpui_kit::{
 };
 use retrace_core::ReplayState;
 use retrace_gallery::ClipRecord;
+use retrace_ui::settings::HotkeyCaptureSlot;
 use retrace_ui::state::{UiAppState, format_clip_subtitle};
 use retrace_ui::theme;
 
 use crate::app::RetraceApp;
 
-/// Renders the Control Center (`Kontrol`) dashboard matching design spec section 5.7.
+/// Renders the Control Center (`Kontrol`) dashboard.
 pub fn render_dashboard(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoElement {
     let state = &app.state;
+    let show_badges = app.settings.draft.ui.show_telemetry_badges;
+    let show_recent = app.settings.draft.ui.show_recent_clips;
 
-    div()
+    let mut root = div()
         .id("dashboard-scroll")
         .flex()
         .flex_col()
         .flex_1()
         .min_h_0()
         .w_full()
-        .gap(px(theme::SPACE_LG))
-        .p(px(theme::SPACE_XL))
+        .gap(px(theme::space_lg()))
+        .p(px(theme::space_xl()))
         .overflow_y_scrollbar()
         .children(render_banners(state, cx))
         .child(render_status_hero(state, cx))
-        .child(render_telemetry_strip(state))
-        .child(render_quick_settings(state, cx))
-        .child(render_recent_clips(state, cx))
+        .child(render_telemetry_strip(state, show_badges))
+        .child(render_quick_settings(state, cx));
+
+    if show_recent {
+        root = root.child(render_recent_clips(state, cx));
+    }
+
+    root
 }
 
 fn render_banners(state: &UiAppState, cx: &mut Context<RetraceApp>) -> Vec<gpui_kit::AnyElement> {
@@ -57,17 +65,39 @@ fn render_banners(state: &UiAppState, cx: &mut Context<RetraceApp>) -> Vec<gpui_
 
     if let Some(conflict) = state.hotkey_conflict_banner() {
         banners.push(
-            alert_banner(
-                "hotkey-conflict-banner",
-                theme::hex(theme::STATUS_RECOVERING),
-                theme::hexa(theme::STATUS_RECOVERING_BG),
-                theme::hexa(theme::STATUS_RECOVERING_BORDER),
-                format!(
-                    "⚠ Kısayol Çakışması ({conflict}) — NVIDIA App veya AMD ReLive gibi başka bir uygulama bu kısayolu tutuyor olabilir."
-                ),
-                None::<fn(&gpui_kit::ClickEvent, &mut gpui_kit::Window, &mut gpui_kit::App)>,
-            )
-            .into_any_element(),
+            div()
+                .id("hotkey-conflict-banner")
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(theme::space_md()))
+                .px(px(theme::space_lg()))
+                .py(px(theme::space_md()))
+                .rounded(px(theme::radius_md()))
+                .bg(theme::hexa(theme::STATUS_RECOVERING_BG))
+                .border_1()
+                .border_color(theme::hexa(theme::STATUS_RECOVERING_BORDER))
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(theme::hex(theme::STATUS_RECOVERING))
+                        .child(format!(
+                            "⚠ Kısayol Çakışması ({conflict}) — Bu tuş kombinasyonu şu anda başka bir uygulama tarafından kullanılıyor."
+                        )),
+                )
+                .child(
+                    Button::new("rebind-conflict-hotkey-btn")
+                        .label("Farklı Tuş Ata")
+                        .outline()
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_hotkeys_and_capture(
+                                HotkeyCaptureSlot::SaveReplay,
+                                window,
+                                cx,
+                            );
+                        })),
+                )
+                .into_any_element(),
         );
     }
 
@@ -123,10 +153,10 @@ fn alert_banner(
         .flex()
         .items_center()
         .justify_between()
-        .gap(px(theme::SPACE_MD))
-        .px(px(theme::SPACE_LG))
-        .py(px(theme::SPACE_SM + 2.0))
-        .rounded(px(theme::RADIUS_MD))
+        .gap(px(theme::space_md()))
+        .px(px(theme::space_lg()))
+        .py(px(theme::space_sm() + 2.0))
+        .rounded(px(theme::radius_md()))
         .bg(bg)
         .border_1()
         .border_color(border)
@@ -227,50 +257,54 @@ fn render_status_hero(state: &UiAppState, cx: &mut Context<RetraceApp>) -> impl 
         .flex()
         .items_center()
         .justify_between()
-        .gap(px(theme::SPACE_LG))
-        .p(px(theme::SPACE_XL))
-        .rounded(px(theme::RADIUS_LG))
-        .bg(theme::hex(theme::BG_CARD))
+        .gap(px(theme::space_lg()))
+        .p(px(theme::space_xl()))
+        .rounded(px(theme::radius_lg()))
+        .bg(theme::bg_card())
         .border_1()
-        .border_color(theme::hex(theme::BORDER_SUBTLE))
+        .border_color(theme::border_subtle())
         .child(
             div()
                 .flex()
                 .flex_col()
-                .gap(px(theme::SPACE_SM))
+                .gap(px(theme::space_sm()))
                 .min_w_0()
                 .child(
-                    div().flex().items_center().gap(px(theme::SPACE_MD)).child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(theme::SPACE_SM))
-                            .px(px(theme::SPACE_MD))
-                            .py(px(6.0))
-                            .rounded(px(theme::RADIUS_PILL))
-                            .bg(pill_bg)
-                            .border_1()
-                            .border_color(pill_border)
-                            .child(
-                                div()
-                                    .w(px(10.0))
-                                    .h(px(10.0))
-                                    .rounded(px(theme::RADIUS_PILL))
-                                    .bg(dot_color),
-                            )
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .text_color(dot_color)
-                                    .child(state.status_headline()),
-                            ),
-                    ),
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(theme::space_md()))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(theme::space_sm()))
+                                .px(px(theme::space_md()))
+                                .py(px(6.0))
+                                .rounded(px(theme::RADIUS_PILL))
+                                .bg(pill_bg)
+                                .border_1()
+                                .border_color(pill_border)
+                                .child(
+                                    div()
+                                        .w(px(10.0))
+                                        .h(px(10.0))
+                                        .rounded(px(theme::RADIUS_PILL))
+                                        .bg(dot_color),
+                                )
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .text_color(dot_color)
+                                        .child(state.status_headline()),
+                                ),
+                        ),
                 )
                 .child(
                     div()
                         .text_sm()
-                        .text_color(theme::hex(theme::TEXT_SECONDARY))
+                        .text_color(theme::text_secondary())
                         .child(sub_text),
                 ),
         )
@@ -278,7 +312,7 @@ fn render_status_hero(state: &UiAppState, cx: &mut Context<RetraceApp>) -> impl 
             div()
                 .flex()
                 .items_center()
-                .gap(px(theme::SPACE_SM))
+                .gap(px(theme::space_sm()))
                 .flex_shrink_0()
                 .child(
                     Button::new("save-replay-btn")
@@ -293,7 +327,7 @@ fn render_status_hero(state: &UiAppState, cx: &mut Context<RetraceApp>) -> impl 
         )
 }
 
-fn render_telemetry_strip(state: &UiAppState) -> impl IntoElement {
+fn render_telemetry_strip(state: &UiAppState, show_badges: bool) -> impl IntoElement {
     let (bar_color, _, _) = if state.connection_status.is_connected() {
         status_colors(state.telemetry.state)
     } else {
@@ -304,25 +338,25 @@ fn render_telemetry_strip(state: &UiAppState) -> impl IntoElement {
     let mut chips = vec![
         metric_pill(
             format!("Kayıp Kare: {}", state.telemetry.dropped_frames),
-            theme::hex(theme::TEXT_PRIMARY),
-            theme::hex(theme::BG_ELEVATED),
-            theme::hex(theme::BORDER_SUBTLE),
+            theme::text_primary(),
+            theme::bg_elevated(),
+            theme::border_subtle(),
         ),
         metric_pill(
             state.active_monitor_label(),
-            theme::hex(theme::TEXT_PRIMARY),
-            theme::hex(theme::BG_ELEVATED),
-            theme::hex(theme::BORDER_SUBTLE),
+            theme::text_primary(),
+            theme::bg_elevated(),
+            theme::border_subtle(),
         ),
         metric_pill(
             format!("Ses: {}", state.audio_mode_label()),
-            theme::hex(theme::TEXT_PRIMARY),
-            theme::hex(theme::BG_ELEVATED),
-            theme::hex(theme::BORDER_SUBTLE),
+            theme::text_primary(),
+            theme::bg_elevated(),
+            theme::border_subtle(),
         ),
     ];
 
-    if state.show_hdr_tonemap_badge() {
+    if show_badges && state.show_hdr_tonemap_badge() {
         chips.push(metric_pill(
             "HDR→SDR Aktif".to_string(),
             theme::hex(theme::BADGE_HDR),
@@ -331,7 +365,7 @@ fn render_telemetry_strip(state: &UiAppState) -> impl IntoElement {
         ));
     }
 
-    if state.show_optimus_bridge_badge() {
+    if show_badges && state.show_optimus_bridge_badge() {
         chips.push(metric_pill(
             "Optimus Köprüsü".to_string(),
             theme::hex(theme::BADGE_OPTIMUS),
@@ -343,17 +377,17 @@ fn render_telemetry_strip(state: &UiAppState) -> impl IntoElement {
     div()
         .flex()
         .flex_col()
-        .gap(px(theme::SPACE_MD))
-        .p(px(theme::SPACE_LG))
-        .rounded(px(theme::RADIUS_LG))
-        .bg(theme::hex(theme::BG_CARD))
+        .gap(px(theme::space_md()))
+        .p(px(theme::space_lg()))
+        .rounded(px(theme::radius_lg()))
+        .bg(theme::bg_card())
         .border_1()
-        .border_color(theme::hex(theme::BORDER_SUBTLE))
+        .border_color(theme::border_subtle())
         .child(
             div()
                 .text_sm()
                 .font_weight(gpui_kit::FontWeight::MEDIUM)
-                .text_color(theme::hex(theme::TEXT_PRIMARY))
+                .text_color(theme::text_primary())
                 .child(state.formatted_hardware_line()),
         )
         .child(
@@ -361,7 +395,7 @@ fn render_telemetry_strip(state: &UiAppState) -> impl IntoElement {
                 .w_full()
                 .h(px(5.0))
                 .rounded(px(theme::RADIUS_PILL))
-                .bg(theme::hex(theme::BG_ELEVATED))
+                .bg(theme::bg_elevated())
                 .overflow_hidden()
                 .child(
                     div()
@@ -376,14 +410,14 @@ fn render_telemetry_strip(state: &UiAppState) -> impl IntoElement {
                 .flex()
                 .flex_wrap()
                 .items_center()
-                .gap(px(theme::SPACE_SM))
+                .gap(px(theme::space_sm()))
                 .children(chips),
         )
 }
 
 fn metric_pill(label: String, fg: Rgba, bg: Rgba, border: Rgba) -> impl IntoElement {
     div()
-        .px(px(theme::SPACE_MD))
+        .px(px(theme::space_md()))
         .py(px(5.0))
         .rounded(px(theme::RADIUS_PILL))
         .bg(bg)
@@ -406,21 +440,21 @@ fn render_quick_settings(state: &UiAppState, cx: &mut Context<RetraceApp>) -> im
             let selected = state.config_loaded && active_duration == secs;
             let (bg, border, fg) = if !editable {
                 (
-                    theme::hex(theme::BG_ELEVATED),
-                    theme::hex(theme::BORDER_SUBTLE),
-                    theme::hex(theme::TEXT_MUTED),
+                    theme::bg_elevated(),
+                    theme::border_subtle(),
+                    theme::text_muted(),
                 )
             } else if selected {
                 (
-                    theme::hexa(theme::ACCENT_BRAND_BG),
-                    theme::hexa(theme::ACCENT_BRAND_BORDER),
-                    theme::hex(theme::TEXT_PRIMARY),
+                    theme::accent_brand_bg(),
+                    theme::accent_brand_border(),
+                    theme::text_primary(),
                 )
             } else {
                 (
-                    theme::hex(theme::BG_ELEVATED),
-                    theme::hex(theme::BORDER_SUBTLE),
-                    theme::hex(theme::TEXT_SECONDARY),
+                    theme::bg_elevated(),
+                    theme::border_subtle(),
+                    theme::text_secondary(),
                 )
             };
 
@@ -429,7 +463,7 @@ fn render_quick_settings(state: &UiAppState, cx: &mut Context<RetraceApp>) -> im
                 .flex()
                 .items_center()
                 .gap(px(6.0))
-                .px(px(theme::SPACE_MD))
+                .px(px(theme::space_md()))
                 .py(px(6.0))
                 .rounded(px(theme::RADIUS_PILL))
                 .bg(bg)
@@ -445,14 +479,14 @@ fn render_quick_settings(state: &UiAppState, cx: &mut Context<RetraceApp>) -> im
                         .w(px(6.0))
                         .h(px(6.0))
                         .rounded(px(theme::RADIUS_PILL))
-                        .bg(theme::hex(theme::ACCENT_BRAND)),
+                        .bg(theme::accent_brand()),
                 );
             }
 
             if editable {
                 chip = chip
                     .cursor_pointer()
-                    .hover(|s| s.border_color(theme::hex(theme::BORDER_STRONG)))
+                    .hover(|s| s.border_color(theme::border_strong()))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.set_quick_duration(secs, cx);
                     }));
@@ -467,30 +501,30 @@ fn render_quick_settings(state: &UiAppState, cx: &mut Context<RetraceApp>) -> im
         .items_center()
         .justify_between()
         .flex_wrap()
-        .gap(px(theme::SPACE_MD))
-        .p(px(theme::SPACE_LG))
-        .rounded(px(theme::RADIUS_LG))
-        .bg(theme::hex(theme::BG_CARD))
+        .gap(px(theme::space_md()))
+        .p(px(theme::space_lg()))
+        .rounded(px(theme::radius_lg()))
+        .bg(theme::bg_card())
         .border_1()
-        .border_color(theme::hex(theme::BORDER_SUBTLE))
+        .border_color(theme::border_subtle())
         .child(
             div()
                 .flex()
                 .items_center()
                 .flex_wrap()
-                .gap(px(theme::SPACE_SM))
+                .gap(px(theme::space_sm()))
                 .child(
                     div()
                         .text_sm()
                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                        .text_color(theme::hex(theme::TEXT_PRIMARY))
-                        .mr(px(theme::SPACE_SM))
+                        .text_color(theme::text_primary())
+                        .mr(px(theme::space_sm()))
                         .child("Hızlı Ayarlar"),
                 )
                 .child(
                     div()
                         .text_xs()
-                        .text_color(theme::hex(theme::TEXT_MUTED))
+                        .text_color(theme::text_muted())
                         .child("Süre:"),
                 )
                 .children(duration_chips),
@@ -499,18 +533,18 @@ fn render_quick_settings(state: &UiAppState, cx: &mut Context<RetraceApp>) -> im
             div()
                 .flex()
                 .items_center()
-                .gap(px(theme::SPACE_SM))
+                .gap(px(theme::space_sm()))
                 .child(
                     div()
                         .text_xs()
-                        .text_color(theme::hex(theme::TEXT_MUTED))
+                        .text_color(theme::text_muted())
                         .child("Kısayol:"),
                 )
                 .child(metric_pill(
                     state.save_hotkey().to_string(),
-                    theme::hex(theme::TEXT_PRIMARY),
-                    theme::hex(theme::BG_ELEVATED),
-                    theme::hex(theme::BORDER_STRONG),
+                    theme::text_primary(),
+                    theme::bg_elevated(),
+                    theme::border_strong(),
                 ))
                 .child(
                     Button::new("open-clips-folder-btn")
@@ -533,7 +567,7 @@ fn render_recent_clips(state: &UiAppState, cx: &mut Context<RetraceApp>) -> impl
             div()
                 .text_base()
                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                .text_color(theme::hex(theme::TEXT_PRIMARY))
+                .text_color(theme::text_primary())
                 .child("Son Klipler"),
         )
         .child(
@@ -551,24 +585,24 @@ fn render_recent_clips(state: &UiAppState, cx: &mut Context<RetraceApp>) -> impl
             .flex_col()
             .items_center()
             .justify_center()
-            .gap(px(theme::SPACE_SM))
+            .gap(px(theme::space_sm()))
             .py(px(36.0))
-            .px(px(theme::SPACE_XL))
-            .rounded(px(theme::RADIUS_LG))
-            .bg(theme::hex(theme::BG_CARD))
+            .px(px(theme::space_xl()))
+            .rounded(px(theme::radius_lg()))
+            .bg(theme::bg_card())
             .border_1()
-            .border_color(theme::hex(theme::BORDER_SUBTLE))
+            .border_color(theme::border_subtle())
             .child(
                 div()
                     .text_sm()
                     .font_weight(gpui_kit::FontWeight::MEDIUM)
-                    .text_color(theme::hex(theme::TEXT_SECONDARY))
+                    .text_color(theme::text_secondary())
                     .child("Henüz kaydedilmiş klip yok"),
             )
             .child(
                 div()
                     .text_xs()
-                    .text_color(theme::hex(theme::TEXT_MUTED))
+                    .text_color(theme::text_muted())
                     .child(format!(
                         "Anlık klip almak için {} tuşuna basın veya yukarıdaki 'ŞİMDİ KAYDET' düğmesini kullanın.",
                         state.save_hotkey()
@@ -584,7 +618,7 @@ fn render_recent_clips(state: &UiAppState, cx: &mut Context<RetraceApp>) -> impl
         div()
             .flex()
             .w_full()
-            .gap(px(theme::SPACE_MD))
+            .gap(px(theme::space_md()))
             .children(cards)
             .into_any_element()
     };
@@ -592,7 +626,7 @@ fn render_recent_clips(state: &UiAppState, cx: &mut Context<RetraceApp>) -> impl
     div()
         .flex()
         .flex_col()
-        .gap(px(theme::SPACE_MD))
+        .gap(px(theme::space_md()))
         .child(header)
         .child(body)
 }
@@ -612,10 +646,10 @@ fn render_clip_card(clip: &ClipRecord, cx: &mut Context<RetraceApp>) -> impl Int
             .justify_center()
             .w_full()
             .h_full()
-            .bg(theme::hex(theme::BG_THUMB_PLACEHOLDER))
+            .bg(theme::bg_thumb_placeholder())
             .text_xs()
             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-            .text_color(theme::hex(theme::TEXT_MUTED))
+            .text_color(theme::text_muted())
             .child("▶ ÖNİZLEME YOK")
             .into_any_element(),
     };
@@ -626,15 +660,15 @@ fn render_clip_card(clip: &ClipRecord, cx: &mut Context<RetraceApp>) -> impl Int
         .flex_col()
         .flex_1()
         .min_w_0()
-        .rounded(px(theme::RADIUS_LG))
-        .bg(theme::hex(theme::BG_CARD))
+        .rounded(px(theme::radius_lg()))
+        .bg(theme::bg_card())
         .border_1()
-        .border_color(theme::hex(theme::BORDER_SUBTLE))
+        .border_color(theme::border_subtle())
         .overflow_hidden()
         .cursor_pointer()
         .hover(|s| {
-            s.bg(theme::hex(theme::BG_CARD_HOVER))
-                .border_color(theme::hex(theme::BORDER_STRONG))
+            s.bg(theme::bg_card_hover())
+                .border_color(theme::border_strong())
         })
         .on_click(cx.listener(move |this, _, _, cx| {
             this.open_clips_tab(Some(clip_id), cx);
@@ -643,7 +677,7 @@ fn render_clip_card(clip: &ClipRecord, cx: &mut Context<RetraceApp>) -> impl Int
             div()
                 .w_full()
                 .h(px(118.0))
-                .bg(theme::hex(theme::BG_THUMB_PLACEHOLDER))
+                .bg(theme::bg_thumb_placeholder())
                 .overflow_hidden()
                 .child(thumb_element),
         )
@@ -652,19 +686,19 @@ fn render_clip_card(clip: &ClipRecord, cx: &mut Context<RetraceApp>) -> impl Int
                 .flex()
                 .flex_col()
                 .gap(px(2.0))
-                .p(px(theme::SPACE_MD))
+                .p(px(theme::space_md()))
                 .child(
                     div()
                         .text_sm()
                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                        .text_color(theme::hex(theme::TEXT_PRIMARY))
+                        .text_color(theme::text_primary())
                         .truncate()
                         .child(clip.app_name.clone()),
                 )
                 .child(
                     div()
                         .text_xs()
-                        .text_color(theme::hex(theme::TEXT_SECONDARY))
+                        .text_color(theme::text_secondary())
                         .truncate()
                         .child(subtitle),
                 ),

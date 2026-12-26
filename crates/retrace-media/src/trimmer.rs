@@ -1,5 +1,5 @@
 //! Keyframe-snapped lossless GOP trimmer with multi-track stream copy and optional
-//! Discord-ready stereo AAC-LC audio downmix.
+//! share-ready stereo AAC-LC audio downmix.
 
 use std::path::{Path, PathBuf};
 
@@ -15,7 +15,7 @@ pub enum AudioExportMode {
         track_indices: Vec<u8>,
     },
     /// Decode selected audio tracks, mix to 48 kHz stereo float32, and encode a single stereo
-    /// AAC-LC track via FFmpeg's built-in LGPL native `aac` encoder (ideal for Discord/web).
+    /// AAC-LC track via FFmpeg's built-in LGPL native `aac` encoder (ideal for web/sharing).
     DownmixStereoAac {
         /// Zero-based logical audio track indices to mix together.
         track_indices: Vec<u8>,

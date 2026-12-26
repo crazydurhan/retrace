@@ -239,7 +239,7 @@ if ($LASTEXITCODE -ne 0) {
     throw "ISCC.exe failed with exit code $LASTEXITCODE"
 }
 
-$SetupExe = Join-Path $ScriptDir "Output\Retrace-Setup-0.1.0-x64.exe"
+$SetupExe = Join-Path $ScriptDir "Output\Retrace-Setup-0.1.1-x64.exe"
 if (-not (Test-Path -LiteralPath $SetupExe -PathType Leaf)) {
     throw "Expected installer output not found: $SetupExe"
 }

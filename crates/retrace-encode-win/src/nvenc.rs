@@ -3,7 +3,7 @@
 //! Strictly operates in DirectX mode (`NV_ENC_DEVICE_TYPE_DIRECTX`) with zero CUDA context
 //! initialization so gaming workloads experience zero CUDA driver overhead or stutter.
 //! Supports **H.264**, **HEVC**, and **AV1** (RTX 40 Ada / RTX 50 Blackwell) with full
-//! OBS-grade controls: Presets P1–P7, Tuning, Multipass, Lookahead, Spatial/Temporal AQ,
+//! Hardware controls: Presets P1–P7, Tuning, Multipass, Lookahead, Spatial/Temporal AQ,
 //! B-frames, CQP/VBR/CBR rate control, forced IDR keyframes, and `CodecExtradata` header
 //! extraction via `nvEncGetSequenceParams`.
 //!
@@ -35,7 +35,7 @@ use crate::nvenc_ffi::{
     RC_FLAG_ZERO_REORDER_DELAY,
 };
 
-/// Default spatial AQ strength matching OBS Studio's balanced psycho-visual tuning (`1..=15`).
+/// Default spatial AQ strength for balanced psycho-visual tuning (`1..=15`).
 pub const DEFAULT_SPATIAL_AQ_STRENGTH: u32 = 8;
 
 /// Default NVENC lookahead window depth in frames when enabled (clamped to `31 - b_frames`).
@@ -345,11 +345,11 @@ impl NvencConfigPlan {
     }
 
     /// Computes the registered D3D11 NV12 / output bitstream ring count satisfying NVIDIA
-    /// Video Codec SDK, FFmpeg, and OBS Studio pipelining invariants.
+    /// Video Codec SDK and FFmpeg pipelining invariants.
     pub fn ring_pool_size(&self) -> usize {
         let base = (self.frame_interval_p.max(1) as usize * 4).max(4);
         let with_lookahead = if self.lookahead_depth > 0 {
-            // OBS/FFmpeg invariant: `output_delay = pool_size - 1` and
+            // Pipelining invariant: `output_delay = pool_size - 1` and
             // `lookahead_depth <= output_delay - frame_interval_p - 4`, so
             // `pool_size >= frame_interval_p + lookahead_depth + 5`.
             self.frame_interval_p.max(1) as usize + usize::from(self.lookahead_depth) + 5
@@ -363,7 +363,7 @@ impl NvencConfigPlan {
     ///
     /// Returns `0` when lookahead is disabled so zero-B-frame frames emit immediately and
     /// B-frame mini-GOPs drain completely on `NV_ENC_SUCCESS`. When lookahead is enabled,
-    /// matches OBS Studio's `pool_size - 1` delay so `nvEncLockBitstream` never touches an
+    /// matches the `pool_size - 1` delay so `nvEncLockBitstream` never touches an
     /// in-progress lookahead frame.
     pub fn steady_state_output_delay(&self) -> usize {
         if self.lookahead_depth > 0 {
@@ -381,7 +381,7 @@ impl NvencConfigPlan {
 ///   `NV_ENC_ERR_NEED_MORE_INPUT` drains `0`; `NV_ENC_SUCCESS` drains all `queued_len`
 ///   buffered frames in FIFO order (supporting both 0-B-frame immediate emission and
 ///   multi-B-frame mini-GOP bursts).
-/// - With lookahead enabled (`output_delay > 0`), matches OBS Studio's steady-state
+/// - With lookahead enabled (`output_delay > 0`), matches steady-state
 ///   delay: drains only once `queued_len >= output_delay`, keeping `output_delay - 1`
 ///   frames queued until `flush()` (`NV_ENC_PIC_FLAG_EOS`).
 #[inline]
@@ -928,7 +928,7 @@ mod win_impl {
                     Err(self.map_nvenc_err("nvEncUnlockBitstream", unlock_status))
                 } else {
                     // Strictly mark IDR pictures as random-access keyframes (never non-IDR I
-                    // frames, which may reference pre-I frames in open GOPs), matching FFmpeg/OBS.
+                    // frames, which may reference pre-I frames in open GOPs), matching standard H.264/HEVC pipelining.
                     let is_keyframe = lock_params.picture_type == NV_ENC_PIC_TYPE_IDR;
                     let pts_us = ClockUs(lock_params.output_time_stamp as i64);
                     let duration_us = if lock_params.output_duration == 0 {
@@ -1128,7 +1128,7 @@ mod win_impl {
     impl Drop for NvencNativeEncoder {
         fn drop(&mut self) {
             // 1. Best-effort EOS flush before unmapping/destroying resources when frames are
-            // still buffered inside NVENC (B-frames / lookahead), matching OBS/NVIDIA guidance.
+            // still buffered inside NVENC (B-frames / lookahead), matching NVIDIA guidance.
             if !self.session.is_null()
                 && !self.pending_queue.is_empty()
                 && let Some(encode_fn) = self.api.fns.nv_enc_encode_picture
@@ -1460,7 +1460,7 @@ mod tests {
         assert_eq!(nvenc_sync_drain_count(2, 0, true), 0);
         assert_eq!(nvenc_sync_drain_count(3, 0, false), 3);
 
-        // Case 2: B-frames + lookahead -> OBS/FFmpeg invariant:
+        // Case 2: B-frames + lookahead -> Pipelining invariant:
         // lookahead_depth <= output_delay - frame_interval_p - 4.
         cfg.nvenc.lookahead = true;
         let la_plan = NvencConfigPlan::build(&cfg, &EncoderInitParams::default(), 4, true, true);

@@ -239,7 +239,7 @@ fn all_protocol_variants_roundtrip_through_codec() {
     cfg.audio
         .sources
         .push(AudioSourceConfig::AppProcessInclude {
-            process_name: "Discord.exe".to_string(),
+            process_name: "VoiceApp.exe".to_string(),
             gain_db: -3.5,
             muted: false,
             tracks: [false, true, false, false, false, false],
@@ -364,7 +364,7 @@ fn all_protocol_variants_roundtrip_through_codec() {
         }),
         IpcMessage::Event(EngineEvent::HotkeyConflict {
             hotkey: "Alt+F10".to_string(),
-            reason: "Already registered by ShadowPlay".to_string(),
+            reason: "Already registered by another application".to_string(),
         }),
         IpcMessage::Event(EngineEvent::EncoderFallback {
             requested: EncoderBackendKind::NvencNative,

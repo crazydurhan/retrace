@@ -1,8 +1,8 @@
-//! Headless OBS-grade settings editor view-model (`Simple`/`Advanced` modes).
+//! Headless settings editor view-model (`Simple`/`Advanced` modes).
 //!
 //! Intentionally decoupled from GPUI rendering so validation, OS gating, hardware capability
-//! filtering, dirty tracking, and 6-track audio routing logic can be tested without a display
-//! server or GPU via `cargo test -p retrace-ui`.
+//! filtering, dirty tracking, hotkey chord capture, and 6-track audio routing logic can be
+//! tested without a display server or GPU via `cargo test -p retrace-ui`.
 
 use retrace_config::{
     AudioMode, AudioSourceConfig, ConfigValidationError, MAX_AUDIO_TRACKS, RetraceConfig,
@@ -23,11 +23,12 @@ pub const V1_1_AMD_AMF_LABEL: &str = "AMD AMF — V1.1'de geliyor (HMFT aktif)";
 /// Roadmap label displayed when an Intel GPU is detected in V1.
 pub const V1_1_INTEL_ONEVPL_LABEL: &str = "Intel oneVPL — V1.1'de geliyor (HMFT aktif)";
 
-/// The 7 OBS-style settings sections rendered in the left navigation rail.
+/// The 8 settings sections rendered in the left navigation rail.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SettingsSection {
     #[default]
     General,
+    Appearance,
     Video,
     Encoder,
     Audio,
@@ -37,9 +38,10 @@ pub enum SettingsSection {
 }
 
 impl SettingsSection {
-    /// Ordered list of all 7 settings sections.
-    pub const ALL: [Self; 7] = [
+    /// Ordered list of all 8 settings sections.
+    pub const ALL: [Self; 8] = [
         Self::General,
+        Self::Appearance,
         Self::Video,
         Self::Encoder,
         Self::Audio,
@@ -48,11 +50,12 @@ impl SettingsSection {
         Self::Notifications,
     ];
 
-    /// Localized Turkish section title matching design spec section 5.7.
+    /// Localized Turkish section title.
     #[inline]
     pub const fn label(self) -> &'static str {
         match self {
             Self::General => "Genel",
+            Self::Appearance => "Görünüm",
             Self::Video => "Video",
             Self::Encoder => "Kodlayıcı",
             Self::Audio => "Ses",
@@ -67,13 +70,14 @@ impl SettingsSection {
     pub const fn description(self) -> &'static str {
         match self {
             Self::General => "Başlangıç davranışı, sistem tepsisi ve arayüz dili.",
+            Self::Appearance => {
+                "Tema, vurgu rengi, arayüz yoğunluğu, köşe yuvarlaklığı ve panel görünürlüğü."
+            }
             Self::Video => "Monitör seçimi, çözünürlük, kare hızı ve HDR→SDR ton eşleme.",
             Self::Encoder => "Donanım kodlayıcı, codec, oran kontrolü ve üretici ayarları.",
-            Self::Audio => {
-                "Varsayılan tek kanal miksaj veya OBS tarzı 6 kanallı uygulama yönlendirme."
-            }
+            Self::Audio => "Varsayılan tek kanal miksaj veya 6 kanallı uygulama yönlendirme.",
             Self::ReplayBuffer => "GOP-hizalı RAM halka tamponu, dosya formatı ve çıktı klasörü.",
-            Self::Hotkeys => "Küresel kısayol tuşları ve ham girdi (WM_INPUT) yedeği.",
+            Self::Hotkeys => "Küresel kısayol tuşları, anlık çakışma testi ve ham girdi yedeği.",
             Self::Notifications => "Tıklama geçiren köşe bildirimi ve kayıt onay sesi.",
         }
     }
@@ -83,6 +87,7 @@ impl SettingsSection {
     pub const fn field_prefix(self) -> &'static str {
         match self {
             Self::General => "general",
+            Self::Appearance => "ui",
             Self::Video => "video",
             Self::Encoder => "encoder",
             Self::Audio => "audio",
@@ -223,7 +228,7 @@ impl HardwareInventory {
     }
 }
 
-/// Decoupled editor state for the OBS-grade Settings view.
+/// Decoupled editor state for the Retrace Settings view.
 #[derive(Debug, Clone)]
 pub struct SettingsEditorState {
     /// Editable draft configuration modified by UI controls.
@@ -383,7 +388,7 @@ impl SettingsEditorState {
         self.sync_dirty();
     }
 
-    /// Switches audio mode between `SingleMix` (`Tek Kanal`) and `MultiTrack` (`OBS 6-Track`).
+    /// Switches audio mode between `SingleMix` (`Tek Kanal`) and `MultiTrack` (`6 Kanal`).
     pub fn set_audio_mode(&mut self, mode: AudioMode) {
         self.draft.audio.mode = mode;
         self.refresh_validation();
@@ -391,7 +396,7 @@ impl SettingsEditorState {
 
     /// Returns `true` when the 6-track routing matrix and Process Loopback controls should show.
     ///
-    /// Shown whenever the user opts into `Çok Kanallı (OBS 6-Track)` or enables `Gelişmiş` mode.
+    /// Shown whenever the user opts into `Çok Kanallı (6 Kanal)` or enables `Gelişmiş` mode.
     #[inline]
     pub fn show_audio_track_matrix(&self) -> bool {
         self.draft.audio.mode == AudioMode::MultiTrack || self.is_advanced()
@@ -408,6 +413,14 @@ impl SettingsEditorState {
                 }
                 fields
             }
+            SettingsSection::Appearance => vec![
+                "theme_preset",
+                "accent_color",
+                "density",
+                "corner_radius",
+                "show_telemetry_badges",
+                "show_recent_clips",
+            ],
             SettingsSection::Video => {
                 let mut fields = vec![
                     "capture_target",
@@ -544,7 +557,7 @@ impl SettingsEditorState {
         }
         let trimmed = process_name.trim();
         if trimmed.is_empty() {
-            return Err("Uygulama işlem adı boş olamaz (ör. Discord.exe).");
+            return Err("Uygulama işlem adı boş olamaz (ör. Sohbet.exe).");
         }
         let duplicate = self.draft.audio.sources.iter().any(|src| {
             matches!(
@@ -614,7 +627,7 @@ impl SettingsEditorState {
                     *exclude_process_name = normalized.clone();
                     assigned = true;
                 } else {
-                    // Enforce OBS / Windows native rule: at most 1 excluded process tree.
+                    // Enforce Windows native rule: at most 1 excluded process tree.
                     *exclude_process_name = None;
                 }
             }
@@ -725,4 +738,169 @@ impl SettingsEditorState {
             .replace("{app}", "Valorant");
         format!("{rendered}.{}", self.draft.replay.container.extension())
     }
+}
+
+/// Which global hotkey binding slot is currently listening for a key press.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HotkeyCaptureSlot {
+    /// Primary clip-save hotkey (`hotkeys.save_replay`).
+    SaveReplay,
+    /// Optional start/stop buffer toggle (`hotkeys.toggle_buffer`).
+    ToggleBuffer,
+    /// Optional microphone mute toggle (`hotkeys.toggle_mic_mute`).
+    ToggleMicMute,
+}
+
+impl HotkeyCaptureSlot {
+    /// Whether this hotkey slot may be cleared to `None`.
+    #[inline]
+    pub const fn is_optional(self) -> bool {
+        !matches!(self, Self::SaveReplay)
+    }
+
+    /// Config validation field path for this slot.
+    #[inline]
+    pub const fn field_key(self) -> &'static str {
+        match self {
+            Self::SaveReplay => "hotkeys.save_replay",
+            Self::ToggleBuffer => "hotkeys.toggle_buffer",
+            Self::ToggleMicMute => "hotkeys.toggle_mic_mute",
+        }
+    }
+}
+
+/// Result of translating a raw key press into a global hotkey binding update.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HotkeyCaptureOutcome {
+    /// A valid canonical chord string ready for `retrace-config` and `retrace-engine`.
+    Captured(String),
+    /// User pressed bare `Escape` to cancel recording without changing the binding.
+    Cancel,
+    /// User pressed bare `Backspace`/`Delete` to clear an optional binding.
+    Clear,
+    /// User pressed only a modifier key (`Ctrl`/`Alt`/`Shift`/`Win`); keep listening.
+    IgnoreModifierOnly,
+    /// Key cannot be represented as a global hotkey.
+    Unrecognized(String),
+}
+
+/// Live OS availability probe state reported by `retrace-engine`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HotkeyAvailabilityState {
+    Checking,
+    Available,
+    Conflict(String),
+}
+
+/// Translates a GPUI `Keystroke` (`key` + modifier flags) into a canonical chord string
+/// matching `retrace-config`'s validator and `retrace-engine`'s `parse_hotkey_chord`.
+pub fn format_keystroke_chord(
+    key: &str,
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+    win: bool,
+) -> HotkeyCaptureOutcome {
+    let lower = key.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return HotkeyCaptureOutcome::IgnoreModifierOnly;
+    }
+
+    match lower.as_str() {
+        "control" | "ctrl" | "leftcontrol" | "rightcontrol" | "alt" | "leftalt" | "rightalt"
+        | "shift" | "leftshift" | "rightshift" | "platform" | "super" | "meta" | "win"
+        | "leftwin" | "rightwin" | "function" | "capslock" | "numlock" => {
+            return HotkeyCaptureOutcome::IgnoreModifierOnly;
+        }
+        "escape" | "esc" if !ctrl && !alt && !shift && !win => {
+            return HotkeyCaptureOutcome::Cancel;
+        }
+        "backspace" | "delete" | "del" if !ctrl && !alt && !shift && !win => {
+            return HotkeyCaptureOutcome::Clear;
+        }
+        _ => {}
+    }
+
+    let primary = if let Some(num_str) = lower.strip_prefix('f')
+        && !num_str.is_empty()
+        && num_str.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(n) = num_str.parse::<u8>()
+        && (1..=24).contains(&n)
+    {
+        format!("F{n}")
+    } else if lower.len() == 1 {
+        let ch = lower.chars().next().expect("len == 1");
+        if ch.is_ascii_alphabetic() {
+            ch.to_ascii_uppercase().to_string()
+        } else if ch.is_ascii_digit() {
+            ch.to_string()
+        } else {
+            match ch {
+                '-' => "Minus".to_string(),
+                '=' => "Equal".to_string(),
+                '[' => "BracketLeft".to_string(),
+                ']' => "BracketRight".to_string(),
+                '\\' => "Backslash".to_string(),
+                ';' => "Semicolon".to_string(),
+                '\'' => "Quote".to_string(),
+                ',' => "Comma".to_string(),
+                '.' => "Period".to_string(),
+                '/' => "Slash".to_string(),
+                '`' | '~' => "Grave".to_string(),
+                ' ' => "Space".to_string(),
+                _ => return HotkeyCaptureOutcome::Unrecognized(key.to_string()),
+            }
+        }
+    } else {
+        match lower.as_str() {
+            "space" => "Space",
+            "enter" | "return" => "Enter",
+            "tab" => "Tab",
+            "escape" | "esc" => "Escape",
+            "backspace" => "Backspace",
+            "insert" => "Insert",
+            "delete" => "Delete",
+            "home" => "Home",
+            "end" => "End",
+            "pageup" => "PageUp",
+            "pagedown" => "PageDown",
+            "up" => "Up",
+            "down" => "Down",
+            "left" => "Left",
+            "right" => "Right",
+            "printscreen" | "snapshot" | "prtsc" => "PrintScreen",
+            "scrolllock" => "ScrollLock",
+            "pause" => "Pause",
+            "minus" => "Minus",
+            "equal" => "Equal",
+            "bracketleft" => "BracketLeft",
+            "bracketright" => "BracketRight",
+            "backslash" => "Backslash",
+            "semicolon" => "Semicolon",
+            "quote" => "Quote",
+            "comma" => "Comma",
+            "period" => "Period",
+            "slash" => "Slash",
+            "grave" | "backquote" => "Grave",
+            _ => return HotkeyCaptureOutcome::Unrecognized(key.to_string()),
+        }
+        .to_string()
+    };
+
+    let mut parts = Vec::with_capacity(5);
+    if ctrl {
+        parts.push("Ctrl");
+    }
+    if alt {
+        parts.push("Alt");
+    }
+    if shift {
+        parts.push("Shift");
+    }
+    if win {
+        parts.push("Win");
+    }
+    parts.push(&primary);
+
+    HotkeyCaptureOutcome::Captured(parts.join("+"))
 }

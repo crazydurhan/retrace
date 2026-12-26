@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 /// Current configuration schema version written to `config.toml`.
 pub const CURRENT_CONFIG_VERSION: u32 = 1;
 
-/// Maximum number of independent OBS-style audio tracks supported in Multi-Track mode.
+/// Maximum number of independent audio tracks supported in Multi-Track mode.
 pub const MAX_AUDIO_TRACKS: usize = 6;
 
 /// Settings presentation complexity toggle.
@@ -19,7 +19,7 @@ pub enum SettingsMode {
     /// Curated presets for instant zero-friction usage.
     #[default]
     Simple,
-    /// Full OBS-grade encoder, audio routing, and capture controls.
+    /// Full encoder, audio routing, and capture controls.
     Advanced,
 }
 
@@ -38,10 +38,12 @@ impl fmt::Display for SettingsMode {
 pub struct RetraceConfig {
     /// Schema version (currently [`CURRENT_CONFIG_VERSION`]).
     pub version: u32,
-    /// Simple vs Advanced OBS settings view mode.
+    /// Simple vs Advanced settings view mode.
     pub settings_mode: SettingsMode,
-    /// Application lifecycle and UI preferences.
+    /// Application lifecycle and localization preferences.
     pub general: GeneralConfig,
+    /// Graphical user interface customization preferences (theme, accent, density, corners).
+    pub ui: UiConfig,
     /// Monitor capture, frame rate, scaling, and HDR tone-mapping settings.
     pub video: VideoConfig,
     /// Hardware video encoder selection, rate control, and backend-specific knobs.
@@ -62,6 +64,7 @@ impl Default for RetraceConfig {
             version: CURRENT_CONFIG_VERSION,
             settings_mode: SettingsMode::Simple,
             general: GeneralConfig::default(),
+            ui: UiConfig::default(),
             video: VideoConfig::default(),
             encoder: EncoderConfig::default(),
             audio: AudioConfig::default(),
@@ -93,6 +96,124 @@ impl Default for GeneralConfig {
             auto_start_buffer: true,
             start_minimized: true,
             language: "auto".to_string(),
+        }
+    }
+}
+
+/// Visual surface theme preset for the Retrace desktop interface.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemePreset {
+    /// Deep charcoal obsidian surfaces (default).
+    #[default]
+    Obsidian,
+    /// Near-black surfaces tuned for OLED displays.
+    MidnightOled,
+    /// Slightly lifted cool slate-dark surfaces.
+    SlateDark,
+}
+
+impl fmt::Display for ThemePreset {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Obsidian => write!(f, "Obsidyen"),
+            Self::MidnightOled => write!(f, "Gece (OLED)"),
+            Self::SlateDark => write!(f, "Arduvaz"),
+        }
+    }
+}
+
+/// Primary accent color preset applied across active tabs, buttons, toggles, and focus rings.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccentColor {
+    #[default]
+    Indigo,
+    Emerald,
+    Sky,
+    Violet,
+    Coral,
+    Rose,
+}
+
+impl fmt::Display for AccentColor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Indigo => write!(f, "İndigo"),
+            Self::Emerald => write!(f, "Zümrüt"),
+            Self::Sky => write!(f, "Gök Mavisi"),
+            Self::Violet => write!(f, "Menekşe"),
+            Self::Coral => write!(f, "Mercan"),
+            Self::Rose => write!(f, "Gül"),
+        }
+    }
+}
+
+/// Layout spacing density preset for cards, bars, and controls.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiDensity {
+    #[default]
+    Comfortable,
+    Compact,
+}
+
+impl fmt::Display for UiDensity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Comfortable => write!(f, "Rahat"),
+            Self::Compact => write!(f, "Kompakt"),
+        }
+    }
+}
+
+/// Corner roundness style applied across cards, panels, pills, and buttons.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CornerRadiusStyle {
+    Sharp,
+    #[default]
+    Standard,
+    Rounded,
+}
+
+impl fmt::Display for CornerRadiusStyle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Sharp => write!(f, "Keskin"),
+            Self::Standard => write!(f, "Standart"),
+            Self::Rounded => write!(f, "Yumuşak"),
+        }
+    }
+}
+
+/// Persistent GUI appearance and dashboard layout customization preferences.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UiConfig {
+    /// Background and surface theme preset.
+    pub theme_preset: ThemePreset,
+    /// Primary brand accent color.
+    pub accent_color: AccentColor,
+    /// Spacing density across views.
+    pub density: UiDensity,
+    /// Card and control corner roundness.
+    pub corner_radius: CornerRadiusStyle,
+    /// Show `HDR→SDR` and `Optimus` telemetry badges on the dashboard hero card.
+    pub show_telemetry_badges: bool,
+    /// Show the recent clips strip on the dashboard.
+    pub show_recent_clips: bool,
+}
+
+impl Default for UiConfig {
+    fn default() -> Self {
+        Self {
+            theme_preset: ThemePreset::Obsidian,
+            accent_color: AccentColor::Indigo,
+            density: UiDensity::Comfortable,
+            corner_radius: CornerRadiusStyle::Standard,
+            show_telemetry_badges: true,
+            show_recent_clips: true,
         }
     }
 }
@@ -272,7 +393,7 @@ impl fmt::Display for NvencMultipass {
     }
 }
 
-/// OBS-grade NVIDIA NVENC (`nvEncodeAPI64.dll`) options.
+/// NVIDIA NVENC (`nvEncodeAPI64.dll`) hardware encoder options.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NvencOptions {
@@ -425,7 +546,7 @@ pub enum AudioMode {
     /// Mix all enabled sources into a single stereo track (Track 1).
     #[default]
     SingleMix,
-    /// OBS-style multi-track audio routing (up to 6 independent stereo tracks).
+    /// Multi-track audio routing (up to 6 independent stereo tracks).
     MultiTrack,
 }
 
@@ -453,7 +574,7 @@ fn default_track_names() -> [String; MAX_AUDIO_TRACKS] {
     ]
 }
 
-/// Individual audio capture source with gain, mute, and 6-track OBS routing matrix.
+/// Individual audio capture source with gain, mute, and 6-track routing matrix.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AudioSourceConfig {
@@ -471,7 +592,7 @@ pub enum AudioSourceConfig {
         /// Mute flag.
         #[serde(default)]
         muted: bool,
-        /// 6-track OBS routing matrix (`tracks[i]` routes to Track `i + 1`).
+        /// 6-track routing matrix (`tracks[i]` routes to Track `i + 1`).
         #[serde(default = "default_track_one_only")]
         tracks: [bool; MAX_AUDIO_TRACKS],
     },
@@ -489,13 +610,13 @@ pub enum AudioSourceConfig {
         /// Mute flag.
         #[serde(default)]
         muted: bool,
-        /// 6-track OBS routing matrix (`tracks[i]` routes to Track `i + 1`).
+        /// 6-track routing matrix (`tracks[i]` routes to Track `i + 1`).
         #[serde(default = "default_track_one_only")]
         tracks: [bool; MAX_AUDIO_TRACKS],
     },
     /// Per-application audio source via WASAPI `PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE`.
     AppProcessInclude {
-        /// Target process executable name (e.g. `"Discord.exe"` or `"Valorant.exe"`).
+        /// Target process executable name (e.g. `"VoiceApp.exe"` or `"Game.exe"`).
         process_name: String,
         /// Source gain adjustment in dB (`-60.0..=24.0`, default `0.0`).
         #[serde(default)]
@@ -503,7 +624,7 @@ pub enum AudioSourceConfig {
         /// Mute flag.
         #[serde(default)]
         muted: bool,
-        /// 6-track OBS routing matrix (`tracks[i]` routes to Track `i + 1`).
+        /// 6-track routing matrix (`tracks[i]` routes to Track `i + 1`).
         #[serde(default = "default_track_one_only")]
         tracks: [bool; MAX_AUDIO_TRACKS],
     },
@@ -629,7 +750,7 @@ impl Default for ReplayConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HotkeyConfig {
-    /// Primary hotkey to flush and save the replay buffer (default `"Alt+F10"`).
+    /// Primary hotkey to flush and save the replay buffer (default `"Ctrl+Alt+R"`).
     pub save_replay: String,
     /// Optional hotkey to start/stop background replay buffering.
     pub toggle_buffer: Option<String>,
@@ -642,7 +763,7 @@ pub struct HotkeyConfig {
 impl Default for HotkeyConfig {
     fn default() -> Self {
         Self {
-            save_replay: "Alt+F10".to_string(),
+            save_replay: "Ctrl+Alt+R".to_string(),
             toggle_buffer: None,
             toggle_mic_mute: None,
             use_raw_input_fallback: true,

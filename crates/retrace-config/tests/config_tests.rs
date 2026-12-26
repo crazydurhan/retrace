@@ -34,7 +34,7 @@ fn default_config_matches_spec_and_validates() {
     assert_eq!(cfg.replay.duration_secs, 60);
     assert_eq!(cfg.replay.max_memory_mb, 1024);
     assert_eq!(cfg.replay.container, ContainerFormat::Fmp4);
-    assert_eq!(cfg.hotkeys.save_replay, "Alt+F10");
+    assert_eq!(cfg.hotkeys.save_replay, "Ctrl+Alt+R");
     assert_eq!(cfg.notifications.corner, NotificationCorner::TopRight);
     assert!(cfg.notifications.chime_enabled);
     assert!(validate_config(&cfg).is_ok());
@@ -167,7 +167,7 @@ fn validate_enforces_at_most_one_desktop_loopback_exclusion_and_audio_rules() {
     cfg.audio.sources = vec![
         AudioSourceConfig::DesktopLoopback {
             device_id: None,
-            exclude_process_name: Some("Spotify.exe".to_string()),
+            exclude_process_name: Some("MusicApp.exe".to_string()),
             gain_db: -3.0,
             muted: false,
             tracks: [true, false, false, false, false, false],
@@ -186,7 +186,7 @@ fn validate_enforces_at_most_one_desktop_loopback_exclusion_and_audio_rules() {
             tracks: [false, false, true, false, false, false],
         },
         AudioSourceConfig::AppProcessInclude {
-            process_name: "Discord.exe".to_string(),
+            process_name: "VoiceApp.exe".to_string(),
             gain_db: 1.0,
             muted: false,
             tracks: [false, false, false, true, false, false],
@@ -275,7 +275,7 @@ fn validate_rejects_invalid_paths_templates_dimensions_hotkeys_and_encoder_knobs
     cfg.encoder.hmft.quality_vs_speed = 101;
     cfg.replay.output_dir = existing_file;
     cfg.replay.filename_template = "../escape".to_string();
-    cfg.hotkeys.toggle_buffer = Some("alt+f10".to_string());
+    cfg.hotkeys.toggle_buffer = Some("ctrl+alt+r".to_string());
     cfg.hotkeys.toggle_mic_mute = Some("  ".to_string());
     cfg.notifications.duration_ms = 100;
     cfg.notifications.chime_volume = 1.5;
@@ -381,7 +381,7 @@ fn full_advanced_obs_config_roundtrips_through_toml_and_json() {
         track_names: [
             "Game".into(),
             "Mic".into(),
-            "Discord".into(),
+            "VoiceApp".into(),
             "Music".into(),
             "Aux 1".into(),
             "Aux 2".into(),
@@ -389,7 +389,7 @@ fn full_advanced_obs_config_roundtrips_through_toml_and_json() {
         sources: vec![
             AudioSourceConfig::DesktopLoopback {
                 device_id: Some("render-1".into()),
-                exclude_process_name: Some("Spotify.exe".into()),
+                exclude_process_name: Some("MusicApp.exe".into()),
                 gain_db: -1.5,
                 muted: false,
                 tracks: [true, false, false, false, false, false],
@@ -402,7 +402,7 @@ fn full_advanced_obs_config_roundtrips_through_toml_and_json() {
                 tracks: [false, true, false, false, false, false],
             },
             AudioSourceConfig::AppProcessInclude {
-                process_name: "Discord.exe".into(),
+                process_name: "VoiceApp.exe".into(),
                 gain_db: 0.0,
                 muted: false,
                 tracks: [false, false, true, false, false, false],
@@ -456,7 +456,7 @@ duration_secs = 120
     assert_eq!(status, ConfigLoadStatus::Loaded);
     assert_eq!(cfg.replay.duration_secs, 120);
     assert_eq!(cfg.replay.max_memory_mb, 1024);
-    assert_eq!(cfg.hotkeys.save_replay, "Alt+F10");
+    assert_eq!(cfg.hotkeys.save_replay, "Ctrl+Alt+R");
     assert_eq!(cfg.encoder.codec, VideoCodec::Hevc);
 }
 
@@ -610,7 +610,7 @@ preferred_adapter_luid = -1
 #[test]
 fn audio_source_accessors_reflect_variant_fields() {
     let mut src = AudioSourceConfig::AppProcessInclude {
-        process_name: "Discord.exe".to_string(),
+        process_name: "VoiceApp.exe".to_string(),
         gain_db: -4.5,
         muted: true,
         tracks: [false, true, false, false, false, false],
@@ -718,4 +718,33 @@ fn validate_rejects_malformed_and_reordered_duplicate_hotkeys() {
     valid.hotkeys.toggle_buffer = Some("Win+Alt+PrintScreen".to_string());
     valid.hotkeys.toggle_mic_mute = Some("Alt+M".to_string());
     assert!(validate_config(&valid).is_ok());
+}
+
+#[test]
+fn ui_config_roundtrips_and_defaults_on_legacy_toml() {
+    use retrace_config::{AccentColor, CornerRadiusStyle, ThemePreset, UiDensity};
+
+    let mut cfg = RetraceConfig::default();
+    assert_eq!(cfg.ui.theme_preset, ThemePreset::Obsidian);
+    assert_eq!(cfg.ui.accent_color, AccentColor::Indigo);
+    assert_eq!(cfg.ui.density, UiDensity::Comfortable);
+    assert_eq!(cfg.ui.corner_radius, CornerRadiusStyle::Standard);
+    assert!(cfg.ui.show_telemetry_badges);
+    assert!(cfg.ui.show_recent_clips);
+
+    cfg.ui.theme_preset = ThemePreset::MidnightOled;
+    cfg.ui.accent_color = AccentColor::Emerald;
+    cfg.ui.density = UiDensity::Compact;
+    cfg.ui.corner_radius = CornerRadiusStyle::Rounded;
+    cfg.ui.show_telemetry_badges = false;
+    cfg.ui.show_recent_clips = false;
+
+    let toml_text = toml::to_string_pretty(&cfg).expect("serialize RetraceConfig with [ui]");
+    let parsed: RetraceConfig = toml::from_str(&toml_text).expect("deserialize RetraceConfig");
+    assert_eq!(parsed.ui, cfg.ui);
+
+    // Legacy config files without `[ui]` must still deserialize seamlessly with defaults.
+    let legacy: RetraceConfig =
+        toml::from_str("version = 1\nsettings_mode = \"simple\"\n").expect("deserialize legacy");
+    assert_eq!(legacy.ui, retrace_config::UiConfig::default());
 }

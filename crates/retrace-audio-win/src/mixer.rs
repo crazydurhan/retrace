@@ -1,4 +1,4 @@
-//! Platform-independent 6-track OBS-style audio mixer and QPC drift compensator.
+//! Platform-independent 6-track audio mixer and QPC drift compensator.
 //!
 //! Operates on interleaved stereo 48 kHz `f32` audio blocks (default 1024 stereo frames =
 //! 2048 interleaved samples matching one AAC-LC frame). Supports both [`AudioMode::SingleMix`]
@@ -194,7 +194,7 @@ struct MixerSourceState {
 }
 
 /// Multi-source, up-to-6-track stereo audio mixer implementing Retrace's SingleMix and
-/// OBS-style MultiTrack routing matrix.
+/// MultiTrack routing matrix.
 #[derive(Debug, Clone)]
 pub struct AudioTrackMixer {
     mode: AudioMode,

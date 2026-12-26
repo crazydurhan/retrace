@@ -1,5 +1,6 @@
-//! OBS-grade Settings (`Ayarlar`) view with 7 sections, `Basit | Gelişmiş` toggle,
-//! hardware-populated selectors, 6-track audio matrix, OS-gated Process Loopback controls,
+//! Settings (`Ayarlar`) view with 8 sections (including `Görünüm` GUI customization),
+//! `Basit | Gelişmiş` toggle, hardware-populated selectors, 6-track audio matrix,
+//! OS-gated Process Loopback controls, interactive press-a-key hotkey recorder,
 //! live validation badges, and sticky apply/revert bar.
 
 use gpui_kit::component::Disableable;
@@ -14,15 +15,16 @@ use gpui_kit::{
     StatefulInteractiveElement, Styled, div, px,
 };
 use retrace_config::{
-    AudioMode, AudioSourceConfig, MAX_AUDIO_TRACKS, NotificationCorner, NvencMultipass,
-    NvencPreset, NvencTuning, ScaleFilter, SettingsMode, VideoProfile,
+    AccentColor, AudioMode, AudioSourceConfig, CornerRadiusStyle, MAX_AUDIO_TRACKS,
+    NotificationCorner, NvencMultipass, NvencPreset, NvencTuning, ScaleFilter, SettingsMode,
+    ThemePreset, UiConfig, UiDensity, VideoProfile,
 };
 use retrace_core::{
     AudioCodec, CaptureTarget, ContainerFormat, EncoderBackendKind, GpuVendor, RateControl,
 };
 use retrace_ui::settings::{
-    PROCESS_LOOPBACK_MIN_OS_TOOLTIP, SettingsEditorState, SettingsSection, V1_1_AMD_AMF_LABEL,
-    V1_1_INTEL_ONEVPL_LABEL,
+    HotkeyAvailabilityState, HotkeyCaptureSlot, PROCESS_LOOPBACK_MIN_OS_TOOLTIP,
+    SettingsEditorState, SettingsSection, V1_1_AMD_AMF_LABEL, V1_1_INTEL_ONEVPL_LABEL,
 };
 use retrace_ui::theme;
 
@@ -75,16 +77,12 @@ fn render_section_rail(
             let err_count = editor.section_error_count(sec);
             let (bg, border, fg) = if active {
                 (
-                    theme::hexa(theme::ACCENT_BRAND_BG),
-                    theme::hexa(theme::ACCENT_BRAND_BORDER),
-                    theme::hex(theme::TEXT_PRIMARY),
+                    theme::accent_brand_bg(),
+                    theme::accent_brand_border(),
+                    theme::text_primary(),
                 )
             } else {
-                (
-                    theme::hex(theme::BG_NAV),
-                    theme::hex(theme::BG_NAV),
-                    theme::hex(theme::TEXT_SECONDARY),
-                )
+                (theme::bg_nav(), theme::bg_nav(), theme::text_secondary())
             };
 
             let mut row = div()
@@ -93,9 +91,9 @@ fn render_section_rail(
                 .items_center()
                 .justify_between()
                 .w_full()
-                .px(px(theme::SPACE_MD))
+                .px(px(theme::space_md()))
                 .py(px(8.0))
-                .rounded(px(theme::RADIUS_SM))
+                .rounded(px(theme::radius_sm()))
                 .bg(bg)
                 .border_1()
                 .border_color(border)
@@ -111,8 +109,7 @@ fn render_section_rail(
                     if active {
                         s
                     } else {
-                        s.bg(theme::hex(theme::BG_ELEVATED))
-                            .text_color(theme::hex(theme::TEXT_PRIMARY))
+                        s.bg(theme::bg_elevated()).text_color(theme::text_primary())
                     }
                 })
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -175,10 +172,10 @@ fn render_section_rail(
         .flex_shrink_0()
         .h_full()
         .min_h_0()
-        .p(px(theme::SPACE_MD))
-        .bg(theme::hex(theme::BG_NAV))
+        .p(px(theme::space_md()))
+        .bg(theme::bg_nav())
         .border_r_1()
-        .border_color(theme::hex(theme::BORDER_SUBTLE))
+        .border_color(theme::border_subtle())
         .child(
             div()
                 .flex()
@@ -186,11 +183,11 @@ fn render_section_rail(
                 .gap(px(4.0))
                 .child(
                     div()
-                        .px(px(theme::SPACE_MD))
-                        .pb(px(theme::SPACE_SM))
+                        .px(px(theme::space_md()))
+                        .pb(px(theme::space_sm()))
                         .text_xs()
                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                        .text_color(theme::hex(theme::TEXT_MUTED))
+                        .text_color(theme::text_muted())
                         .child("AYARLAR"),
                 )
                 .children(items),
@@ -200,13 +197,13 @@ fn render_section_rail(
                 .flex()
                 .flex_col()
                 .gap(px(6.0))
-                .pt(px(theme::SPACE_MD))
+                .pt(px(theme::space_md()))
                 .border_t_1()
-                .border_color(theme::hex(theme::BORDER_SUBTLE))
+                .border_color(theme::border_subtle())
                 .child(
                     div()
                         .text_xs()
-                        .text_color(theme::hex(theme::TEXT_MUTED))
+                        .text_color(theme::text_muted())
                         .child(hw_summary),
                 )
                 .child(os_badge),
@@ -223,13 +220,13 @@ fn render_settings_header(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> imp
         .items_center()
         .justify_between()
         .flex_wrap()
-        .gap(px(theme::SPACE_MD))
+        .gap(px(theme::space_md()))
         .flex_shrink_0()
-        .px(px(theme::SPACE_XL))
-        .py(px(theme::SPACE_LG))
-        .bg(theme::hex(theme::BG_CARD))
+        .px(px(theme::space_xl()))
+        .py(px(theme::space_lg()))
+        .bg(theme::bg_card())
         .border_b_1()
-        .border_color(theme::hex(theme::BORDER_SUBTLE))
+        .border_color(theme::border_subtle())
         .child(
             div()
                 .flex()
@@ -240,13 +237,13 @@ fn render_settings_header(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> imp
                     div()
                         .text_base()
                         .font_weight(gpui_kit::FontWeight::BOLD)
-                        .text_color(theme::hex(theme::TEXT_PRIMARY))
+                        .text_color(theme::text_primary())
                         .child(sec.label()),
                 )
                 .child(
                     div()
                         .text_xs()
-                        .text_color(theme::hex(theme::TEXT_SECONDARY))
+                        .text_color(theme::text_secondary())
                         .child(sec.description()),
                 ),
         )
@@ -254,7 +251,7 @@ fn render_settings_header(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> imp
             div()
                 .flex()
                 .items_center()
-                .gap(px(theme::SPACE_SM))
+                .gap(px(theme::space_sm()))
                 .flex_shrink_0()
                 .child(
                     div()
@@ -262,14 +259,14 @@ fn render_settings_header(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> imp
                         .items_center()
                         .gap(px(4.0))
                         .p(px(3.0))
-                        .rounded(px(theme::RADIUS_SM))
-                        .bg(theme::hex(theme::BG_WINDOW))
+                        .rounded(px(theme::radius_sm()))
+                        .bg(theme::bg_window())
                         .border_1()
-                        .border_color(theme::hex(theme::BORDER_SUBTLE))
+                        .border_color(theme::border_subtle())
                         .child(
                             div()
                                 .text_xs()
-                                .text_color(theme::hex(theme::TEXT_MUTED))
+                                .text_color(theme::text_muted())
                                 .pl(px(6.0))
                                 .pr(px(4.0))
                                 .child("Mod:"),
@@ -310,23 +307,23 @@ fn mode_segment_chip(
 ) -> impl IntoElement {
     let (bg, border, fg) = if selected {
         (
-            theme::hexa(theme::ACCENT_BRAND_BG),
-            theme::hexa(theme::ACCENT_BRAND_BORDER),
-            theme::hex(theme::TEXT_PRIMARY),
+            theme::accent_brand_bg(),
+            theme::accent_brand_border(),
+            theme::text_primary(),
         )
     } else {
         (
-            theme::hex(theme::BG_WINDOW),
-            theme::hex(theme::BG_WINDOW),
-            theme::hex(theme::TEXT_SECONDARY),
+            theme::bg_window(),
+            theme::bg_window(),
+            theme::text_secondary(),
         )
     };
 
     div()
         .id(id)
-        .px(px(theme::SPACE_MD))
+        .px(px(theme::space_md()))
         .py(px(5.0))
-        .rounded(px(theme::RADIUS_SM))
+        .rounded(px(theme::radius_sm()))
         .bg(bg)
         .border_1()
         .border_color(border)
@@ -349,6 +346,7 @@ fn render_section_scroll_body(app: &RetraceApp, cx: &mut Context<RetraceApp>) ->
     let section = app.settings.section;
     let body: AnyElement = match section {
         SettingsSection::General => render_general_section(app, cx).into_any_element(),
+        SettingsSection::Appearance => render_appearance_section(app, cx).into_any_element(),
         SettingsSection::Video => render_video_section(app, cx).into_any_element(),
         SettingsSection::Encoder => render_encoder_section(app, cx).into_any_element(),
         SettingsSection::Audio => render_audio_section(app, cx).into_any_element(),
@@ -365,9 +363,274 @@ fn render_section_scroll_body(app: &RetraceApp, cx: &mut Context<RetraceApp>) ->
         .min_h_0()
         .w_full()
         .overflow_y_scrollbar()
-        .p(px(theme::SPACE_XL))
-        .gap(px(theme::SPACE_LG))
+        .p(px(theme::space_xl()))
+        .gap(px(theme::space_lg()))
         .child(body)
+}
+
+fn render_appearance_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoElement {
+    let ui = &app.settings.draft.ui;
+
+    let preview_card = section_card("Canlı Önizleme").child(
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(theme::space_md()))
+            .p(px(theme::space_lg()))
+            .rounded(px(theme::radius_md()))
+            .bg(theme::bg_window())
+            .border_1()
+            .border_color(theme::border_subtle())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(theme::space_sm()))
+                    .child(
+                        div()
+                            .px(px(theme::space_md()))
+                            .py(px(4.0))
+                            .rounded(px(theme::RADIUS_PILL))
+                            .bg(theme::hexa(theme::STATUS_ACTIVE_BG))
+                            .border_1()
+                            .border_color(theme::hexa(theme::STATUS_ACTIVE_BORDER))
+                            .text_xs()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(theme::hex(theme::STATUS_ACTIVE))
+                            .child("● TAMPON AKTİF"),
+                    )
+                    .child(
+                        div()
+                            .px(px(theme::space_md()))
+                            .py(px(4.0))
+                            .rounded(px(theme::radius_sm()))
+                            .bg(theme::accent_brand_bg())
+                            .border_1()
+                            .border_color(theme::accent_brand_border())
+                            .text_xs()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(theme::text_primary())
+                            .child(format!("{} · {}", ui.theme_preset, ui.accent_color)),
+                    ),
+            )
+            .child(
+                div()
+                    .px(px(theme::space_lg()))
+                    .py(px(6.0))
+                    .rounded(px(theme::radius_sm()))
+                    .bg(theme::accent_brand())
+                    .text_xs()
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .text_color(theme::text_primary())
+                    .child("Örnek Birincil Düğme"),
+            ),
+    );
+
+    let theme_chips = [
+        ThemePreset::Obsidian,
+        ThemePreset::MidnightOled,
+        ThemePreset::SlateDark,
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(idx, preset)| {
+        option_chip(
+            ("ui-theme-preset", idx),
+            preset.to_string(),
+            ui.theme_preset == preset,
+            cx.listener(move |this, _, _, cx| {
+                this.settings.draft.ui.theme_preset = preset;
+                theme::apply_ui_config(&this.settings.draft.ui);
+                this.settings.refresh_validation();
+                cx.notify();
+            }),
+        )
+    })
+    .collect::<Vec<_>>();
+
+    let accent_swatches = [
+        AccentColor::Indigo,
+        AccentColor::Emerald,
+        AccentColor::Sky,
+        AccentColor::Violet,
+        AccentColor::Coral,
+        AccentColor::Rose,
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(idx, accent)| {
+        let selected = ui.accent_color == accent;
+        let (rgb_hex, _) = theme::accent_colors(accent);
+        div()
+            .id(("ui-accent-swatch", idx))
+            .flex()
+            .items_center()
+            .gap(px(theme::space_xs() + 2.0))
+            .px(px(theme::space_md()))
+            .py(px(6.0))
+            .rounded(px(theme::radius_sm()))
+            .bg(if selected {
+                theme::accent_brand_bg()
+            } else {
+                theme::bg_elevated()
+            })
+            .border_1()
+            .border_color(if selected {
+                theme::accent_brand_border()
+            } else {
+                theme::border_subtle()
+            })
+            .cursor_pointer()
+            .hover(|s| s.border_color(theme::border_strong()))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.settings.draft.ui.accent_color = accent;
+                theme::apply_ui_config(&this.settings.draft.ui);
+                this.settings.refresh_validation();
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .w(px(12.0))
+                    .h(px(12.0))
+                    .rounded(px(theme::RADIUS_PILL))
+                    .bg(theme::hex(rgb_hex))
+                    .border_1()
+                    .border_color(theme::hexa(0xffffff55)),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(if selected {
+                        gpui_kit::FontWeight::SEMIBOLD
+                    } else {
+                        gpui_kit::FontWeight::MEDIUM
+                    })
+                    .text_color(if selected {
+                        theme::text_primary()
+                    } else {
+                        theme::text_secondary()
+                    })
+                    .child(accent.to_string()),
+            )
+    })
+    .collect::<Vec<_>>();
+
+    let density_chips = [UiDensity::Comfortable, UiDensity::Compact]
+        .into_iter()
+        .enumerate()
+        .map(|(idx, density)| {
+            option_chip(
+                ("ui-density-chip", idx),
+                density.to_string(),
+                ui.density == density,
+                cx.listener(move |this, _, _, cx| {
+                    this.settings.draft.ui.density = density;
+                    theme::apply_ui_config(&this.settings.draft.ui);
+                    this.settings.refresh_validation();
+                    cx.notify();
+                }),
+            )
+        })
+        .collect::<Vec<_>>();
+
+    let radius_chips = [
+        CornerRadiusStyle::Sharp,
+        CornerRadiusStyle::Standard,
+        CornerRadiusStyle::Rounded,
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(idx, style)| {
+        option_chip(
+            ("ui-radius-chip", idx),
+            style.to_string(),
+            ui.corner_radius == style,
+            cx.listener(move |this, _, _, cx| {
+                this.settings.draft.ui.corner_radius = style;
+                theme::apply_ui_config(&this.settings.draft.ui);
+                this.settings.refresh_validation();
+                cx.notify();
+            }),
+        )
+    })
+    .collect::<Vec<_>>();
+
+    let theme_card = section_card("Tema ve Renkler")
+        .child(field_row(
+            "Yüzey Teması",
+            Some("Tüm sekmelerde anında uygulanır."),
+            None,
+            chip_row(theme_chips),
+        ))
+        .child(field_row(
+            "Vurgu Rengi",
+            Some("Aktif sekme, düğme ve seçim halkalarında kullanılır."),
+            None,
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(px(theme::space_sm()))
+                .children(accent_swatches),
+        ))
+        .child(field_row(
+            "Arayüz Yoğunluğu",
+            Some("Kompakt mod daha fazla bilgiyi tek ekrana sığdırır."),
+            None,
+            chip_row(density_chips),
+        ))
+        .child(field_row(
+            "Köşe Yuvarlaklığı",
+            None,
+            None,
+            chip_row(radius_chips),
+        ))
+        .child(
+            div().flex().justify_end().pt(px(theme::space_xs())).child(
+                Button::new("ui-reset-defaults")
+                    .label("Görünümü Varsayılana Döndür")
+                    .ghost()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.settings.draft.ui = UiConfig::default();
+                        theme::apply_ui_config(&this.settings.draft.ui);
+                        this.settings.refresh_validation();
+                        cx.notify();
+                    })),
+            ),
+        );
+
+    let layout_card = section_card("Kontrol Merkezi Öğeleri")
+        .child(setting_switch_row(
+            "ui-show-badges",
+            "Donanım Rozetlerini Göster",
+            "Ana kart üzerinde HDR→SDR ve Optimus Köprüsü rozetlerini gösterir.",
+            ui.show_telemetry_badges,
+            cx.listener(|this, checked: &bool, _, cx| {
+                this.settings.draft.ui.show_telemetry_badges = *checked;
+                this.settings.refresh_validation();
+                cx.notify();
+            }),
+        ))
+        .child(setting_switch_row(
+            "ui-show-recent",
+            "Son Klipler Şeridini Göster",
+            "Kontrol Merkezi altında en son kaydedilen 4 klibi listeler.",
+            ui.show_recent_clips,
+            cx.listener(|this, checked: &bool, _, cx| {
+                this.settings.draft.ui.show_recent_clips = *checked;
+                this.settings.refresh_validation();
+                cx.notify();
+            }),
+        ));
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(theme::space_lg()))
+        .child(preview_card)
+        .child(theme_card)
+        .child(layout_card)
 }
 
 fn render_general_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoElement {
@@ -436,7 +699,11 @@ fn render_general_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> imp
         ));
     }
 
-    div().flex().flex_col().gap(px(theme::SPACE_LG)).child(card)
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(theme::space_lg()))
+        .child(card)
 }
 
 fn render_video_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoElement {
@@ -549,7 +816,11 @@ fn render_video_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl 
             }),
         ));
 
-    let mut out = div().flex().flex_col().gap(px(theme::SPACE_LG)).child(card);
+    let mut out = div()
+        .flex()
+        .flex_col()
+        .gap(px(theme::space_lg()))
+        .child(card);
 
     if adv {
         let scale_chips = [
@@ -578,7 +849,7 @@ fn render_video_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl 
                 div()
                     .flex()
                     .flex_wrap()
-                    .gap(px(theme::SPACE_LG))
+                    .gap(px(theme::space_lg()))
                     .child(input_field_box(
                         "Özel Genişlik (px)",
                         &app.settings_output_width_input,
@@ -723,7 +994,7 @@ fn render_encoder_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> imp
     let mut out = div()
         .flex()
         .flex_col()
-        .gap(px(theme::SPACE_LG))
+        .gap(px(theme::space_lg()))
         .child(base_card);
 
     // Surface AMD / Intel V1.1 roadmap banner clearly whenever AMD/Intel GPU is present.
@@ -749,9 +1020,9 @@ fn render_encoder_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> imp
                 .flex()
                 .flex_col()
                 .gap(px(4.0))
-                .px(px(theme::SPACE_LG))
-                .py(px(theme::SPACE_MD))
-                .rounded(px(theme::RADIUS_MD))
+                .px(px(theme::space_lg()))
+                .py(px(theme::space_md()))
+                .rounded(px(theme::radius_md()))
                 .bg(theme::hexa(theme::STATUS_RECOVERING_BG))
                 .border_1()
                 .border_color(theme::hexa(theme::STATUS_RECOVERING_BORDER))
@@ -799,14 +1070,14 @@ fn render_encoder_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> imp
                 backend_chips.push(
                     div()
                         .id(("enc-backend-roadmap", idx + 1))
-                        .px(px(theme::SPACE_MD))
+                        .px(px(theme::space_md()))
                         .py(px(6.0))
-                        .rounded(px(theme::RADIUS_SM))
-                        .bg(theme::hex(theme::BG_WINDOW))
+                        .rounded(px(theme::radius_sm()))
+                        .bg(theme::bg_window())
                         .border_1()
                         .border_color(theme::hexa(theme::STATUS_RECOVERING_BORDER))
                         .text_xs()
-                        .text_color(theme::hex(theme::TEXT_MUTED))
+                        .text_color(theme::text_muted())
                         .tooltip(|win, cx| {
                             Tooltip::new(
                                 "Bu donanım V1'de evrensel Media Foundation HMFT ile çalışır.",
@@ -873,7 +1144,7 @@ fn render_encoder_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> imp
                 div()
                     .flex()
                     .flex_wrap()
-                    .gap(px(theme::SPACE_LG))
+                    .gap(px(theme::space_lg()))
                     .child(input_field_box(
                         "CQP Değeri (1–51)",
                         &app.settings_cqp_input,
@@ -1144,7 +1415,7 @@ fn render_audio_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl 
         ),
         option_chip(
             ("aud-mode-multi", 1usize),
-            "Çok Kanallı (OBS 6-Track)",
+            "Çok Kanallı (6 Kanal)",
             audio.mode == AudioMode::MultiTrack,
             cx.listener(|this, _, _, cx| {
                 this.settings.set_audio_mode(AudioMode::MultiTrack);
@@ -1153,7 +1424,7 @@ fn render_audio_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl 
         ),
     ];
 
-    let mut out = div().flex().flex_col().gap(px(theme::SPACE_LG)).child(
+    let mut out = div().flex().flex_col().gap(px(theme::space_lg())).child(
         section_card("Ses Kanal Modu").child(field_row(
             "Kayıt Modu",
             Some("Tek Kanal sistem + mikrofonu tek stereo izde birleştirir; Çok Kanallı her kaynağı 6 izde ayırır."),
@@ -1297,19 +1568,19 @@ fn render_audio_source_row(
         .flex()
         .items_center()
         .justify_between()
-        .gap(px(theme::SPACE_SM))
+        .gap(px(theme::space_sm()))
         .child(
             div()
                 .text_sm()
                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                .text_color(theme::hex(theme::TEXT_PRIMARY))
+                .text_color(theme::text_primary())
                 .child(label),
         )
         .child(
             div()
                 .flex()
                 .items_center()
-                .gap(px(theme::SPACE_SM))
+                .gap(px(theme::space_sm()))
                 .child(
                     Switch::new(("aud-src-mute", idx))
                         .label(if muted { "Susturuldu" } else { "Açık" })
@@ -1336,12 +1607,12 @@ fn render_audio_source_row(
     let mut box_el = div()
         .flex()
         .flex_col()
-        .gap(px(theme::SPACE_SM))
-        .p(px(theme::SPACE_MD))
-        .rounded(px(theme::RADIUS_MD))
-        .bg(theme::hex(theme::BG_WINDOW))
+        .gap(px(theme::space_sm()))
+        .p(px(theme::space_md()))
+        .rounded(px(theme::radius_md()))
+        .bg(theme::bg_window())
         .border_1()
-        .border_color(theme::hex(theme::BORDER_SUBTLE))
+        .border_color(theme::border_subtle())
         .child(header);
 
     match source {
@@ -1455,7 +1726,7 @@ fn render_six_track_matrix(
             .min_w(px(140.0))
             .text_xs()
             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-            .text_color(theme::hex(theme::TEXT_MUTED))
+            .text_color(theme::text_muted())
             .child("Kaynak")
             .into_any_element(),
     ];
@@ -1469,7 +1740,7 @@ fn render_six_track_matrix(
                 .items_center()
                 .text_xs()
                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                .text_color(theme::hex(theme::TEXT_SECONDARY))
+                .text_color(theme::text_secondary())
                 .tooltip({
                     let title = name.clone();
                     move |win, cx| Tooltip::new(title.clone()).build(win, cx)
@@ -1488,7 +1759,7 @@ fn render_six_track_matrix(
                     .flex_1()
                     .min_w(px(140.0))
                     .text_xs()
-                    .text_color(theme::hex(theme::TEXT_PRIMARY))
+                    .text_color(theme::text_primary())
                     .truncate()
                     .child(SettingsEditorState::audio_source_label(src))
                     .into_any_element(),
@@ -1517,16 +1788,16 @@ fn render_six_track_matrix(
                 .gap(px(4.0))
                 .py(px(6.0))
                 .border_t_1()
-                .border_color(theme::hex(theme::BORDER_SUBTLE))
+                .border_color(theme::border_subtle())
                 .children(cells)
         })
         .collect::<Vec<_>>();
 
-    section_card("6 Kanallı Ses Yönlendirme Matrisi (OBS)")
+    section_card("6 Kanallı Ses Yönlendirme Matrisi")
         .child(
             div()
                 .text_xs()
-                .text_color(theme::hex(theme::TEXT_SECONDARY))
+                .text_color(theme::text_secondary())
                 .child("Her kaynağı 1–6 arasındaki bağımsız ses kanallarına yönlendirin."),
         )
         .child(
@@ -1551,9 +1822,9 @@ fn render_process_loopback_card(
         card = card.child(
             div()
                 .id("process-loopback-os-warning")
-                .px(px(theme::SPACE_MD))
-                .py(px(theme::SPACE_SM))
-                .rounded(px(theme::RADIUS_SM))
+                .px(px(theme::space_md()))
+                .py(px(theme::space_sm()))
+                .rounded(px(theme::radius_sm()))
                 .bg(theme::hexa(theme::STATUS_RECOVERING_BG))
                 .border_1()
                 .border_color(theme::hexa(theme::STATUS_RECOVERING_BORDER))
@@ -1613,25 +1884,25 @@ fn render_process_loopback_card(
         div()
             .flex()
             .flex_col()
-            .gap(px(theme::SPACE_XS))
+            .gap(px(theme::space_xs()))
             .child(
                 div()
                     .text_xs()
                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                    .text_color(theme::hex(theme::TEXT_PRIMARY))
-                    .child("Masaüstü Sesinden Hariç Tut (En Fazla 1 Uygulama — ör. Spotify.exe)"),
+                    .text_color(theme::text_primary())
+                    .child("Masaüstü Sesinden Hariç Tut (En Fazla 1 Uygulama)"),
             )
             .child(
                 div()
                     .text_xs()
-                    .text_color(theme::hex(theme::TEXT_MUTED))
+                    .text_color(theme::text_muted())
                     .child(exclude_current),
             )
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(theme::SPACE_SM))
+                    .gap(px(theme::space_sm()))
                     .child(
                         div()
                             .id("desktop-exclude-input-wrap")
@@ -1662,22 +1933,22 @@ fn render_process_loopback_card(
         div()
             .flex()
             .flex_col()
-            .gap(px(theme::SPACE_XS))
-            .pt(px(theme::SPACE_SM))
+            .gap(px(theme::space_xs()))
+            .pt(px(theme::space_sm()))
             .border_t_1()
-            .border_color(theme::hex(theme::BORDER_SUBTLE))
+            .border_color(theme::border_subtle())
             .child(
                 div()
                     .text_xs()
                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                    .text_color(theme::hex(theme::TEXT_PRIMARY))
-                    .child("Ayrı Uygulama Kaynağı Ekle (ör. Discord.exe, Valorant.exe)"),
+                    .text_color(theme::text_primary())
+                    .child("Ayrı Uygulama Kaynağı Ekle (ör. Oyun.exe, Sohbet.exe)"),
             )
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(theme::SPACE_SM))
+                    .gap(px(theme::space_sm()))
                     .child(
                         div()
                             .id("app-include-input-wrap")
@@ -1742,17 +2013,17 @@ fn render_replay_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl
     })
     .collect::<Vec<_>>();
 
-    let mut out = div().flex().flex_col().gap(px(theme::SPACE_LG)).child(
+    let mut out = div().flex().flex_col().gap(px(theme::space_lg())).child(
         section_card("RAM Halka Tamponu ve Çıktı")
             .child(field_row(
                 "Tekrar Süresi (15–600 sn)",
-                Some("Disk yazımı yalnızca Alt+F10 basıldığında gerçekleşir (sıfır SSD aşınması)."),
+                Some("Disk yazımı yalnızca kayıt kısayoluna basıldığında gerçekleşir (sıfır SSD aşınması)."),
                 app.settings.field_error("replay.duration_secs"),
                 div()
                     .flex()
                     .flex_wrap()
                     .items_center()
-                    .gap(px(theme::SPACE_SM))
+                    .gap(px(theme::space_sm()))
                     .children(dur_chips)
                     .child(
                         div()
@@ -1802,7 +2073,7 @@ fn render_replay_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl
                         .flex()
                         .flex_wrap()
                         .items_center()
-                        .gap(px(theme::SPACE_SM))
+                        .gap(px(theme::space_sm()))
                         .children(mem_chips)
                         .child(
                             div()
@@ -1819,7 +2090,7 @@ fn render_replay_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl
                 .child(
                     div()
                         .text_xs()
-                        .text_color(theme::hex(theme::TEXT_MUTED))
+                        .text_color(theme::text_muted())
                         .child(format!("Önizleme: {}", app.settings.filename_preview())),
                 ),
         );
@@ -1828,52 +2099,246 @@ fn render_replay_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl
     out
 }
 
+fn hotkey_recorder_row(
+    app: &RetraceApp,
+    slot: HotkeyCaptureSlot,
+    label: &'static str,
+    description: &'static str,
+    current_value: Option<&str>,
+    cx: &mut Context<RetraceApp>,
+) -> impl IntoElement {
+    let listening = app.active_hotkey_capture == Some(slot);
+    let capture_err = app
+        .hotkey_capture_error
+        .as_ref()
+        .filter(|(s, _)| *s == slot)
+        .map(|(_, msg)| msg.as_str());
+    let validation_err = app.settings.field_error(slot.field_key());
+    let avail_badge = if let Some(val) = current_value {
+        app.hotkey_availability
+            .get(&slot)
+            .filter(|(checked, _)| checked.eq_ignore_ascii_case(val))
+            .map(|(_, state)| state)
+    } else {
+        None
+    };
+
+    let display_text = if listening {
+        "Tuş kombinasyonuna basın… (İptal: Esc)".to_string()
+    } else if let Some(val) = current_value.filter(|v| !v.trim().is_empty()) {
+        val.to_string()
+    } else {
+        "Atanmadı — tıklayıp tuşa basın".to_string()
+    };
+
+    let (btn_bg, btn_border, btn_fg) = if listening {
+        (
+            theme::accent_brand_bg(),
+            theme::accent_brand(),
+            theme::text_primary(),
+        )
+    } else if capture_err.is_some() || validation_err.is_some() {
+        (
+            theme::hexa(theme::STATUS_ERROR_BG),
+            theme::hexa(theme::STATUS_ERROR_BORDER),
+            theme::hex(theme::STATUS_ERROR),
+        )
+    } else {
+        (
+            theme::bg_window(),
+            theme::border_strong(),
+            if current_value.is_some() {
+                theme::text_primary()
+            } else {
+                theme::text_muted()
+            },
+        )
+    };
+
+    let mut controls = div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(theme::space_sm()))
+        .child(
+            div()
+                .id(("hotkey-recorder", slot as usize))
+                .min_w(px(230.0))
+                .px(px(theme::space_md()))
+                .py(px(8.0))
+                .rounded(px(theme::radius_sm()))
+                .bg(btn_bg)
+                .border_1()
+                .border_color(btn_border)
+                .text_sm()
+                .font_weight(if current_value.is_some() || listening {
+                    gpui_kit::FontWeight::SEMIBOLD
+                } else {
+                    gpui_kit::FontWeight::NORMAL
+                })
+                .text_color(btn_fg)
+                .cursor_pointer()
+                .hover(|s| s.border_color(theme::accent_brand()))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if this.active_hotkey_capture == Some(slot) {
+                        this.cancel_hotkey_capture(cx);
+                    } else {
+                        this.begin_hotkey_capture(slot, window, cx);
+                    }
+                }))
+                .child(display_text),
+        );
+
+    if listening {
+        controls = controls.child(
+            Button::new(("hotkey-cancel", slot as usize))
+                .label("İptal")
+                .ghost()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.cancel_hotkey_capture(cx);
+                })),
+        );
+    } else if slot.is_optional() && current_value.is_some() {
+        controls = controls.child(
+            Button::new(("hotkey-clear", slot as usize))
+                .label("Temizle")
+                .ghost()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.apply_hotkey_chord(slot, None, cx);
+                })),
+        );
+    }
+
+    if let Some(state) = avail_badge {
+        let (fg, bg, border, text) = match state {
+            HotkeyAvailabilityState::Checking => (
+                theme::text_secondary(),
+                theme::bg_elevated(),
+                theme::border_subtle(),
+                "Kontrol ediliyor…".to_string(),
+            ),
+            HotkeyAvailabilityState::Available => (
+                theme::hex(theme::STATUS_ACTIVE),
+                theme::hexa(theme::STATUS_ACTIVE_BG),
+                theme::hexa(theme::STATUS_ACTIVE_BORDER),
+                "✓ Kullanılabilir".to_string(),
+            ),
+            HotkeyAvailabilityState::Conflict(reason) => (
+                theme::hex(theme::STATUS_RECOVERING),
+                theme::hexa(theme::STATUS_RECOVERING_BG),
+                theme::hexa(theme::STATUS_RECOVERING_BORDER),
+                format!("⚠ {reason}"),
+            ),
+        };
+        controls = controls.child(
+            div()
+                .px(px(theme::space_sm() + 2.0))
+                .py(px(4.0))
+                .rounded(px(theme::RADIUS_PILL))
+                .bg(bg)
+                .border_1()
+                .border_color(border)
+                .text_xs()
+                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                .text_color(fg)
+                .child(text),
+        );
+    }
+
+    field_row(
+        label,
+        Some(description),
+        capture_err.or(validation_err),
+        controls,
+    )
+}
+
 fn render_hotkeys_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoElement {
     let adv = app.settings.is_advanced();
-    let mut card = section_card("Küresel Kısayollar").child(input_field_box(
-        "Klip Kaydet (ör. Alt+F10)",
-        &app.settings_hotkey_save_input,
-        app.settings.field_error("hotkeys.save_replay"),
-        260.0,
-    ));
+    let hk = &app.settings.draft.hotkeys;
+
+    let recommended_chips = ["Ctrl+Alt+R", "Ctrl+Shift+S", "F9"]
+        .into_iter()
+        .enumerate()
+        .map(|(idx, preset)| {
+            option_chip(
+                ("hk-preset-chip", idx),
+                preset,
+                hk.save_replay.eq_ignore_ascii_case(preset),
+                cx.listener(move |this, _, _, cx| {
+                    this.apply_hotkey_chord(
+                        HotkeyCaptureSlot::SaveReplay,
+                        Some(preset.to_string()),
+                        cx,
+                    );
+                }),
+            )
+        })
+        .collect::<Vec<_>>();
+
+    let mut card = section_card("Küresel Kısayollar")
+        .child(hotkey_recorder_row(
+            app,
+            HotkeyCaptureSlot::SaveReplay,
+            "Klip Kaydet",
+            "Kutuya tıklayın ve istediğiniz tuş kombinasyonuna basın (yazı yazmanıza gerek yok).",
+            Some(hk.save_replay.as_str()),
+            cx,
+        ))
+        .child(field_row(
+            "Çakışma Riski Düşük Öneriler",
+            Some("Seçtiğinizde arka plan motoru tuşun boş olup olmadığını güvenle test eder."),
+            None,
+            chip_row(recommended_chips),
+        ));
 
     if let Some(conflict) = app.state.hotkey_conflict_banner() {
         card = card.child(
             div()
-                .px(px(theme::SPACE_MD))
-                .py(px(theme::SPACE_SM))
-                .rounded(px(theme::RADIUS_SM))
+                .px(px(theme::space_md()))
+                .py(px(theme::space_sm()))
+                .rounded(px(theme::radius_sm()))
                 .bg(theme::hexa(theme::STATUS_RECOVERING_BG))
                 .border_1()
                 .border_color(theme::hexa(theme::STATUS_RECOVERING_BORDER))
                 .text_xs()
                 .text_color(theme::hex(theme::STATUS_RECOVERING))
-                .child(format!("⚠ Kısayol Çakışması: {conflict}")),
+                .child(format!(
+                    "⚠ Kısayol Çakışması: {conflict} — Yukarıdan farklı bir tuş kombinasyonu atayın."
+                )),
         );
     }
 
-    let mut out = div().flex().flex_col().gap(px(theme::SPACE_LG)).child(card);
+    let mut out = div()
+        .flex()
+        .flex_col()
+        .gap(px(theme::space_lg()))
+        .child(card);
 
     if adv {
         out = out.child(
             section_card("Ek Kısayollar ve Yedek Algılama")
-                .child(input_field_box(
-                    "Tampon Aç/Kapat (isteğe bağlı, ör. Alt+F9)",
-                    &app.settings_hotkey_toggle_buf_input,
-                    app.settings.field_error("hotkeys.toggle_buffer"),
-                    260.0,
+                .child(hotkey_recorder_row(
+                    app,
+                    HotkeyCaptureSlot::ToggleBuffer,
+                    "Tampon Aç/Kapat (isteğe bağlı)",
+                    "Tıklayıp tuşa basın; temizlemek için Backspace/Delete veya Temizle kullanın.",
+                    hk.toggle_buffer.as_deref(),
+                    cx,
                 ))
-                .child(input_field_box(
-                    "Mikrofon Sustur/Aç (isteğe bağlı, ör. Ctrl+Alt+M)",
-                    &app.settings_hotkey_mic_mute_input,
-                    app.settings.field_error("hotkeys.toggle_mic_mute"),
-                    260.0,
+                .child(hotkey_recorder_row(
+                    app,
+                    HotkeyCaptureSlot::ToggleMicMute,
+                    "Mikrofon Sustur/Aç (isteğe bağlı)",
+                    "Tıklayıp tuşa basın; temizlemek için Backspace/Delete veya Temizle kullanın.",
+                    hk.toggle_mic_mute.as_deref(),
+                    cx,
                 ))
                 .child(setting_switch_row(
                     "hk-raw-input",
                     "WM_INPUT Ham Girdi Yedeği",
-                    "RegisterHotKey çakışması durumunda ham klavye olaylarını dinler (Anti-Cheat güvenli).",
-                    app.settings.draft.hotkeys.use_raw_input_fallback,
+                    "Kısayol çakışması durumunda ham klavye olaylarını dinler (Anti-Cheat güvenli).",
+                    hk.use_raw_input_fallback,
                     cx.listener(|this, checked: &bool, _, cx| {
                         this.settings.draft.hotkeys.use_raw_input_fallback = *checked;
                         this.settings.refresh_validation();
@@ -1915,7 +2380,7 @@ fn render_notifications_section(
     })
     .collect::<Vec<_>>();
 
-    let mut out = div().flex().flex_col().gap(px(theme::SPACE_LG)).child(
+    let mut out = div().flex().flex_col().gap(px(theme::space_lg())).child(
         section_card("Görsel ve Sesli Geri Bildirim")
             .child(setting_switch_row(
                 "notif-overlay",
@@ -2040,7 +2505,7 @@ fn render_sticky_bottom_bar(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> i
     } else {
         div()
             .text_xs()
-            .text_color(theme::hex(theme::TEXT_MUTED))
+            .text_color(theme::text_muted())
             .child("Tüm ayarlar güncel.")
     };
 
@@ -2054,20 +2519,20 @@ fn render_sticky_bottom_bar(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> i
         .flex()
         .items_center()
         .justify_between()
-        .gap(px(theme::SPACE_MD))
+        .gap(px(theme::space_md()))
         .flex_shrink_0()
         .w_full()
-        .px(px(theme::SPACE_XL))
-        .py(px(theme::SPACE_MD))
-        .bg(theme::hex(theme::BG_NAV))
+        .px(px(theme::space_xl()))
+        .py(px(theme::space_md()))
+        .bg(theme::bg_nav())
         .border_t_1()
-        .border_color(theme::hex(theme::BORDER_SUBTLE))
+        .border_color(theme::border_subtle())
         .child(div().flex_1().min_w_0().child(status_el))
         .child(
             div()
                 .flex()
                 .items_center()
-                .gap(px(theme::SPACE_SM))
+                .gap(px(theme::space_sm()))
                 .flex_shrink_0()
                 .child(
                     Button::new("settings-revert-btn")
@@ -2094,18 +2559,18 @@ fn section_card(title: &'static str) -> gpui_kit::Div {
     div()
         .flex()
         .flex_col()
-        .gap(px(theme::SPACE_MD))
+        .gap(px(theme::space_md()))
         .w_full()
-        .p(px(theme::SPACE_LG))
-        .rounded(px(theme::RADIUS_LG))
-        .bg(theme::hex(theme::BG_CARD))
+        .p(px(theme::space_lg()))
+        .rounded(px(theme::radius_lg()))
+        .bg(theme::bg_card())
         .border_1()
-        .border_color(theme::hex(theme::BORDER_SUBTLE))
+        .border_color(theme::border_subtle())
         .child(
             div()
                 .text_sm()
                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                .text_color(theme::hex(theme::TEXT_PRIMARY))
+                .text_color(theme::text_primary())
                 .child(title),
         )
 }
@@ -2114,18 +2579,18 @@ fn subpanel_box(title: &'static str) -> gpui_kit::Div {
     div()
         .flex()
         .flex_col()
-        .gap(px(theme::SPACE_MD))
+        .gap(px(theme::space_md()))
         .w_full()
-        .p(px(theme::SPACE_MD))
-        .rounded(px(theme::RADIUS_MD))
-        .bg(theme::hex(theme::BG_WINDOW))
+        .p(px(theme::space_md()))
+        .rounded(px(theme::radius_md()))
+        .bg(theme::bg_window())
         .border_1()
-        .border_color(theme::hex(theme::BORDER_SUBTLE))
+        .border_color(theme::border_subtle())
         .child(
             div()
                 .text_xs()
                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                .text_color(theme::hex(theme::TEXT_SECONDARY))
+                .text_color(theme::text_secondary())
                 .child(title),
         )
 }
@@ -2144,16 +2609,11 @@ fn field_row(
             div()
                 .text_xs()
                 .font_weight(gpui_kit::FontWeight::MEDIUM)
-                .text_color(theme::hex(theme::TEXT_PRIMARY))
+                .text_color(theme::text_primary())
                 .child(label),
         )
         .child(control)
-        .children(hint.map(|h| {
-            div()
-                .text_xs()
-                .text_color(theme::hex(theme::TEXT_MUTED))
-                .child(h)
-        }))
+        .children(hint.map(|h| div().text_xs().text_color(theme::text_muted()).child(h)))
         .children(error.map(|e| {
             div()
                 .text_xs()
@@ -2178,7 +2638,7 @@ fn input_field_box(
             div()
                 .text_xs()
                 .font_weight(gpui_kit::FontWeight::MEDIUM)
-                .text_color(theme::hex(theme::TEXT_PRIMARY))
+                .text_color(theme::text_primary())
                 .child(label),
         )
         .child(Input::new(input))
@@ -2201,7 +2661,7 @@ fn setting_switch_row(
         .flex()
         .items_center()
         .justify_between()
-        .gap(px(theme::SPACE_MD))
+        .gap(px(theme::space_md()))
         .py(px(4.0))
         .child(
             div()
@@ -2214,15 +2674,10 @@ fn setting_switch_row(
                     div()
                         .text_sm()
                         .font_weight(gpui_kit::FontWeight::MEDIUM)
-                        .text_color(theme::hex(theme::TEXT_PRIMARY))
+                        .text_color(theme::text_primary())
                         .child(title),
                 )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme::hex(theme::TEXT_MUTED))
-                        .child(desc),
-                ),
+                .child(div().text_xs().text_color(theme::text_muted()).child(desc)),
         )
         .child(Switch::new(id).checked(checked).on_click(on_click))
 }
@@ -2235,23 +2690,23 @@ fn option_chip(
 ) -> AnyElement {
     let (bg, border, fg) = if selected {
         (
-            theme::hexa(theme::ACCENT_BRAND_BG),
-            theme::hexa(theme::ACCENT_BRAND_BORDER),
-            theme::hex(theme::TEXT_PRIMARY),
+            theme::accent_brand_bg(),
+            theme::accent_brand_border(),
+            theme::text_primary(),
         )
     } else {
         (
-            theme::hex(theme::BG_ELEVATED),
-            theme::hex(theme::BORDER_SUBTLE),
-            theme::hex(theme::TEXT_SECONDARY),
+            theme::bg_elevated(),
+            theme::border_subtle(),
+            theme::text_secondary(),
         )
     };
 
     div()
         .id(id)
-        .px(px(theme::SPACE_MD))
+        .px(px(theme::space_md()))
         .py(px(6.0))
-        .rounded(px(theme::RADIUS_SM))
+        .rounded(px(theme::radius_sm()))
         .bg(bg)
         .border_1()
         .border_color(border)
@@ -2263,7 +2718,7 @@ fn option_chip(
         })
         .text_color(fg)
         .cursor_pointer()
-        .hover(|s| s.border_color(theme::hex(theme::BORDER_STRONG)))
+        .hover(|s| s.border_color(theme::border_strong()))
         .on_click(on_click)
         .child(label.into())
         .into_any_element()
@@ -2275,22 +2730,22 @@ fn disabled_option_chip(
     selected: bool,
 ) -> AnyElement {
     let border = if selected {
-        theme::hexa(theme::ACCENT_BRAND_BORDER)
+        theme::accent_brand_border()
     } else {
-        theme::hex(theme::BORDER_SUBTLE)
+        theme::border_subtle()
     };
 
     div()
         .id(id)
-        .px(px(theme::SPACE_MD))
+        .px(px(theme::space_md()))
         .py(px(6.0))
-        .rounded(px(theme::RADIUS_SM))
-        .bg(theme::hex(theme::BG_ELEVATED))
+        .rounded(px(theme::radius_sm()))
+        .bg(theme::bg_elevated())
         .border_1()
         .border_color(border)
         .text_xs()
         .font_weight(gpui_kit::FontWeight::MEDIUM)
-        .text_color(theme::hex(theme::TEXT_MUTED))
+        .text_color(theme::text_muted())
         .child(label.into())
         .into_any_element()
 }
@@ -2300,13 +2755,13 @@ fn chip_row(chips: Vec<impl IntoElement>) -> impl IntoElement {
         .flex()
         .flex_wrap()
         .items_center()
-        .gap(px(theme::SPACE_SM))
+        .gap(px(theme::space_sm()))
         .children(chips)
 }
 
 fn badge_pill(label: &'static str, fg: Rgba, bg: Rgba, border: Rgba) -> impl IntoElement {
     div()
-        .px(px(theme::SPACE_SM))
+        .px(px(theme::space_sm()))
         .py(px(3.0))
         .rounded(px(theme::RADIUS_PILL))
         .bg(bg)

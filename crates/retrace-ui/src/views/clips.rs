@@ -82,7 +82,7 @@ fn render_sidebar(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoEl
             .flex_col()
             .flex_1()
             .min_h_0()
-            .gap(px(theme::SPACE_XS))
+            .gap(px(theme::space_xs()))
             .overflow_y_scrollbar()
             .children(rows)
             .into_any_element()
@@ -95,11 +95,11 @@ fn render_sidebar(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoEl
         .flex_shrink_0()
         .h_full()
         .min_h_0()
-        .p(px(theme::SPACE_MD))
-        .gap(px(theme::SPACE_SM))
-        .bg(theme::hex(theme::BG_NAV))
+        .p(px(theme::space_md()))
+        .gap(px(theme::space_sm()))
+        .bg(theme::bg_nav())
         .border_r_1()
-        .border_color(theme::hex(theme::BORDER_SUBTLE))
+        .border_color(theme::border_subtle())
         .child(
             div()
                 .flex()
@@ -109,7 +109,7 @@ fn render_sidebar(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoEl
                     div()
                         .text_sm()
                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                        .text_color(theme::hex(theme::TEXT_PRIMARY))
+                        .text_color(theme::text_primary())
                         .child(format!("Klipler ({})", app.clips_list.len())),
                 )
                 .child(
@@ -125,11 +125,11 @@ fn render_sidebar(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoEl
             div()
                 .flex()
                 .flex_col()
-                .gap(px(theme::SPACE_XS))
+                .gap(px(theme::space_xs()))
                 .child(
                     div()
                         .text_xs()
-                        .text_color(theme::hex(theme::TEXT_MUTED))
+                        .text_color(theme::text_muted())
                         .child("Arama:"),
                 )
                 .child(Input::new(&app.clips_search_input).cleanable(true)),
@@ -138,7 +138,7 @@ fn render_sidebar(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoEl
             div()
                 .flex()
                 .flex_wrap()
-                .gap(px(theme::SPACE_XS))
+                .gap(px(theme::space_xs()))
                 .children(app_chips),
         )
         .child(list_body)
@@ -153,21 +153,21 @@ fn render_app_filter_chip(
 ) -> impl IntoElement + use<> {
     let (bg, border, fg) = if selected {
         (
-            theme::hexa(theme::ACCENT_BRAND_BG),
-            theme::hexa(theme::ACCENT_BRAND_BORDER),
-            theme::hex(theme::TEXT_PRIMARY),
+            theme::accent_brand_bg(),
+            theme::accent_brand_border(),
+            theme::text_primary(),
         )
     } else {
         (
-            theme::hex(theme::BG_ELEVATED),
-            theme::hex(theme::BORDER_SUBTLE),
-            theme::hex(theme::TEXT_SECONDARY),
+            theme::bg_elevated(),
+            theme::border_subtle(),
+            theme::text_secondary(),
         )
     };
 
     div()
         .id(id)
-        .px(px(theme::SPACE_SM))
+        .px(px(theme::space_sm()))
         .py(px(3.0))
         .rounded(px(theme::RADIUS_PILL))
         .bg(bg)
@@ -177,7 +177,7 @@ fn render_app_filter_chip(
         .font_weight(gpui_kit::FontWeight::MEDIUM)
         .text_color(fg)
         .cursor_pointer()
-        .hover(|s| s.border_color(theme::hex(theme::BORDER_STRONG)))
+        .hover(|s| s.border_color(theme::border_strong()))
         .on_click(cx.listener(move |this, _, _, cx| {
             this.set_clips_app_filter(target_app.clone(), cx);
         }))
@@ -190,9 +190,9 @@ fn sidebar_empty_message(text: &'static str) -> gpui_kit::AnyElement {
         .flex_1()
         .items_center()
         .justify_center()
-        .p(px(theme::SPACE_LG))
+        .p(px(theme::space_lg()))
         .text_xs()
-        .text_color(theme::hex(theme::TEXT_MUTED))
+        .text_color(theme::text_muted())
         .child(text)
         .into_any_element()
 }
@@ -204,12 +204,9 @@ fn render_clip_row(
 ) -> impl IntoElement + use<> {
     let clip_clone = clip.clone();
     let (bg, border) = if selected {
-        (
-            theme::hexa(theme::ACCENT_BRAND_BG),
-            theme::hexa(theme::ACCENT_BRAND_BORDER),
-        )
+        (theme::accent_brand_bg(), theme::accent_brand_border())
     } else {
-        (theme::hex(theme::BG_CARD), theme::hex(theme::BORDER_SUBTLE))
+        (theme::bg_card(), theme::border_subtle())
     };
 
     let created_hhmm = format_clip_created_time(&clip.file_name);
@@ -233,7 +230,7 @@ fn render_clip_row(
             .w_full()
             .h_full()
             .text_xs()
-            .text_color(theme::hex(theme::TEXT_MUTED))
+            .text_color(theme::text_muted())
             .child("▶")
             .into_any_element(),
     };
@@ -242,10 +239,10 @@ fn render_clip_row(
         .id(("gallery-clip-row", clip.id as usize))
         .flex()
         .items_center()
-        .gap(px(theme::SPACE_SM))
+        .gap(px(theme::space_sm()))
         .w_full()
         .p(px(6.0))
-        .rounded(px(theme::RADIUS_SM))
+        .rounded(px(theme::radius_sm()))
         .bg(bg)
         .border_1()
         .border_color(border)
@@ -254,8 +251,8 @@ fn render_clip_row(
             if selected {
                 s
             } else {
-                s.bg(theme::hex(theme::BG_CARD_HOVER))
-                    .border_color(theme::hex(theme::BORDER_STRONG))
+                s.bg(theme::bg_card_hover())
+                    .border_color(theme::border_strong())
             }
         })
         .on_click(cx.listener(move |this, _, _, cx| {
@@ -267,7 +264,7 @@ fn render_clip_row(
                 .h(px(34.0))
                 .flex_shrink_0()
                 .rounded(px(4.0))
-                .bg(theme::hex(theme::BG_THUMB_PLACEHOLDER))
+                .bg(theme::bg_thumb_placeholder())
                 .overflow_hidden()
                 .child(thumb),
         )
@@ -282,14 +279,14 @@ fn render_clip_row(
                     div()
                         .text_xs()
                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                        .text_color(theme::hex(theme::TEXT_PRIMARY))
+                        .text_color(theme::text_primary())
                         .truncate()
                         .child(title),
                 )
                 .child(
                     div()
                         .text_xs()
-                        .text_color(theme::hex(theme::TEXT_SECONDARY))
+                        .text_color(theme::text_secondary())
                         .truncate()
                         .child(subtitle),
                 ),
@@ -305,8 +302,8 @@ fn render_main_pane(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl Into
         .min_w_0()
         .min_h_0()
         .h_full()
-        .gap(px(theme::SPACE_MD))
-        .p(px(theme::SPACE_LG))
+        .gap(px(theme::space_md()))
+        .p(px(theme::space_lg()))
         .overflow_y_scrollbar();
 
     if let Some((is_error, ref message)) = app.clips_status_banner {
@@ -346,10 +343,10 @@ fn status_banner(
         .flex()
         .items_center()
         .justify_between()
-        .gap(px(theme::SPACE_SM))
-        .px(px(theme::SPACE_MD))
-        .py(px(theme::SPACE_SM))
-        .rounded(px(theme::RADIUS_MD))
+        .gap(px(theme::space_sm()))
+        .px(px(theme::space_md()))
+        .py(px(theme::space_sm()))
+        .rounded(px(theme::radius_md()))
         .bg(bg)
         .border_1()
         .border_color(border)
@@ -396,9 +393,9 @@ fn render_viewport(app: &RetraceApp) -> impl IntoElement {
             .justify_center()
             .w_full()
             .h_full()
-            .px(px(theme::SPACE_LG))
+            .px(px(theme::space_lg()))
             .text_sm()
-            .text_color(theme::hex(theme::TEXT_SECONDARY))
+            .text_color(theme::text_secondary())
             .child(message)
             .into_any_element()
     };
@@ -411,10 +408,10 @@ fn render_viewport(app: &RetraceApp) -> impl IntoElement {
         .w_full()
         .h(px(VIEWPORT_HEIGHT_PX))
         .flex_shrink_0()
-        .rounded(px(theme::RADIUS_LG))
+        .rounded(px(theme::radius_lg()))
         .bg(theme::hex(0x090a0d))
         .border_1()
-        .border_color(theme::hex(theme::BORDER_SUBTLE))
+        .border_color(theme::border_subtle())
         .overflow_hidden()
         .child(body);
 
@@ -439,16 +436,16 @@ fn render_viewport(app: &RetraceApp) -> impl IntoElement {
         container = container.child(
             div()
                 .absolute()
-                .top(px(theme::SPACE_SM))
-                .right(px(theme::SPACE_SM))
-                .px(px(theme::SPACE_SM))
+                .top(px(theme::space_sm()))
+                .right(px(theme::space_sm()))
+                .px(px(theme::space_sm()))
                 .py(px(3.0))
                 .rounded(px(theme::RADIUS_PILL))
                 .bg(theme::hexa(0x111216cc))
                 .border_1()
-                .border_color(theme::hex(theme::BORDER_STRONG))
+                .border_color(theme::border_strong())
                 .text_xs()
-                .text_color(theme::hex(theme::TEXT_SECONDARY))
+                .text_color(theme::text_secondary())
                 .child(badge_text),
         );
     }
@@ -478,17 +475,17 @@ fn render_playback_controls(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> i
     div()
         .flex()
         .flex_col()
-        .gap(px(theme::SPACE_SM))
-        .p(px(theme::SPACE_MD))
-        .rounded(px(theme::RADIUS_LG))
-        .bg(theme::hex(theme::BG_CARD))
+        .gap(px(theme::space_sm()))
+        .p(px(theme::space_md()))
+        .rounded(px(theme::radius_lg()))
+        .bg(theme::bg_card())
         .border_1()
-        .border_color(theme::hex(theme::BORDER_SUBTLE))
+        .border_color(theme::border_subtle())
         .child(
             div()
                 .flex()
                 .items_center()
-                .gap(px(theme::SPACE_SM))
+                .gap(px(theme::space_sm()))
                 .child(
                     Button::new("player-play-pause-btn")
                         .primary()
@@ -505,7 +502,7 @@ fn render_playback_controls(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> i
                         .flex_shrink_0()
                         .text_xs()
                         .font_weight(gpui_kit::FontWeight::MEDIUM)
-                        .text_color(theme::hex(theme::TEXT_SECONDARY))
+                        .text_color(theme::text_secondary())
                         .child(format!(
                             "{} / {}",
                             format_duration_ms(display_pos_ms),
@@ -513,7 +510,7 @@ fn render_playback_controls(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> i
                         )),
                 )
                 .child(
-                    div().flex_1().min_w_0().px(px(theme::SPACE_XS)).child(
+                    div().flex_1().min_w_0().px(px(theme::space_xs())).child(
                         Slider::new(&app.scrub_slider).disabled(!has_clip || duration_ms == 0),
                     ),
                 )
@@ -554,7 +551,7 @@ fn render_trim_range_bar(app: &RetraceApp, position_ms: u64, duration_ms: u64) -
         .w_full()
         .h(px(8.0))
         .rounded(px(theme::RADIUS_PILL))
-        .bg(theme::hex(theme::BG_ELEVATED))
+        .bg(theme::bg_elevated())
         .overflow_hidden()
         .child(
             div()
@@ -564,7 +561,7 @@ fn render_trim_range_bar(app: &RetraceApp, position_ms: u64, duration_ms: u64) -
                 .left(relative(start_ratio))
                 .w(relative(width_ratio))
                 .rounded(px(theme::RADIUS_PILL))
-                .bg(theme::hexa(theme::ACCENT_BRAND_BORDER)),
+                .bg(theme::accent_brand_border()),
         )
         .child(
             div()
@@ -574,20 +571,20 @@ fn render_trim_range_bar(app: &RetraceApp, position_ms: u64, duration_ms: u64) -
                 .left(relative(playhead_ratio.min(0.99)))
                 .w(px(3.0))
                 .rounded(px(theme::RADIUS_PILL))
-                .bg(theme::hex(theme::TEXT_PRIMARY)),
+                .bg(theme::text_primary()),
         )
 }
 
 fn render_trim_and_audio_panel(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoElement {
     let Some(trim) = app.trim_state.as_ref() else {
         return div()
-            .p(px(theme::SPACE_MD))
-            .rounded(px(theme::RADIUS_LG))
-            .bg(theme::hex(theme::BG_CARD))
+            .p(px(theme::space_md()))
+            .rounded(px(theme::radius_lg()))
+            .bg(theme::bg_card())
             .border_1()
-            .border_color(theme::hex(theme::BORDER_SUBTLE))
+            .border_color(theme::border_subtle())
             .text_xs()
-            .text_color(theme::hex(theme::TEXT_MUTED))
+            .text_color(theme::text_muted())
             .child("Kırpma ve ses kanalı seçenekleri bir klip seçildiğinde etkinleşir.");
     };
 
@@ -601,7 +598,7 @@ fn render_trim_and_audio_panel(app: &RetraceApp, cx: &mut Context<RetraceApp>) -
         vec![
             div()
                 .text_xs()
-                .text_color(theme::hex(theme::TEXT_MUTED))
+                .text_color(theme::text_muted())
                 .child("Ses kanalı yok")
                 .into_any_element(),
         ]
@@ -626,23 +623,23 @@ fn render_trim_and_audio_panel(app: &RetraceApp, cx: &mut Context<RetraceApp>) -
     div()
         .flex()
         .flex_col()
-        .gap(px(theme::SPACE_SM))
-        .p(px(theme::SPACE_MD))
-        .rounded(px(theme::RADIUS_LG))
-        .bg(theme::hex(theme::BG_CARD))
+        .gap(px(theme::space_sm()))
+        .p(px(theme::space_md()))
+        .rounded(px(theme::radius_lg()))
+        .bg(theme::bg_card())
         .border_1()
-        .border_color(theme::hex(theme::BORDER_SUBTLE))
+        .border_color(theme::border_subtle())
         .child(
             div()
                 .flex()
                 .flex_wrap()
                 .items_center()
-                .gap(px(theme::SPACE_SM))
+                .gap(px(theme::space_sm()))
                 .child(
                     div()
                         .text_xs()
                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                        .text_color(theme::hex(theme::TEXT_PRIMARY))
+                        .text_color(theme::text_primary())
                         .child("Kırpma:"),
                 )
                 .child(trim_handle_group(
@@ -655,14 +652,14 @@ fn render_trim_and_audio_panel(app: &RetraceApp, cx: &mut Context<RetraceApp>) -
                 .child(trim_handle_group("trim-end", "Son", end_label, false, cx))
                 .child(
                     div()
-                        .px(px(theme::SPACE_SM))
+                        .px(px(theme::space_sm()))
                         .py(px(3.0))
                         .rounded(px(theme::RADIUS_PILL))
-                        .bg(theme::hex(theme::BG_ELEVATED))
+                        .bg(theme::bg_elevated())
                         .border_1()
-                        .border_color(theme::hex(theme::BORDER_SUBTLE))
+                        .border_color(theme::border_subtle())
                         .text_xs()
-                        .text_color(theme::hex(theme::TEXT_SECONDARY))
+                        .text_color(theme::text_secondary())
                         .child(summary_label),
                 ),
         )
@@ -671,12 +668,12 @@ fn render_trim_and_audio_panel(app: &RetraceApp, cx: &mut Context<RetraceApp>) -
                 .flex()
                 .flex_wrap()
                 .items_center()
-                .gap(px(theme::SPACE_MD))
+                .gap(px(theme::space_md()))
                 .child(
                     div()
                         .text_xs()
                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                        .text_color(theme::hex(theme::TEXT_PRIMARY))
+                        .text_color(theme::text_primary())
                         .child("Ses Kanalları:"),
                 )
                 .children(track_controls),
@@ -686,17 +683,17 @@ fn render_trim_and_audio_panel(app: &RetraceApp, cx: &mut Context<RetraceApp>) -
                 .flex()
                 .flex_wrap()
                 .items_center()
-                .gap(px(theme::SPACE_MD))
+                .gap(px(theme::space_md()))
                 .child(
                     div()
                         .text_xs()
                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                        .text_color(theme::hex(theme::TEXT_PRIMARY))
+                        .text_color(theme::text_primary())
                         .child("Ses Çıktısı:"),
                 )
                 .child(
                     Radio::new("export-downmix-radio")
-                        .label("Tek Kanal Birleştir (Discord)")
+                        .label("Tek Kanal Birleştir (Paylaşım)")
                         .checked(downmix)
                         .disabled(enabled_count == 0)
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -715,7 +712,7 @@ fn render_trim_and_audio_panel(app: &RetraceApp, cx: &mut Context<RetraceApp>) -
                 .children((enabled_count == 0).then(|| {
                     div()
                         .text_xs()
-                        .text_color(theme::hex(theme::TEXT_MUTED))
+                        .text_color(theme::text_muted())
                         .child("(Sessiz dışa aktarma)")
                 })),
         )
@@ -735,7 +732,7 @@ fn trim_handle_group(
         .child(
             div()
                 .text_xs()
-                .text_color(theme::hex(theme::TEXT_SECONDARY))
+                .text_color(theme::text_secondary())
                 .child(label),
         )
         .child(
@@ -748,15 +745,15 @@ fn trim_handle_group(
         )
         .child(
             div()
-                .px(px(theme::SPACE_SM))
+                .px(px(theme::space_sm()))
                 .py(px(3.0))
-                .rounded(px(theme::RADIUS_SM))
-                .bg(theme::hex(theme::BG_ELEVATED))
+                .rounded(px(theme::radius_sm()))
+                .bg(theme::bg_elevated())
                 .border_1()
-                .border_color(theme::hex(theme::BORDER_STRONG))
+                .border_color(theme::border_strong())
                 .text_xs()
                 .font_weight(gpui_kit::FontWeight::MEDIUM)
-                .text_color(theme::hex(theme::TEXT_PRIMARY))
+                .text_color(theme::text_primary())
                 .child(value),
         )
         .child(
@@ -794,7 +791,7 @@ fn render_action_bar(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl Int
         div()
             .flex()
             .items_center()
-            .gap(px(theme::SPACE_XS))
+            .gap(px(theme::space_xs()))
             .child(
                 Button::new("confirm-delete-clip-btn")
                     .danger()
@@ -832,13 +829,13 @@ fn render_action_bar(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl Int
         .flex_wrap()
         .items_center()
         .justify_between()
-        .gap(px(theme::SPACE_SM))
+        .gap(px(theme::space_sm()))
         .child(
             div()
                 .flex()
                 .flex_wrap()
                 .items_center()
-                .gap(px(theme::SPACE_SM))
+                .gap(px(theme::space_sm()))
                 .child(
                     Button::new("trim-clip-btn")
                         .primary()

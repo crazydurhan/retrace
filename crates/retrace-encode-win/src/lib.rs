@@ -4,7 +4,7 @@
 //! - **Tier 1 (V1 Native NVIDIA NVENC — [`nvenc`], [`nvenc_ffi`]):** Dynamically loads
 //!   `nvEncodeAPI64.dll` via `libloading` with strictly `NV_ENC_DEVICE_TYPE_DIRECTX` (D3D11,
 //!   zero CUDA context). Supports H.264, HEVC, and AV1 (RTX 40 Ada / RTX 50 Blackwell) with
-//!   OBS-grade knobs (`P1..P7`, tuning, multipass, lookahead, spatial/temporal AQ, B-frames,
+//!   advanced knobs (`P1..P7`, tuning, multipass, lookahead, spatial/temporal AQ, B-frames,
 //!   CQP/VBR/CBR, forced IDR, and `nvEncGetSequenceParams` extradata extraction).
 //! - **Tier 2 (V1 Universal Media Foundation HMFT — [`hmft`]):** Zero-copy
 //!   `IMFDXGIDeviceManager` + hardware `IMFTransform` + `ICodecAPI` supporting NVIDIA, AMD,

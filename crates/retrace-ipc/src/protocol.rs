@@ -55,6 +55,11 @@ pub enum IpcRequest {
     ListHardware,
     /// Open the configured clips output folder in the OS file manager.
     OpenClipsFolder,
+    /// Safely checks whether a global hotkey chord is available for `RegisterHotKey` without hooks or injection.
+    CheckHotkeyAvailability {
+        /// Hotkey chord string (e.g. `"Ctrl+Alt+R"`).
+        hotkey: String,
+    },
     /// Gracefully stop buffering and terminate the background `retrace-engine` daemon.
     ShutdownEngine,
 }
@@ -90,6 +95,15 @@ pub enum IpcResponse {
         duration_ms: u64,
         /// Final clip file size in bytes.
         size_bytes: u64,
+    },
+    /// Availability result for [`IpcRequest::CheckHotkeyAvailability`].
+    HotkeyAvailability {
+        /// Checked hotkey chord string.
+        hotkey: String,
+        /// `true` if available (or already bound by Retrace itself).
+        available: bool,
+        /// Optional diagnostic message when unavailable or invalid.
+        reason: Option<String>,
     },
     /// Structured application-level error returned when a request cannot be fulfilled.
     Error {

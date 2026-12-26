@@ -128,7 +128,7 @@ pub const fn pack_u32_pair(high: u32, low: u32) -> u64 {
 /// timestamps (`dts_us <= pts_us`) across non-reordered streams, B-frame reordering,
 /// B-pyramid (`b_frames >= 3`), and variable-frame-rate (VFR) hitches.
 ///
-/// Uses the standard FFmpeg/OBS index-shifted PTS queue (`dts_k = input_pts[k - R]`),
+/// Uses the standard index-shifted PTS queue (`dts_k = input_pts[k - R]`),
 /// pre-seeded backward on the first submitted frame by `R` steps of
 /// `nominal_frame_duration_us`, so arbitrary VFR hitches never violate `dts <= pts`.
 ///

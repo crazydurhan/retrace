@@ -82,7 +82,7 @@ mod ffmpeg_fixtures {
                 let title = match idx {
                     0 => "Oyun",
                     1 => "Mikrofon",
-                    _ => "Discord",
+                    _ => "VoiceApp",
                 };
                 cmd.args([
                     &format!("-metadata:s:a:{idx}"),

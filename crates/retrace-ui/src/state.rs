@@ -25,7 +25,7 @@ pub enum AppTab {
     Dashboard,
     /// Clip Gallery, D3D11VA Player, and lossless trimmer (`Klipler`).
     Clips,
-    /// Simple & Advanced OBS-grade settings panel (`Ayarlar`).
+    /// Simple & Advanced settings panel (`Ayarlar`).
     Settings,
 }
 
@@ -310,7 +310,7 @@ impl UiAppState {
         }
     }
 
-    /// Returns the configured primary save-replay hotkey chord (e.g. `"Alt+F10"`).
+    /// Returns the configured primary save-replay hotkey chord (e.g. `"Ctrl+Alt+R"`).
     #[inline]
     pub fn save_hotkey(&self) -> &str {
         self.config.hotkeys.save_replay.as_str()
@@ -375,7 +375,7 @@ impl UiAppState {
     pub fn audio_mode_label(&self) -> &'static str {
         match self.telemetry.audio_mode {
             AudioMode::SingleMix => "Tek Kanal",
-            AudioMode::MultiTrack => "Çok Kanallı (OBS)",
+            AudioMode::MultiTrack => "Çok Kanallı (6 Kanal)",
         }
     }
 
