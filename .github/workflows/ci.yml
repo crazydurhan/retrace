@@ -120,6 +120,10 @@ jobs:
             throw "Missing LGPL license file: $lic"
           }
 
+      - name: Check the local build script (Windows PowerShell 5.1)
+        shell: cmd
+        run: dev.cmd -Check -Installer < nul
+
       - name: Build release workspace (MSVC)
         env:
           RUSTFLAGS: "-C link-arg=/STACK:16777216"
