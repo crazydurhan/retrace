@@ -11,9 +11,37 @@ mod ffmpeg_fixtures {
     use std::process::Command;
     use std::sync::OnceLock;
 
+    fn detect_h264_encoder() -> &'static str {
+        static ENCODER: OnceLock<&'static str> = OnceLock::new();
+        ENCODER.get_or_init(|| {
+            let output = Command::new("ffmpeg")
+                .args(["-hide_banner", "-encoders"])
+                .output()
+                .expect("ffmpeg CLI must be installed for gallery integration tests");
+            assert!(
+                output.status.success(),
+                "ffmpeg -encoders failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let listing = String::from_utf8_lossy(&output.stdout);
+            for candidate in ["libx264", "libopenh264", "h264_mf"] {
+                if listing
+                    .lines()
+                    .any(|line| line.split_whitespace().nth(1) == Some(candidate))
+                {
+                    return candidate;
+                }
+            }
+            panic!(
+                "no supported H.264 encoder (libx264, libopenh264, h264_mf) found in ffmpeg -encoders"
+            );
+        })
+    }
+
     fn render_fixture_bytes(ext: &str, duration_secs: u32, audio_tracks: usize) -> Vec<u8> {
         let dir = tempfile::tempdir().expect("create temp dir for ffmpeg fixture");
         let out = dir.path().join(format!("fixture.{ext}"));
+        let encoder = detect_h264_encoder();
         let mut cmd = Command::new("ffmpeg");
         cmd.args([
             "-hide_banner",
@@ -41,16 +69,12 @@ mod ffmpeg_fixtures {
             cmd.args(["-map", &format!("{}:a:0", idx + 1)]);
         }
 
-        cmd.args([
-            "-c:v",
-            "libx264",
-            "-preset",
-            "ultrafast",
-            "-pix_fmt",
-            "yuv420p",
-            "-g",
-            "30",
-        ]);
+        cmd.args(["-c:v", encoder, "-pix_fmt", "yuv420p", "-g", "30"]);
+        if encoder == "libx264" {
+            cmd.args(["-preset", "ultrafast"]);
+        } else {
+            cmd.args(["-b:v", "800k"]);
+        }
 
         if audio_tracks > 0 {
             cmd.args(["-c:a", "aac", "-ac", "2", "-ar", "48000", "-b:a", "128k"]);

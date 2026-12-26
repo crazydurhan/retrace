@@ -97,6 +97,34 @@ struct SampleStreamFixture {
 }
 
 #[cfg(feature = "ffmpeg")]
+fn detect_h264_encoder() -> &'static str {
+    static ENCODER: OnceLock<&'static str> = OnceLock::new();
+    ENCODER.get_or_init(|| {
+        let output = Command::new("ffmpeg")
+            .args(["-hide_banner", "-encoders"])
+            .output()
+            .expect("ffmpeg CLI must be available for orchestrator_e2e tests");
+        assert!(
+            output.status.success(),
+            "ffmpeg -encoders failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let listing = String::from_utf8_lossy(&output.stdout);
+        for candidate in ["libx264", "libopenh264", "h264_mf"] {
+            if listing
+                .lines()
+                .any(|line| line.split_whitespace().nth(1) == Some(candidate))
+            {
+                return candidate;
+            }
+        }
+        panic!(
+            "no supported H.264 encoder (libx264, libopenh264, h264_mf) found in ffmpeg -encoders"
+        );
+    })
+}
+
+#[cfg(feature = "ffmpeg")]
 fn build_h264_aac_fixture() -> &'static SampleStreamFixture {
     static FIXTURE: OnceLock<SampleStreamFixture> = OnceLock::new();
     FIXTURE.get_or_init(|| {
@@ -104,24 +132,28 @@ fn build_h264_aac_fixture() -> &'static SampleStreamFixture {
         let h264_path = tmp.path().join("stream.h264");
         let aac_path = tmp.path().join("stream.aac");
 
-        let video_out = Command::new("ffmpeg")
-            .args([
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-y",
-                "-f",
-                "lavfi",
-                "-i",
-                "testsrc2=size=320x180:rate=30:duration=4",
-                "-c:v",
-                "libx264",
+        let encoder = detect_h264_encoder();
+        let mut video_cmd = Command::new("ffmpeg");
+        video_cmd.args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x180:rate=30:duration=4",
+            "-c:v",
+            encoder,
+            "-pix_fmt",
+            "yuv420p",
+            "-g",
+            "30",
+        ]);
+        if encoder == "libx264" {
+            video_cmd.args([
                 "-preset",
                 "ultrafast",
-                "-pix_fmt",
-                "yuv420p",
-                "-g",
-                "30",
                 "-keyint_min",
                 "30",
                 "-sc_threshold",
@@ -130,9 +162,12 @@ fn build_h264_aac_fixture() -> &'static SampleStreamFixture {
                 "0",
                 "-x264-params",
                 "repeat-headers=1",
-                "-f",
-                "h264",
-            ])
+            ]);
+        } else {
+            video_cmd.args(["-b:v", "500k"]);
+        }
+        let video_out = video_cmd
+            .args(["-f", "h264"])
             .arg(&h264_path)
             .output()
             .expect("ffmpeg CLI must be available for orchestrator_e2e tests");
