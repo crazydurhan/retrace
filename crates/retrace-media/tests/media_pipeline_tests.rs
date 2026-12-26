@@ -12,9 +12,41 @@ use retrace_media::{
     AudioExportMode, ClipDecoder, ClipMuxer, DecodedVideoFrame, LosslessTrimmer, Thumbnailer,
 };
 
+fn detect_h264_encoder() -> &'static str {
+    static ENCODER: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+    ENCODER.get_or_init(|| {
+        let output = Command::new("ffmpeg")
+            .args(["-hide_banner", "-encoders"])
+            .output()
+            .expect("ffmpeg CLI must be installed for tests");
+        assert!(
+            output.status.success(),
+            "ffmpeg -encoders failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let listing = String::from_utf8_lossy(&output.stdout);
+        for candidate in ["libx264", "libopenh264", "h264_mf"] {
+            if listing
+                .lines()
+                .any(|line| line.split_whitespace().nth(1) == Some(candidate))
+            {
+                return candidate;
+            }
+        }
+        panic!(
+            "no supported H.264 encoder (libx264, libopenh264, h264_mf) found in ffmpeg -encoders"
+        );
+    })
+}
+
+fn require_bframe_fixture() -> bool {
+    detect_h264_encoder() == "libx264"
+        || std::env::var_os("RETRACE_REQUIRE_BFRAME_FIXTURE").is_some()
+}
+
 /// Generates a real multi-track MP4 fixture via the system `ffmpeg` CLI (strictly test-only)
-/// containing H.264 video with B-frames (`-bf 2`, 1s GOP at 30 fps, `640x360`) and `audio_tracks`
-/// AAC-LC 48 kHz stereo tracks (distinct sine frequencies per track).
+/// containing H.264 video (with B-frames when `libx264` is available, 1s GOP at 30 fps,
+/// `640x360`) and `audio_tracks` AAC-LC 48 kHz stereo tracks (distinct sine frequencies per track).
 fn generate_ffmpeg_fixture_mp4(
     dir: &Path,
     filename: &str,
@@ -22,6 +54,7 @@ fn generate_ffmpeg_fixture_mp4(
     audio_tracks: usize,
 ) -> PathBuf {
     let out = dir.join(filename);
+    let encoder = detect_h264_encoder();
     let mut cmd = Command::new("ffmpeg");
     cmd.args([
         "-hide_banner",
@@ -49,22 +82,21 @@ fn generate_ffmpeg_fixture_mp4(
         cmd.args(["-map", &format!("{}:a:0", idx + 1)]);
     }
 
-    cmd.args([
-        "-c:v",
-        "libx264",
-        "-preset",
-        "ultrafast",
-        "-pix_fmt",
-        "yuv420p",
-        "-g",
-        "30",
-        "-keyint_min",
-        "30",
-        "-sc_threshold",
-        "0",
-        "-bf",
-        "2",
-    ]);
+    cmd.args(["-c:v", encoder, "-pix_fmt", "yuv420p", "-g", "30"]);
+    if encoder == "libx264" {
+        cmd.args([
+            "-preset",
+            "ultrafast",
+            "-keyint_min",
+            "30",
+            "-sc_threshold",
+            "0",
+            "-bf",
+            "2",
+        ]);
+    } else {
+        cmd.args(["-b:v", "800k"]);
+    }
 
     if audio_tracks > 0 {
         cmd.args(["-c:a", "aac", "-ac", "2", "-ar", "48000", "-b:a", "128k"]);
@@ -221,10 +253,12 @@ fn generate_real_h264_two_track_aac_snapshot_with_bframes() -> ReplaySnapshot {
         }
     }
 
-    assert!(
-        saw_bframe_reorder,
-        "test fixture must exercise B-frames with dts_us < pts_us"
-    );
+    if require_bframe_fixture() {
+        assert!(
+            saw_bframe_reorder,
+            "test fixture must exercise B-frames with dts_us < pts_us"
+        );
+    }
     assert!(
         video_packets.first().is_some_and(|p| p.is_keyframe),
         "first video packet must be IDR keyframe"
@@ -383,7 +417,7 @@ fn muxer_writes_crash_safe_fmp4_with_bframe_dts_and_multi_track_audio() {
 
     // Review Focus #3: verify demuxed packets preserve B-frame dts < pts, strict per-stream DTS
     // monotonicity, and rebase near 0us despite +15s source snapshot timestamps.
-    assert_demuxed_packet_invariants(&dest, true, true);
+    assert_demuxed_packet_invariants(&dest, true, require_bframe_fixture());
 
     let mut decoder = ClipDecoder::open(&dest, false).unwrap();
     let probe = decoder.probe_info();
@@ -428,7 +462,7 @@ fn muxer_writes_mkv_with_bframes_and_preserves_track_metadata() {
     assert_eq!(meta.container, ContainerFormat::Mkv);
     assert_eq!(meta.audio_track_count, 2);
 
-    assert_demuxed_packet_invariants(&dest, false, true);
+    assert_demuxed_packet_invariants(&dest, false, require_bframe_fixture());
 
     let mut decoder = ClipDecoder::open(&dest, false).unwrap();
     let probe = decoder.probe_info();
