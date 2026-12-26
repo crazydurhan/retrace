@@ -55,7 +55,8 @@ void main(uint3 tid : SV_DispatchThreadID)
     }
 
     float4 src = src_scrgb.Load(int3(tid.xy, 0));
-    float3 normalized = max(src.rgb * sdr_white_scale, 0.0);
+    float3 scaled = src.rgb * sdr_white_scale;
+    float3 normalized = min(max(isnan(scaled) ? 0.0 : scaled, 0.0), 65504.0);
     float3 mapped = tonemap_hdr_shoulder(normalized);
     float3 srgb = linear_to_srgb(mapped);
     dst_sdr[tid.xy] = float4(srgb, 1.0);

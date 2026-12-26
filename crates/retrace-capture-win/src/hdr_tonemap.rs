@@ -44,7 +44,12 @@ pub fn tonemap_scrgb_pixel(rgb: [f32; 3], windows_sdr_white_level_nits: f32) -> 
     let scale = compute_sdr_white_scale(windows_sdr_white_level_nits);
     let mut out = [0.0f32; 3];
     for i in 0..3 {
-        let normalized = (rgb[i] * scale).max(0.0);
+        let scaled = rgb[i] * scale;
+        let normalized = if scaled.is_nan() {
+            0.0
+        } else {
+            scaled.clamp(0.0, 65_504.0)
+        };
         let mapped = tonemap_hdr_shoulder_scalar(normalized);
         out[i] = linear_to_srgb_scalar(mapped);
     }
@@ -93,9 +98,10 @@ mod win_impl {
     use windows::Win32::Graphics::Direct3D::ID3DBlob;
     use windows::Win32::Graphics::Direct3D11::{
         D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_SHADER_RESOURCE, D3D11_BIND_UNORDERED_ACCESS,
-        D3D11_BUFFER_DESC, D3D11_CPU_ACCESS_WRITE, D3D11_FORMAT_SUPPORT_SHADER_SAMPLE,
-        D3D11_FORMAT_SUPPORT_TYPED_UNORDERED_ACCESS_VIEW, D3D11_MAP_WRITE_DISCARD,
-        D3D11_MAPPED_SUBRESOURCE, D3D11_SHADER_RESOURCE_VIEW_DESC,
+        D3D11_BUFFER_DESC, D3D11_CPU_ACCESS_WRITE, D3D11_FEATURE_DATA_FORMAT_SUPPORT2,
+        D3D11_FEATURE_FORMAT_SUPPORT2, D3D11_FORMAT_SUPPORT_SHADER_SAMPLE,
+        D3D11_FORMAT_SUPPORT_TYPED_UNORDERED_ACCESS_VIEW, D3D11_FORMAT_SUPPORT2_UAV_TYPED_STORE,
+        D3D11_MAP_WRITE_DISCARD, D3D11_MAPPED_SUBRESOURCE, D3D11_SHADER_RESOURCE_VIEW_DESC,
         D3D11_SHADER_RESOURCE_VIEW_DESC_0, D3D11_TEX2D_SRV, D3D11_TEX2D_UAV, D3D11_TEXTURE2D_DESC,
         D3D11_UAV_DIMENSION_TEXTURE2D, D3D11_UNORDERED_ACCESS_VIEW_DESC,
         D3D11_UNORDERED_ACCESS_VIEW_DESC_0, D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC, ID3D11Buffer,
@@ -351,7 +357,21 @@ mod win_impl {
     fn choose_uav_output_format(device: &ID3D11Device) -> DXGI_FORMAT {
         let required = (D3D11_FORMAT_SUPPORT_TYPED_UNORDERED_ACCESS_VIEW.0
             | D3D11_FORMAT_SUPPORT_SHADER_SAMPLE.0) as u32;
-        if let Ok(support) = unsafe { device.CheckFormatSupport(DXGI_FORMAT_B8G8R8A8_UNORM) }
+        let mut support2 = D3D11_FEATURE_DATA_FORMAT_SUPPORT2 {
+            InFormat: DXGI_FORMAT_B8G8R8A8_UNORM,
+            OutFormatSupport2: 0,
+        };
+        let has_typed_store = unsafe {
+            device.CheckFeatureSupport(
+                D3D11_FEATURE_FORMAT_SUPPORT2,
+                (&mut support2 as *mut D3D11_FEATURE_DATA_FORMAT_SUPPORT2).cast(),
+                std::mem::size_of::<D3D11_FEATURE_DATA_FORMAT_SUPPORT2>() as u32,
+            )
+        }
+        .is_ok()
+            && (support2.OutFormatSupport2 & D3D11_FORMAT_SUPPORT2_UAV_TYPED_STORE.0 as u32) != 0;
+        if has_typed_store
+            && let Ok(support) = unsafe { device.CheckFormatSupport(DXGI_FORMAT_B8G8R8A8_UNORM) }
             && (support & required) == required
         {
             return DXGI_FORMAT_B8G8R8A8_UNORM;

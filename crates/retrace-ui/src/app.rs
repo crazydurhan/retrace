@@ -346,6 +346,10 @@ impl RetraceApp {
                     .update(cx, |app, cx| {
                         let mut changed = false;
                         let prev_saved_seq = app.state.last_saved_seq;
+                        let prev_output_dir = app
+                            .state
+                            .config_loaded
+                            .then(|| app.state.config.replay.output_dir.clone());
 
                         let Some(ipc) = app.ipc.as_mut() else {
                             return false;
@@ -359,7 +363,15 @@ impl RetraceApp {
                             changed = true;
                         }
 
-                        if app.state.last_saved_seq != prev_saved_seq {
+                        let output_dir_changed = prev_output_dir.as_deref().is_some_and(|prev| {
+                            prev != app.state.config.replay.output_dir.as_path()
+                        });
+                        if output_dir_changed {
+                            app.clips_synced_once = false;
+                            app.refresh_gallery(true, cx);
+                        }
+
+                        if app.state.last_saved_seq != prev_saved_seq && !output_dir_changed {
                             app.refresh_recent_clips(cx);
                             if app.state.active_tab == AppTab::Clips || app.clips_synced_once {
                                 app.refresh_gallery(false, cx);
@@ -636,6 +648,9 @@ impl RetraceApp {
                     Ok(snapshot) => {
                         app.clips_list = snapshot.clips;
                         app.clips_app_names = snapshot.app_names;
+                        if sync_dir {
+                            app.refresh_recent_clips(cx);
+                        }
 
                         if let Some(target_id) = app.pending_select_clip_id.take() {
                             if let Some(found) =
