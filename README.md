@@ -3,7 +3,7 @@
 </p>
 
 <h3 align="center">
-  Windows 10/11 için hızlı, sade ve kesintisiz Instant Replay (<code>Alt+F10</code>) uygulaması.
+  Windows 10/11 için hızlı, sade ve kesintisiz Instant Replay uygulaması.
 </h3>
 
 <p align="center">
@@ -17,7 +17,7 @@
 
 ---
 
-**Retrace**, NVIDIA ShadowPlay ve AMD ReLive gibi hantal veya kendi kendine kapanan kayıt araçlarına alternatif olarak **Rust** ve **GPU hızlandırmalı GPUI** arayüzüyle geliştirildi. Oyun oynarken veya masaüstündeyken son dakikalarınızı RAM'de tutar; `Alt+F10` tuşuna bastığınız anda FPS kaybı yaşatmadan ve diskinizi boşuna yormadan klibi kaydeder.
+**Retrace**, NVIDIA ShadowPlay ve AMD ReLive gibi hantal veya kendi kendine kapanan kayıt araçlarına alternatif olarak **Rust** ve **GPU hızlandırmalı GPUI** arayüzüyle geliştirildi. Oyun oynarken veya masaüstündeyken son dakikalarınızı RAM'de tutar; atadığınız kısayola bastığınız anda FPS kaybı yaşatmadan ve diskinizi boşuna yormadan klibi kaydeder.
 
 ## Neden Retrace?
 
@@ -64,7 +64,7 @@ Günlük kullanım için **Basit**, detay isteyenler için **Gelişmiş** görü
 
 1. [**Retrace-Setup-0.1.0-x64.exe**](https://github.com/crazydurhan/retrace/releases/download/v0.1.0/Retrace-Setup-0.1.0-x64.exe) dosyasını indirin (**48.14 MB**).
 2. Kurulumu çalıştırın (yönetici izni gerekmez).
-3. Sistem tepsisinden veya Başlat Menüsü'nden **Retrace**'i açın; `Alt+F10` ile anında klip almaya başlayın.
+3. Sistem tepsisinden veya Başlat Menüsü'nden **Retrace**'i açın; **Ayarlar → Kısayollar** bölümünden istediğiniz tuş kombinasyonunu atayıp anında klip almaya başlayın.
 
 > **Sistem Gereksinimleri:** Windows 10 (2004 / Build 19041+; uygulama bazlı ses için Build 20348+) veya Windows 11 (64-bit).
 
