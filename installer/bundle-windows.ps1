@@ -173,7 +173,8 @@ if (-not $DumpbinCmd -and -not $ObjdumpCmd) {
 }
 
 # 3. Scan copied FFmpeg DLLs (specifically avcodec-*.dll & siblings) for GPL/nonfree build flags & encoder markers.
-# Note: use negative lookbehind (?<!L) before "GPL version" so "LGPL version 2.1" does not false-positive.
+# Note: use negative lookbehind (?<!L) before "GPL version" so "LGPL version 2.1" does not false-positive,
+# and (?<!--disable-) before lib* names so FFmpeg's embedded configure "--disable-lib*" flags do not false-positive.
 $ForbiddenBytePatterns = @(
     '--enable-gpl',
     '--enable-nonfree',
@@ -181,10 +182,10 @@ $ForbiddenBytePatterns = @(
     '\bx264_encoder_open(?:_\d+)?\b',
     '\bx265_encoder_open(?:_\d+)?\b',
     '\bx265_api_get(?:_\d+)?\b',
-    '\blibx264',
-    '\blibx265',
-    '\blibxvid(?:core|[-_\d]+)?\b',
-    '\blibfdk[-_]aac'
+    '(?<!--disable-)\blibx264',
+    '(?<!--disable-)\blibx265',
+    '(?<!--disable-)\blibxvid(?:core|[-_\d]+)?\b',
+    '(?<!--disable-)\blibfdk[-_]aac'
 )
 
 foreach ($dll in $CopiedDlls) {
