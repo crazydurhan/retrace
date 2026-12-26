@@ -88,7 +88,7 @@ impl IpcBridge {
                     Ok(rt) => rt,
                     Err(err) => {
                         let _ = incoming_tx.try_send(IpcIncoming::Status(ConnectionStatus::Error(
-                            format!("Tokio runtime başlatılamadı: {err}"),
+                            format!("Failed to start the Tokio runtime: {err}"),
                         )));
                         return;
                     }
@@ -179,7 +179,7 @@ fn drain_disconnected_commands(
             UiIpcCommand::Request(req) => {
                 let _ = incoming_tx.try_send(IpcIncoming::RequestFailed {
                     request: req,
-                    error: "Motor bağlantısı kurulamadı".to_string(),
+                    error: "Could not connect to the engine".to_string(),
                 });
             }
         }
@@ -278,7 +278,7 @@ async fn worker_loop(
                     Some(UiIpcCommand::Request(req)) => {
                         let _ = incoming_tx.try_send(IpcIncoming::RequestFailed {
                             request: req,
-                            error: "Motor henüz bağlı değil".to_string(),
+                            error: "The engine is not connected yet".to_string(),
                         });
                     }
                 }
@@ -331,7 +331,7 @@ async fn run_session(
                                 request: req,
                                 error: err.to_string(),
                             });
-                            fail_pending(&mut pending, incoming_tx, "Bağlantı kesildi");
+                            fail_pending(&mut pending, incoming_tx, "Connection lost");
                             return false;
                         }
                         pending.insert(id, *req);

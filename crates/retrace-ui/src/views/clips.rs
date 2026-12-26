@@ -44,7 +44,7 @@ fn render_sidebar(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoEl
     let mut app_chips = Vec::with_capacity(app.clips_app_names.len() + 1);
     app_chips.push(render_app_filter_chip(
         gpui_kit::ElementId::from("filter-app-all"),
-        "Tümü".to_string(),
+        "All".to_string(),
         active_app.is_none(),
         None,
         cx,
@@ -61,14 +61,14 @@ fn render_sidebar(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoEl
     }
 
     let list_body = if app.clips_loading && app.clips_list.is_empty() {
-        sidebar_empty_message("Klipler yükleniyor...")
+        sidebar_empty_message("Loading clips...")
     } else if app.clips_list.is_empty() {
         let has_filter = !app.clips_filter.search_query.trim().is_empty()
             || app.clips_filter.selected_app.is_some();
         if has_filter {
-            sidebar_empty_message("Filtreyle eşleşen klip yok")
+            sidebar_empty_message("No clips match the filter")
         } else {
-            sidebar_empty_message("Henüz kaydedilmiş klip yok")
+            sidebar_empty_message("No saved clips yet")
         }
     } else {
         let rows = app
@@ -110,7 +110,7 @@ fn render_sidebar(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoEl
                         .text_sm()
                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                         .text_color(theme::text_primary())
-                        .child(format!("Klipler ({})", app.clips_list.len())),
+                        .child(format!("Clips ({})", app.clips_list.len())),
                 )
                 .child(
                     Button::new("clips-refresh-btn")
@@ -130,7 +130,7 @@ fn render_sidebar(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoEl
                     div()
                         .text_xs()
                         .text_color(theme::text_muted())
-                        .child("Arama:"),
+                        .child("Search:"),
                 )
                 .child(Input::new(&app.clips_search_input).cleanable(true)),
         )
@@ -379,12 +379,12 @@ fn render_viewport(app: &RetraceApp) -> impl IntoElement {
             .into_any_element()
     } else {
         let message = match (&app.selected_clip, &snap.status) {
-            (None, _) => "Önizlemek için soldaki listeden bir klip seçin.".to_string(),
-            (Some(_), PlayerStatus::Loading) => "Video yükleniyor...".to_string(),
-            (Some(_), PlayerStatus::Error(err)) => format!("Oynatılamadı: {err}"),
-            (Some(_), PlayerStatus::Idle) => "Video oynatıcı hazır.".to_string(),
+            (None, _) => "Select a clip from the list to preview it.".to_string(),
+            (Some(_), PlayerStatus::Loading) => "Loading video...".to_string(),
+            (Some(_), PlayerStatus::Error(err)) => format!("Playback failed: {err}"),
+            (Some(_), PlayerStatus::Idle) => "Video player ready.".to_string(),
             (Some(_), PlayerStatus::Playing | PlayerStatus::Paused | PlayerStatus::Ended) => {
-                "Video karesi bekleniyor...".to_string()
+                "Waiting for a video frame...".to_string()
             }
         };
         div()
@@ -585,12 +585,12 @@ fn render_trim_and_audio_panel(app: &RetraceApp, cx: &mut Context<RetraceApp>) -
             .border_color(theme::border_subtle())
             .text_xs()
             .text_color(theme::text_muted())
-            .child("Kırpma ve ses kanalı seçenekleri bir klip seçildiğinde etkinleşir.");
+            .child("Select a clip to see trim and audio track options.");
     };
 
     let start_label = format_timestamp_ms(trim.start_ms);
     let end_label = format_timestamp_ms(trim.end_ms);
-    let summary_label = format!("(~{}, GOP)", trim.format_selected_duration_tr());
+    let summary_label = format!("(~{}, GOP)", trim.format_selected_duration());
     let downmix = trim.downmix_to_stereo;
     let enabled_count = trim.enabled_track_indices().len();
 
@@ -599,7 +599,7 @@ fn render_trim_and_audio_panel(app: &RetraceApp, cx: &mut Context<RetraceApp>) -
             div()
                 .text_xs()
                 .text_color(theme::text_muted())
-                .child("Ses kanalı yok")
+                .child("No audio tracks")
                 .into_any_element(),
         ]
     } else {
@@ -640,16 +640,16 @@ fn render_trim_and_audio_panel(app: &RetraceApp, cx: &mut Context<RetraceApp>) -
                         .text_xs()
                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                         .text_color(theme::text_primary())
-                        .child("Kırpma:"),
+                        .child("Trim:"),
                 )
                 .child(trim_handle_group(
                     "trim-start",
-                    "Baş",
+                    "Start",
                     start_label,
                     true,
                     cx,
                 ))
-                .child(trim_handle_group("trim-end", "Son", end_label, false, cx))
+                .child(trim_handle_group("trim-end", "End", end_label, false, cx))
                 .child(
                     div()
                         .px(px(theme::space_sm()))
@@ -674,7 +674,7 @@ fn render_trim_and_audio_panel(app: &RetraceApp, cx: &mut Context<RetraceApp>) -
                         .text_xs()
                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                         .text_color(theme::text_primary())
-                        .child("Ses Kanalları:"),
+                        .child("Audio Tracks:"),
                 )
                 .children(track_controls),
         )
@@ -689,11 +689,11 @@ fn render_trim_and_audio_panel(app: &RetraceApp, cx: &mut Context<RetraceApp>) -
                         .text_xs()
                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                         .text_color(theme::text_primary())
-                        .child("Ses Çıktısı:"),
+                        .child("Audio Output:"),
                 )
                 .child(
                     Radio::new("export-downmix-radio")
-                        .label("Tek Kanal Birleştir (Paylaşım)")
+                        .label("Merge to Single Track (Share)")
                         .checked(downmix)
                         .disabled(enabled_count == 0)
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -702,7 +702,7 @@ fn render_trim_and_audio_panel(app: &RetraceApp, cx: &mut Context<RetraceApp>) -
                 )
                 .child(
                     Radio::new("export-separate-radio")
-                        .label("Ayrı Koru")
+                        .label("Keep Separate")
                         .checked(!downmix)
                         .disabled(enabled_count == 0)
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -713,7 +713,7 @@ fn render_trim_and_audio_panel(app: &RetraceApp, cx: &mut Context<RetraceApp>) -
                     div()
                         .text_xs()
                         .text_color(theme::text_muted())
-                        .child("(Sessiz dışa aktarma)")
+                        .child("(Export without audio)")
                 })),
         )
 }
@@ -767,11 +767,7 @@ fn trim_handle_group(
         .child(
             Button::new((id_prefix, 2usize))
                 .outline()
-                .label(if is_start {
-                    "Burayı Baş"
-                } else {
-                    "Burayı Son"
-                })
+                .label(if is_start { "Set Start" } else { "Set End" })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.set_trim_bound_to_playhead(is_start, cx);
                 })),
@@ -795,7 +791,7 @@ fn render_action_bar(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl Int
             .child(
                 Button::new("confirm-delete-clip-btn")
                     .danger()
-                    .label("Emin misiniz? Sil")
+                    .label("Confirm Delete")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.confirm_delete_selected_clip(cx);
                     })),
@@ -803,7 +799,7 @@ fn render_action_bar(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl Int
             .child(
                 Button::new("cancel-delete-clip-btn")
                     .ghost()
-                    .label("İptal")
+                    .label("Cancel")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.delete_confirm_id = None;
                         cx.notify();
@@ -813,7 +809,7 @@ fn render_action_bar(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl Int
     } else {
         Button::new("delete-clip-btn")
             .danger()
-            .label("Sil")
+            .label("Delete")
             .disabled(!has_clip)
             .on_click(cx.listener(|this, _, _, cx| {
                 if let Some(clip) = &this.selected_clip {
@@ -840,9 +836,9 @@ fn render_action_bar(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl Int
                     Button::new("trim-clip-btn")
                         .primary()
                         .label(if app.trim_in_flight {
-                            "Kırpılıyor..."
+                            "Trimming..."
                         } else {
-                            "✂ Kayıpsız Kırp (Anında)"
+                            "✂ Lossless Trim (Instant)"
                         })
                         .disabled(!can_trim)
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -852,7 +848,7 @@ fn render_action_bar(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl Int
                 .child(
                     Button::new("copy-clip-btn")
                         .outline()
-                        .label("Dosyayı Kopyala")
+                        .label("Copy File")
                         .disabled(!has_clip)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.copy_selected_clip(cx);
@@ -861,7 +857,7 @@ fn render_action_bar(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl Int
                 .child(
                     Button::new("reveal-clip-btn")
                         .outline()
-                        .label("Klasörde Göster")
+                        .label("Show in Folder")
                         .disabled(!has_clip)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.reveal_selected_clip(cx);

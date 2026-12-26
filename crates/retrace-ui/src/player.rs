@@ -54,7 +54,7 @@ pub struct GallerySnapshot {
 pub struct ClipsFilterState {
     /// Free-text substring matched against clip filename or application name.
     pub search_query: String,
-    /// Optional exact application filter (`None` means `Tümü`).
+    /// Optional exact application filter (`None` means `All`).
     pub selected_app: Option<String>,
 }
 
@@ -260,9 +260,9 @@ impl TrimRangeState {
         (self.end_ms as f64 / self.duration_ms as f64).clamp(0.0, 1.0) as f32
     }
 
-    /// Formats the selected duration in concise Turkish decimal seconds (e.g. `"36.5 sn"`).
-    pub fn format_selected_duration_tr(&self) -> String {
-        format!("{:.1} sn", self.selected_duration_ms() as f64 / 1000.0)
+    /// Formats the selected duration in concise decimal seconds (e.g. `"36.5 s"`).
+    pub fn format_selected_duration(&self) -> String {
+        format!("{:.1} s", self.selected_duration_ms() as f64 / 1000.0)
     }
 }
 
@@ -838,7 +838,7 @@ impl Drop for ClipPlayerController {
 fn friendly_decode_error(err: &RetraceError) -> String {
     let raw = err.to_string();
     if raw.contains("ffmpeg feature disabled") {
-        "FFmpeg özelliği devre dışı — video oynatma kullanılamıyor.".to_string()
+        "The FFmpeg feature is disabled, so video playback is unavailable.".to_string()
     } else {
         raw
     }
@@ -1677,7 +1677,7 @@ fn normalize_win_path(path: &Path) -> String {
 pub fn copy_file_to_clipboard(path: &Path) -> Result<(), RetraceError> {
     if !path.exists() {
         return Err(RetraceError::InvalidArgument(format!(
-            "dosya bulunamadı: {}",
+            "file not found: {}",
             path.display()
         )));
     }
@@ -1708,14 +1708,13 @@ pub fn copy_file_to_clipboard(path: &Path) -> Result<(), RetraceError> {
         let total_size = header_size + data_size;
 
         unsafe {
-            let hmem = GlobalAlloc(GHND, total_size).map_err(|e| {
-                RetraceError::InvalidArgument(format!("GlobalAlloc başarısız: {e}"))
-            })?;
+            let hmem = GlobalAlloc(GHND, total_size)
+                .map_err(|e| RetraceError::InvalidArgument(format!("GlobalAlloc failed: {e}")))?;
             let mem_ptr = GlobalLock(hmem).cast::<u8>();
             if mem_ptr.is_null() {
                 let _ = GlobalFree(Some(hmem));
                 return Err(RetraceError::InvalidArgument(
-                    "GlobalLock başarısız".to_string(),
+                    "GlobalLock failed".to_string(),
                 ));
             }
 
@@ -1736,7 +1735,7 @@ pub fn copy_file_to_clipboard(path: &Path) -> Result<(), RetraceError> {
             if let Err(err) = OpenClipboard(None) {
                 let _ = GlobalFree(Some(hmem));
                 return Err(RetraceError::InvalidArgument(format!(
-                    "Pano açılamadı: {err}"
+                    "Could not open the clipboard: {err}"
                 )));
             }
 
@@ -1744,7 +1743,7 @@ pub fn copy_file_to_clipboard(path: &Path) -> Result<(), RetraceError> {
                 let _ = CloseClipboard();
                 let _ = GlobalFree(Some(hmem));
                 return Err(RetraceError::InvalidArgument(format!(
-                    "Pano temizlenemedi: {err}"
+                    "Could not clear the clipboard: {err}"
                 )));
             }
 
@@ -1754,7 +1753,7 @@ pub fn copy_file_to_clipboard(path: &Path) -> Result<(), RetraceError> {
                 // Ownership stays with caller only when SetClipboardData fails.
                 let _ = GlobalFree(Some(hmem));
                 return Err(RetraceError::InvalidArgument(format!(
-                    "Dosya panoya kopyalanamadı: {err}"
+                    "Could not copy the file to the clipboard: {err}"
                 )));
             }
         }
@@ -1765,7 +1764,7 @@ pub fn copy_file_to_clipboard(path: &Path) -> Result<(), RetraceError> {
     {
         let _ = path;
         Err(RetraceError::InvalidArgument(
-            "Dosya panoya kopyalama yalnızca Windows'ta desteklenir.".to_string(),
+            "Copying files to the clipboard is only supported on Windows.".to_string(),
         ))
     }
 }
@@ -1774,7 +1773,7 @@ pub fn copy_file_to_clipboard(path: &Path) -> Result<(), RetraceError> {
 pub fn reveal_in_file_manager(path: &Path) -> Result<(), RetraceError> {
     if !path.exists() {
         return Err(RetraceError::InvalidArgument(format!(
-            "dosya bulunamadı: {}",
+            "file not found: {}",
             path.display()
         )));
     }
@@ -1787,7 +1786,7 @@ pub fn reveal_in_file_manager(path: &Path) -> Result<(), RetraceError> {
         std::process::Command::new("explorer.exe")
             .raw_arg(format!("/select,\"{clean}\""))
             .spawn()
-            .map_err(|e| RetraceError::InvalidArgument(format!("Explorer başlatılamadı: {e}")))?;
+            .map_err(|e| RetraceError::InvalidArgument(format!("Could not start Explorer: {e}")))?;
         Ok(())
     }
 
@@ -1797,7 +1796,9 @@ pub fn reveal_in_file_manager(path: &Path) -> Result<(), RetraceError> {
         std::process::Command::new("xdg-open")
             .arg(target)
             .spawn()
-            .map_err(|e| RetraceError::InvalidArgument(format!("Klasör açılamadı: {e}")))?;
+            .map_err(|e| {
+                RetraceError::InvalidArgument(format!("Could not open the folder: {e}"))
+            })?;
         Ok(())
     }
 }

@@ -46,15 +46,15 @@ impl TrayStatus {
 /// User actions triggered from the system tray icon or its context menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TrayAction {
-    /// Launch or focus the sibling `retrace-ui.exe` desktop window (`"Retrace'i Aç"`).
+    /// Launch or focus the sibling `retrace-ui.exe` desktop window (`"Open Retrace"`).
     OpenUi,
-    /// Flush and save the replay buffer immediately (`"Şimdi Kaydet (Alt+F10)"`).
+    /// Flush and save the replay buffer immediately (`"Save Now (Ctrl+Alt+R)"`).
     SaveReplay,
-    /// Start or stop background replay buffering (`"Tamponu Durdur/Başlat"`).
+    /// Start or stop background replay buffering (`"Stop/Start Buffer"`).
     ToggleBuffer,
-    /// Open the configured clips directory in Explorer (`"Klip Klasörünü Aç"`).
+    /// Open the configured clips directory in Explorer (`"Open Clips Folder"`).
     OpenClipsFolder,
-    /// Gracefully shut down `retrace-engine` (`"Çıkış"`).
+    /// Gracefully shut down `retrace-engine` (`"Exit"`).
     Exit,
 }
 
@@ -62,12 +62,12 @@ pub enum TrayAction {
 pub fn format_tray_tooltip(telemetry: &EngineTelemetry) -> String {
     match TrayStatus::from_telemetry(telemetry) {
         TrayStatus::Buffering => format!(
-            "Retrace • Kaydediliyor ({:.0} sn • {:.1} MB)",
+            "Retrace • Recording ({:.0} s • {:.1} MB)",
             telemetry.buffered_secs, telemetry.buffer_ram_mb
         ),
-        TrayStatus::Recovering => "Retrace • Yakalama kurtarılıyor...".to_string(),
-        TrayStatus::HotkeyConflict => "Retrace • Kısayol çakışması tespit edildi".to_string(),
-        TrayStatus::Stopped => "Retrace • Tampon durduruldu".to_string(),
+        TrayStatus::Recovering => "Retrace • Recovering capture...".to_string(),
+        TrayStatus::HotkeyConflict => "Retrace • Hotkey conflict detected".to_string(),
+        TrayStatus::Stopped => "Retrace • Buffer stopped".to_string(),
     }
 }
 
@@ -375,16 +375,16 @@ mod win_impl {
         let _com = ComStaGuard::enter();
         let thread_id = unsafe { GetCurrentThreadId() };
 
-        let item_open_ui = MenuItem::new("Retrace'i Aç", true, None);
-        let item_save = MenuItem::new(format!("Şimdi Kaydet ({initial_hotkey})"), true, None);
+        let item_open_ui = MenuItem::new("Open Retrace", true, None);
+        let item_save = MenuItem::new(format!("Save Now ({initial_hotkey})"), true, None);
         let toggle_label = if initial_status == TrayStatus::Stopped {
-            "Tamponu Başlat"
+            "Start Buffer"
         } else {
-            "Tamponu Durdur"
+            "Stop Buffer"
         };
         let item_toggle = MenuItem::new(toggle_label, true, None);
-        let item_folder = MenuItem::new("Klip Klasörünü Aç", true, None);
-        let item_exit = MenuItem::new("Çıkış", true, None);
+        let item_folder = MenuItem::new("Open Clips Folder", true, None);
+        let item_exit = MenuItem::new("Exit", true, None);
 
         let menu = Menu::new();
         let sep1 = PredefinedMenuItem::separator();
@@ -413,7 +413,7 @@ mod win_impl {
         };
 
         let tray = match TrayIconBuilder::new()
-            .with_tooltip("Retrace • Hazır")
+            .with_tooltip("Retrace • Ready")
             .with_menu(Box::new(menu))
             .with_icon(icon)
             .with_menu_on_left_click(false)
@@ -459,11 +459,11 @@ mod win_impl {
                         current_status = upd.status;
                     }
                     let _ = tray.set_tooltip(Some(upd.tooltip));
-                    item_save.set_text(format!("Şimdi Kaydet ({})", upd.save_hotkey));
+                    item_save.set_text(format!("Save Now ({})", upd.save_hotkey));
                     item_toggle.set_text(if upd.is_buffering {
-                        "Tamponu Durdur"
+                        "Stop Buffer"
                     } else {
-                        "Tamponu Başlat"
+                        "Start Buffer"
                     });
                 }
                 continue;

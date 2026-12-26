@@ -15,13 +15,13 @@ use retrace_core::{
 
 /// Tooltip and diagnostic message explaining the Windows OS requirement for Process Loopback.
 pub const PROCESS_LOOPBACK_MIN_OS_TOOLTIP: &str =
-    "Uygulama bazlı ses yakalama Windows 10 21H2+ (Build 20348) veya Windows 11 gerektirir.";
+    "Per-app audio capture requires Windows build 20348 or later, such as Windows 11.";
 
 /// Roadmap label displayed when an AMD GPU is detected in V1.
-pub const V1_1_AMD_AMF_LABEL: &str = "AMD AMF — V1.1'de geliyor (HMFT aktif)";
+pub const V1_1_AMD_AMF_LABEL: &str = "AMD AMF — coming in V1.1 (HMFT active)";
 
 /// Roadmap label displayed when an Intel GPU is detected in V1.
-pub const V1_1_INTEL_ONEVPL_LABEL: &str = "Intel oneVPL — V1.1'de geliyor (HMFT aktif)";
+pub const V1_1_INTEL_ONEVPL_LABEL: &str = "Intel oneVPL — coming in V1.1 (HMFT active)";
 
 /// The 8 settings sections rendered in the left navigation rail.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
@@ -54,14 +54,14 @@ impl SettingsSection {
     #[inline]
     pub const fn label(self) -> &'static str {
         match self {
-            Self::General => "Genel",
-            Self::Appearance => "Görünüm",
+            Self::General => "General",
+            Self::Appearance => "Appearance",
             Self::Video => "Video",
-            Self::Encoder => "Kodlayıcı",
-            Self::Audio => "Ses",
-            Self::ReplayBuffer => "Tekrar Tamponu",
-            Self::Hotkeys => "Kısayollar",
-            Self::Notifications => "Bildirimler",
+            Self::Encoder => "Encoder",
+            Self::Audio => "Audio",
+            Self::ReplayBuffer => "Replay Buffer",
+            Self::Hotkeys => "Hotkeys",
+            Self::Notifications => "Notifications",
         }
     }
 
@@ -69,16 +69,16 @@ impl SettingsSection {
     #[inline]
     pub const fn description(self) -> &'static str {
         match self {
-            Self::General => "Başlangıç davranışı, sistem tepsisi ve arayüz dili.",
+            Self::General => "Startup behavior and system tray.",
             Self::Appearance => {
-                "Tema, vurgu rengi, arayüz yoğunluğu, köşe yuvarlaklığı ve panel görünürlüğü."
+                "Theme, accent color, interface density, corner radius, and panel visibility."
             }
-            Self::Video => "Monitör seçimi, çözünürlük, kare hızı ve HDR→SDR ton eşleme.",
-            Self::Encoder => "Donanım kodlayıcı, codec, oran kontrolü ve üretici ayarları.",
-            Self::Audio => "Varsayılan tek kanal miksaj veya 6 kanallı uygulama yönlendirme.",
-            Self::ReplayBuffer => "GOP-hizalı RAM halka tamponu, dosya formatı ve çıktı klasörü.",
-            Self::Hotkeys => "Küresel kısayol tuşları, anlık çakışma testi ve ham girdi yedeği.",
-            Self::Notifications => "Tıklama geçiren köşe bildirimi ve kayıt onay sesi.",
+            Self::Video => "Monitor, resolution, frame rate, and HDR→SDR tone mapping.",
+            Self::Encoder => "Hardware encoder, codec, rate control, and backend options.",
+            Self::Audio => "Single mixed track by default, or six tracks with per-app routing.",
+            Self::ReplayBuffer => "GOP-aligned RAM ring buffer, file format, and output folder.",
+            Self::Hotkeys => "Global hotkeys, instant conflict check, and raw input fallback.",
+            Self::Notifications => "Click-through corner notification and save sound.",
         }
     }
 
@@ -290,7 +290,7 @@ impl SettingsEditorState {
         self.save_in_flight = false;
         self.saved = committed;
         self.sync_dirty();
-        self.status_notice = Some((false, "✓ Ayarlar kaydedildi ve uygulandı.".to_string()));
+        self.status_notice = Some((false, "✓ Settings saved and applied.".to_string()));
     }
 
     /// Clears `save_in_flight` and surfaces a save failure notice.
@@ -337,7 +337,7 @@ impl SettingsEditorState {
         connected && config_loaded && !self.save_in_flight
     }
 
-    /// Returns `true` when `Kaydet & Uygula` should be enabled.
+    /// Returns `true` when `Save & Apply` should be enabled.
     #[inline]
     pub fn can_apply(&self, connected: bool, config_loaded: bool) -> bool {
         self.can_save_to_engine(connected, config_loaded) && self.dirty
@@ -376,19 +376,19 @@ impl SettingsEditorState {
             .count()
     }
 
-    /// Returns `true` when `Advanced` (`Gelişmiş`) mode is active.
+    /// Returns `true` when `Advanced` mode is active.
     #[inline]
     pub fn is_advanced(&self) -> bool {
         matches!(self.draft.settings_mode, SettingsMode::Advanced)
     }
 
-    /// Switches between `Basit` (`Simple`) and `Gelişmiş` (`Advanced`) modes.
+    /// Switches between `Simple` and `Advanced` modes.
     pub fn set_settings_mode(&mut self, mode: SettingsMode) {
         self.draft.settings_mode = mode;
         self.sync_dirty();
     }
 
-    /// Switches audio mode between `SingleMix` (`Tek Kanal`) and `MultiTrack` (`6 Kanal`).
+    /// Switches audio mode between `SingleMix` and `MultiTrack`.
     pub fn set_audio_mode(&mut self, mode: AudioMode) {
         self.draft.audio.mode = mode;
         self.refresh_validation();
@@ -396,7 +396,7 @@ impl SettingsEditorState {
 
     /// Returns `true` when the 6-track routing matrix and Process Loopback controls should show.
     ///
-    /// Shown whenever the user opts into `Çok Kanallı (6 Kanal)` or enables `Gelişmiş` mode.
+    /// Shown whenever the user opts into `Multi-Track (6 Tracks)` or enables `Advanced` mode.
     #[inline]
     pub fn show_audio_track_matrix(&self) -> bool {
         self.draft.audio.mode == AudioMode::MultiTrack || self.is_advanced()
@@ -407,11 +407,7 @@ impl SettingsEditorState {
         let adv = self.is_advanced();
         match section {
             SettingsSection::General => {
-                let mut fields = vec!["start_with_windows", "auto_start_buffer", "start_minimized"];
-                if adv {
-                    fields.push("language");
-                }
-                fields
+                vec!["start_with_windows", "auto_start_buffer", "start_minimized"]
             }
             SettingsSection::Appearance => vec![
                 "theme_preset",
@@ -557,7 +553,7 @@ impl SettingsEditorState {
         }
         let trimmed = process_name.trim();
         if trimmed.is_empty() {
-            return Err("Uygulama işlem adı boş olamaz (ör. Sohbet.exe).");
+            return Err("Enter an app process name (e.g. Chat.exe).");
         }
         let duplicate = self.draft.audio.sources.iter().any(|src| {
             matches!(
@@ -567,7 +563,7 @@ impl SettingsEditorState {
             )
         });
         if duplicate {
-            return Err("Bu uygulama zaten ses kaynaklarında ekli.");
+            return Err("This app is already an audio source.");
         }
         let mut tracks = [false; MAX_AUDIO_TRACKS];
         tracks[0] = true;
@@ -595,8 +591,8 @@ impl SettingsEditorState {
                 self.refresh_validation();
                 Ok(())
             }
-            Some(_) => Err("Ana sistem sesi veya mikrofon kaynağı kaldırılamaz."),
-            None => Err("Ses kaynağı bulunamadı."),
+            Some(_) => Err("The main system audio and microphone sources cannot be removed."),
+            None => Err("Audio source not found."),
         }
     }
 
@@ -633,7 +629,7 @@ impl SettingsEditorState {
             }
         }
         if !assigned {
-            return Err("Masaüstü ses kaynağı bulunamadı.");
+            return Err("Desktop audio source not found.");
         }
         self.refresh_validation();
         Ok(())
@@ -708,10 +704,10 @@ impl SettingsEditorState {
     /// Returns a compact Turkish display name for an audio source row.
     pub fn audio_source_label(source: &AudioSourceConfig) -> String {
         match source {
-            AudioSourceConfig::DesktopLoopback { .. } => "Masaüstü Sesi (Sistem)".to_string(),
-            AudioSourceConfig::Microphone { .. } => "Mikrofon".to_string(),
+            AudioSourceConfig::DesktopLoopback { .. } => "Desktop Audio (System)".to_string(),
+            AudioSourceConfig::Microphone { .. } => "Microphone".to_string(),
             AudioSourceConfig::AppProcessInclude { process_name, .. } => {
-                format!("Uygulama: {process_name}")
+                format!("App: {process_name}")
             }
         }
     }

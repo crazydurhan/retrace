@@ -376,8 +376,8 @@ mod win_main {
                 && let Some(toast) = &self.toast
             {
                 toast.show_alert(
-                    "Kısayol Çakışması",
-                    &format!("{hotkey} başka bir uygulama tarafından kullanılıyor"),
+                    "Hotkey Conflict",
+                    &format!("{hotkey} is already used by another application"),
                     PillAccent::Warning,
                     notif_cfg.corner,
                     notif_cfg.duration_ms.max(3_500),
@@ -402,7 +402,7 @@ mod win_main {
                 && let Some(toast) = &self.toast
             {
                 toast.show_alert(
-                    "Kodlayıcı Yedek Modu",
+                    "Encoder Fallback",
                     &format!("{requested} -> {active}"),
                     PillAccent::Warning,
                     notif_cfg.corner,
@@ -652,7 +652,7 @@ mod win_main {
 
         fn check_hotkey_availability(&self, hotkey: &str) -> (bool, Option<String>) {
             let Ok(candidate) = retrace_engine::hotkey::parse_hotkey_chord(hotkey) else {
-                return (false, Some("Geçersiz kısayol kombinasyonu.".to_string()));
+                return (false, Some("Invalid hotkey combination.".to_string()));
             };
             let current_cfg = self
                 .shared_config
@@ -937,14 +937,14 @@ mod win_main {
                 }
                 Err(err) => {
                     tracing::warn!(error = %err, "WASAPI audio start failed; continuing video-only");
-                    handle.notify_error("Ses Yakalama Hatası", &err.to_string());
+                    handle.notify_error("Audio Capture Error", &err.to_string());
                     handle.update_audio_tracks(Vec::new());
                     None
                 }
             },
             Err(err) => {
                 tracing::warn!(error = %err, "WASAPI audio init failed; continuing video-only");
-                handle.notify_error("Ses Yakalama Hatası", &err.to_string());
+                handle.notify_error("Audio Capture Error", &err.to_string());
                 handle.update_audio_tracks(Vec::new());
                 None
             }
@@ -1311,7 +1311,7 @@ mod win_main {
                                             if let Err(err) = toggle_h.toggle_buffer_async().await {
                                                 tracing::warn!(error = %err, "hotkey ToggleBuffer failed");
                                                 toggle_h.notify_error(
-                                                    "Tampon Değiştirilemedi",
+                                                    "Could Not Toggle Buffer",
                                                     &err.to_string(),
                                                 );
                                             }
@@ -1380,7 +1380,7 @@ mod win_main {
                                                 Ok(Ok(())) => {}
                                                 Ok(Err(err)) => {
                                                     tracing::warn!(error = %err, "failed to launch retrace-ui.exe");
-                                                    err_h.notify_error("Retrace UI Açılamadı", &err.to_string());
+                                                    err_h.notify_error("Could Not Open Retrace", &err.to_string());
                                                 }
                                                 Err(err) => {
                                                     tracing::warn!(error = %err, "spawn_retrace_ui task failed");
@@ -1405,7 +1405,7 @@ mod win_main {
                                             if let Err(err) = toggle_h.toggle_buffer_async().await {
                                                 tracing::warn!(error = %err, "tray ToggleBuffer failed");
                                                 toggle_h.notify_error(
-                                                    "Tampon Değiştirilemedi",
+                                                    "Could Not Toggle Buffer",
                                                     &err.to_string(),
                                                 );
                                             }
@@ -1425,7 +1425,7 @@ mod win_main {
                                                 Ok(Ok(())) => {}
                                                 Ok(Err(err)) => {
                                                     tracing::warn!(error = %err, "tray OpenClipsFolder failed");
-                                                    err_h.notify_error("Klasör Açılamadı", &err.to_string());
+                                                    err_h.notify_error("Could Not Open Folder", &err.to_string());
                                                 }
                                                 Err(err) => {
                                                     tracing::warn!(error = %err, "open_clips_folder task failed");
