@@ -57,11 +57,11 @@ cargo test --workspace
 
 Pre-built **`Retrace-Setup-0.1.0-x64.exe`** artifacts are produced by [`.github/workflows/ci.yml`](.github/workflows/ci.yml) on `windows-latest`.
 
-To package locally on Windows with Inno Setup 6, LLVM, and a BtbN **LGPL shared** FFmpeg 7.1 build:
+To package locally on Windows with Inno Setup 6, LLVM, and a BtbN **LGPL shared** FFmpeg 8.1 build:
 
 ```powershell
 pwsh -NoProfile -ExecutionPolicy Bypass -File installer/bundle-windows.ps1 `
-  -FfmpegBinDir "C:\path\to\ffmpeg-n7.1-win64-lgpl-shared\bin" `
+  -FfmpegBinDir "C:\path\to\ffmpeg-n8.1-win64-lgpl-shared\bin" `
   -RequireImportScan
 ```
 
