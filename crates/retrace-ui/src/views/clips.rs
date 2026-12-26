@@ -554,6 +554,24 @@ fn render_export_options(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl
         .children(source.map(|text| row("Video", note(text).into_any_element())))
         .child(row("Audio tracks", tracks))
         .child(row("Export as", export))
+        .child(row(
+            "Start at",
+            option_group([
+                option(
+                    "trim-keyframe",
+                    "Nearest keyframe, no quality loss",
+                    !trim.exact,
+                    cx.listener(|this, _, _, cx| this.set_trim_exact(false, cx)),
+                ),
+                option(
+                    "trim-exact",
+                    "Exact frame, re-encoded",
+                    trim.exact,
+                    cx.listener(|this, _, _, cx| this.set_trim_exact(true, cx)),
+                ),
+            ])
+            .into_any_element(),
+        ))
 }
 
 fn render_actions(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoElement {
@@ -625,7 +643,7 @@ fn render_actions(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoEl
                 .child(
                     main_key("trim-clip-btn", trim_label)
                         .off_when(!can_trim)
-                        .on_click(cx.listener(|this, _, _, cx| this.start_lossless_trim(cx))),
+                        .on_click(cx.listener(|this, _, _, cx| this.start_trim(cx))),
                 )
                 .child(
                     key("copy-clip-btn", "Copy file")

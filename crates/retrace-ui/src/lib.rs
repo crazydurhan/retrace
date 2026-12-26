@@ -10,3 +10,4 @@ pub mod player;
 pub mod settings;
 pub mod state;
 pub mod theme;
+pub mod updates;

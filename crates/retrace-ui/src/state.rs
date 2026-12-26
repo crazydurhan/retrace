@@ -99,6 +99,8 @@ pub struct UiAppState {
     pub last_recovery_detail: Option<String>,
     /// Confirmation notice text for the most recently saved clip.
     pub last_saved_clip_notice: Option<String>,
+    /// Newer version that can be downloaded, until the user dismisses it.
+    pub available_update: Option<String>,
     /// Last command or IPC error banner shown to the user.
     pub last_error_banner: Option<String>,
     /// When the latest clip was saved, used to run the strip's flyback animation once.
@@ -128,6 +130,7 @@ impl UiAppState {
             encoder_fallback: None,
             last_recovery_detail: None,
             last_saved_clip_notice: None,
+            available_update: None,
             last_error_banner: None,
             last_saved_at: None,
             last_saved_seq: 0,

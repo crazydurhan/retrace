@@ -7,8 +7,8 @@ This document describes the current feature set and planned work. Plans may chan
 - **Capture:** Continuous single-monitor recording with automatic recovery, HDR to SDR conversion, and hybrid graphics support.
 - **Encoding:** Hardware-accelerated H.264, HEVC, and AV1 through a native backend where available, with a universal backend for all major graphics cards.
 - **Audio:** A single mixed track by default, or up to six tracks with per-app capture and exclusion.
-- **Replay buffer:** RAM-based buffering with duration and memory limits, plus crash-safe MP4 and MKV writing.
-- **Interface:** Dashboard, clip gallery, player, lossless trimmer, appearance options, and hotkey recorder.
+- **Replay buffer:** RAM-based buffering with duration and memory limits, plus crash-safe MP4 and MKV writing. It can follow your games, save fixed lengths with their own hotkeys, and keep the clips within a space limit.
+- **Interface:** Dashboard, clip gallery, player, lossless and frame-accurate trimming, appearance options, and hotkey recorder.
 - **Installer:** Per-user installation without administrator rights.
 
 ## V1.1: Broader native encoding
@@ -21,4 +21,3 @@ This document describes the current feature set and planned work. Plans may chan
 
 - **Linux support:** Screen and per-app audio capture through PipeWire and desktop portals, with hardware encoding on Wayland and X11.
 - **Native 10-bit HDR:** HDR recording and playback with HEVC Main10 and 10-bit AV1.
-- **Frame-accurate trimming:** Optional GPU re-encoding for exact cut points, alongside the existing lossless trimmer.

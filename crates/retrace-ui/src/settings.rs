@@ -405,7 +405,12 @@ impl SettingsEditorState {
         let adv = self.is_advanced();
         match section {
             SettingsSection::General => {
-                vec!["start_with_windows", "record_when", "start_minimized"]
+                vec![
+                    "start_with_windows",
+                    "record_when",
+                    "start_minimized",
+                    "check_for_updates",
+                ]
             }
             SettingsSection::Appearance => vec![
                 "theme_preset",

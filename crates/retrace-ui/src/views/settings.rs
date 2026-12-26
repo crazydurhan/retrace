@@ -478,11 +478,25 @@ fn render_general_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> imp
             }),
         ));
 
+    let updates = section("Updates").child(setting_switch_row(
+        "gen-check-for-updates",
+        "Look for new versions",
+        "Asks GitHub when this window opens, and tells you on the dashboard. Nothing is \
+         downloaded by itself.",
+        cfg.check_for_updates,
+        cx.listener(|this, checked: &bool, _, cx| {
+            this.settings.draft.general.check_for_updates = *checked;
+            this.settings.refresh_validation();
+            cx.notify();
+        }),
+    ));
+
     div()
         .flex()
         .flex_col()
         .gap(px(theme::space_lg()))
         .child(card)
+        .child(updates)
 }
 
 fn render_video_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoElement {

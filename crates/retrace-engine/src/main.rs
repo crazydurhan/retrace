@@ -112,7 +112,7 @@ async fn main() {
 #[cfg(not(windows))]
 mod unix_main {
     use std::sync::Arc;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use retrace_core::{RetraceError, TracingNotifier};
     use retrace_engine::{EngineOrchestrator, EngineOrchestratorOptions, NullHardwareProvider};

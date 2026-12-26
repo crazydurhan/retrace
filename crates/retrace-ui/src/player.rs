@@ -124,6 +124,8 @@ pub struct TrimRangeState {
     pub enabled_tracks: Vec<bool>,
     /// Whether to downmix selected tracks into a single stereo AAC stream for easy sharing.
     pub downmix_to_stereo: bool,
+    /// Whether to start at the exact frame, which re-encodes the video.
+    pub exact: bool,
 }
 
 impl TrimRangeState {
@@ -138,6 +140,7 @@ impl TrimRangeState {
             track_names,
             enabled_tracks,
             downmix_to_stereo: true,
+            exact: false,
         }
     }
 
@@ -1625,7 +1628,7 @@ pub fn load_gallery_snapshot(
     Ok(GallerySnapshot { clips, app_names })
 }
 
-/// Runs [`LosslessTrimmer::trim_clip`] to a non-clobbering sibling path and registers the new
+/// Runs [`LosslessTrimmer::trim_clip`], or its exact variant, to a non-clobbering sibling path and registers the new
 /// output clip in `gallery.db`.
 pub fn trim_and_register_clip(
     data_dir: &Path,
@@ -1634,9 +1637,15 @@ pub fn trim_and_register_clip(
     start_us: ClockUs,
     end_us: ClockUs,
     audio_mode: AudioExportMode,
+    exact: bool,
 ) -> Result<(TrimResult, ClipRecord), RetraceError> {
     let dest = next_trimmed_path(src);
-    let result = LosslessTrimmer::trim_clip(src, &dest, start_us, end_us, audio_mode)?;
+    let trim = if exact {
+        LosslessTrimmer::trim_clip_exact
+    } else {
+        LosslessTrimmer::trim_clip
+    };
+    let result = trim(src, &dest, start_us, end_us, audio_mode)?;
     let db_path = data_dir.join("gallery.db");
     let thumb_dir = data_dir.join("thumbs");
     let mut store = GalleryStore::open(&db_path, &thumb_dir)?;

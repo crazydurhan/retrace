@@ -1,10 +1,10 @@
 ﻿; Retrace — Per-User Inno Setup 6 Installer Script (Windows x64)
-; Produces: installer\Output\Retrace-Setup-0.1.2-x64.exe
+; Produces: installer\Output\Retrace-Setup-0.2.0-x64.exe
 ; Zero UAC prompt (PrivilegesRequired=lowest), installs to %LocalAppData%\Programs\Retrace.
 ; Bundles only dynamically linked LGPL-2.1+ FFmpeg DLLs (no GPL x264/x265/postproc).
 
 #ifndef AppVersion
-  #define AppVersion "0.1.2"
+  #define AppVersion "0.2.0"
 #endif
 
 #ifndef StagingDir
@@ -106,7 +106,7 @@ begin
 end;
 
 { Asks the engine to finish and waits, so a clip being saved is written completely. Versions
-  before 0.1.2 have no quit event and are ended by the taskkill that follows. }
+  before 0.2.0 have no quit event and are ended by the taskkill that follows. }
 procedure QuitEngine();
 var
   QuitEvent: THandle;

@@ -759,6 +759,78 @@ fn trimmer_snaps_nonzero_start_to_keyframe_and_rebases_output() {
 }
 
 #[test]
+fn exact_trim_starts_at_the_requested_frame() {
+    fn frames(path: &Path) -> Vec<(i64, std::sync::Arc<[u8]>)> {
+        let mut decoder = ClipDecoder::open(path, false).unwrap();
+        std::iter::from_fn(|| decoder.next_video_frame().unwrap())
+            .map(|frame| (frame.pts_us.0, frame.rgba))
+            .collect()
+    }
+    fn difference(a: &[u8], b: &[u8]) -> u64 {
+        a.iter()
+            .zip(b)
+            .map(|(a, b)| u64::from(a.abs_diff(*b)))
+            .sum()
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let src = generate_ffmpeg_fixture_mp4(dir.path(), "source.mp4", 4, 2);
+    let source = frames(&src);
+    let first = source
+        .iter()
+        .position(|(pts, _)| *pts >= 1_490_000)
+        .unwrap();
+
+    for (name, audio, tracks) in [
+        (
+            "mix.mp4",
+            AudioExportMode::DownmixStereoAac {
+                track_indices: vec![0, 1],
+                bitrate_kbps: 192,
+            },
+            1,
+        ),
+        (
+            "separate.mkv",
+            AudioExportMode::KeepSelectedSeparate {
+                track_indices: vec![0, 1],
+            },
+            2,
+        ),
+        ("silent.mp4", AudioExportMode::MuteAll, 0),
+    ] {
+        let dst = dir.path().join(name);
+        let res = LosslessTrimmer::trim_clip_exact(
+            &src,
+            &dst,
+            ClockUs(1_500_000),
+            ClockUs(3_200_000),
+            audio,
+        )
+        .unwrap();
+        assert_eq!(res.actual_start_us, ClockUs(1_500_000));
+        assert_eq!(res.duration_ms, 1_700);
+        assert_eq!(res.video_packet_count, 51);
+        assert_demuxed_packet_invariants(&dst, true, false);
+        let probe = ClipDecoder::open(&dst, false).unwrap().probe_info();
+        assert_eq!(probe.audio_tracks.len(), tracks);
+
+        let output = frames(&dst);
+        assert_eq!(output.len(), 51, "{name}");
+        assert!(output[0].0 < 2_000, "{name} starts at {}", output[0].0);
+        for idx in [0, 25, 50] {
+            let own = difference(&output[idx].1, &source[first + idx].1);
+            for neighbor in [first + idx - 1, first + idx + 1] {
+                assert!(
+                    own < difference(&output[idx].1, &source[neighbor].1),
+                    "{name}: frame {idx} is not the requested one"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn decoder_seeks_and_mixes_selected_audio_tracks_for_live_preview() {
     let dir = tempfile::tempdir().unwrap();
     let src = generate_ffmpeg_fixture_mp4(dir.path(), "preview.mp4", 4, 2);

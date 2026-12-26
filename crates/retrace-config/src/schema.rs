@@ -87,6 +87,8 @@ pub struct GeneralConfig {
     pub record_in_games: bool,
     /// Start silently into the system tray without opening the UI window.
     pub start_minimized: bool,
+    /// Ask GitHub for a newer version when the window opens.
+    pub check_for_updates: bool,
     /// Preferred UI language code (`"auto"`, `"tr"`, `"en"`).
     pub language: String,
 }
@@ -98,6 +100,7 @@ impl Default for GeneralConfig {
             auto_start_buffer: true,
             record_in_games: false,
             start_minimized: true,
+            check_for_updates: true,
             language: "auto".to_string(),
         }
     }

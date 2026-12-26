@@ -4,16 +4,16 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.1.2)"
+        description: "Release tag (e.g. v0.2.0)"
         required: true
-        default: "v0.1.2"
+        default: "v0.2.0"
       run_id:
-        description: "CI workflow run ID containing Retrace-Setup-0.1.2-x64 artifact"
+        description: "CI workflow run ID containing Retrace-Setup-0.2.0-x64 artifact"
         required: true
       artifact_name:
         description: "Artifact name to publish"
         required: true
-        default: "Retrace-Setup-0.1.2-x64"
+        default: "Retrace-Setup-0.2.0-x64"
 
 permissions:
   contents: write
@@ -59,6 +59,12 @@ jobs:
 
           ### What's new
           - New look for the app, icon, and installer
+          - Separate hotkeys can save the last 30 seconds, minute, or 5 minutes
+          - Recording can start and stop with your games
+          - Clips can start at the exact frame when you trim them, at the cost of re-encoding
+          - A space limit can delete the oldest clips, except those you keep. It is off by default
+          - A new corner notification and save sound
+          - The dashboard tells you when a new version is available
           - Recording recovers by itself when the encoder stops working, and tells you if it cannot
           - The dashboard shows when the memory limit shortens your replay, and can raise it
           - The mouse cursor is now recorded, and can be turned off in the settings
@@ -77,7 +83,7 @@ jobs:
           - Hardware-accelerated encoding on all major graphics cards (H.264, HEVC, and AV1, depending on hardware)
           - Automatic HDR to SDR conversion and hybrid graphics support
           - Single-track or six-track audio, with per-app capture on Windows build 20348 or later
-          - Built-in clip gallery, player, and lossless trimmer
+          - Built-in clip gallery, player, and lossless or frame-accurate trimmer
           EOF
 
           if gh release view "${{ inputs.tag }}" -R "${{ github.repository }}" >/dev/null 2>&1; then

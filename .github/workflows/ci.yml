@@ -137,11 +137,11 @@ jobs:
 
       - name: Install, upgrade, and uninstall
         timeout-minutes: 10
-        run: ./installer/smoke-test.ps1 -Setup installer/Output/Retrace-Setup-0.1.2-x64.exe
+        run: ./installer/smoke-test.ps1 -Setup installer/Output/Retrace-Setup-0.2.0-x64.exe
 
       - name: Upload Windows setup installer artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Retrace-Setup-0.1.2-x64
-          path: installer/Output/Retrace-Setup-0.1.2-x64.exe
+          name: Retrace-Setup-0.2.0-x64
+          path: installer/Output/Retrace-Setup-0.2.0-x64.exe
           if-no-files-found: error

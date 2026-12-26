@@ -71,6 +71,8 @@ pub struct RetraceApp {
     _clips_query_task: Option<Task<()>>,
     _trim_task: Option<Task<()>>,
     _delete_task: Option<Task<()>>,
+    /// Set once this window has looked for a new version.
+    _update_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 
     // Clip Gallery, D3D11VA Player & Trimmer state
@@ -258,6 +260,7 @@ impl RetraceApp {
             _clips_query_task: None,
             _trim_task: None,
             _delete_task: None,
+            _update_task: None,
             _subscriptions: subscriptions,
             clips_filter: ClipsFilterState::default(),
             clips_list: Vec::new(),
@@ -336,6 +339,9 @@ impl RetraceApp {
                         let output_dir_changed = prev_output_dir.as_deref().is_some_and(|prev| {
                             prev != app.state.config.replay.output_dir.as_path()
                         });
+                        if app.state.config_loaded {
+                            app.look_for_update(cx);
+                        }
                         if output_dir_changed {
                             app.clips_synced_once = false;
                             app.refresh_gallery(true, cx);
@@ -785,6 +791,30 @@ impl RetraceApp {
         }
     }
 
+    /// Looks for a new version once per window, if the user allows it.
+    fn look_for_update(&mut self, cx: &mut Context<Self>) {
+        if self._update_task.is_some() || !self.state.config.general.check_for_updates {
+            return;
+        }
+        self._update_task = Some(cx.spawn(async move |this, cx| {
+            let newer = cx
+                .background_executor()
+                .spawn(async { retrace_ui::updates::newer_version() })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.state.available_update = newer;
+                cx.notify();
+            });
+        }));
+    }
+
+    pub(crate) fn set_trim_exact(&mut self, exact: bool, cx: &mut Context<Self>) {
+        if let Some(trim) = self.trim_state.as_mut() {
+            trim.exact = exact;
+            cx.notify();
+        }
+    }
+
     pub(crate) fn nudge_trim_bound(
         &mut self,
         is_start: bool,
@@ -815,7 +845,7 @@ impl RetraceApp {
         }
     }
 
-    pub(crate) fn start_lossless_trim(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn start_trim(&mut self, cx: &mut Context<Self>) {
         if self.trim_in_flight {
             return;
         }
@@ -828,16 +858,24 @@ impl RetraceApp {
         let start_us = trim.start_us();
         let end_us = trim.end_us();
         let audio_mode = trim.export_audio_mode();
+        let exact = trim.exact;
 
         self.trim_in_flight = true;
-        self.clips_status_banner = Some((false, "Trimming without quality loss...".to_string()));
+        let progress = if exact {
+            "Trimming to the exact frame. Long clips take a while..."
+        } else {
+            "Trimming without quality loss..."
+        };
+        self.clips_status_banner = Some((false, progress.to_string()));
         cx.notify();
 
         let task = cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    trim_and_register_clip(&data_dir, &src, &app_name, start_us, end_us, audio_mode)
+                    trim_and_register_clip(
+                        &data_dir, &src, &app_name, start_us, end_us, audio_mode, exact,
+                    )
                 })
                 .await;
 

@@ -1,4 +1,4 @@
-//! Keyframe-snapped lossless GOP trimmer with multi-track stream copy and optional
+//! Clip trimmer, keyframe-snapped and lossless or exact and re-encoded, with multi-track stream copy and optional
 //! share-ready stereo AAC-LC audio downmix.
 
 use std::path::{Path, PathBuf};
@@ -41,7 +41,7 @@ pub struct TrimResult {
     pub size_bytes: u64,
     /// Number of output audio tracks written.
     pub audio_track_count: usize,
-    /// Number of losslessly copied video packets written.
+    /// Number of video packets written.
     pub video_packet_count: usize,
 }
 
@@ -65,6 +65,31 @@ impl LosslessTrimmer {
         end_us: ClockUs,
         audio_mode: AudioExportMode,
     ) -> Result<TrimResult, RetraceError> {
+        Self::trim(src, dest, start_us, end_us, audio_mode, false)
+    }
+
+    /// Like [`Self::trim_clip`], but starts at the frame shown at `start_us` instead of the
+    /// keyframe before it. This re-encodes the video, on the graphics card where possible, which
+    /// takes longer and costs a little quality.
+    pub fn trim_clip_exact(
+        src: &Path,
+        dest: &Path,
+        start_us: ClockUs,
+        end_us: ClockUs,
+        audio_mode: AudioExportMode,
+    ) -> Result<TrimResult, RetraceError> {
+        Self::trim(src, dest, start_us, end_us, audio_mode, true)
+    }
+
+    #[cfg_attr(not(feature = "ffmpeg"), allow(unused_variables))]
+    fn trim(
+        src: &Path,
+        dest: &Path,
+        start_us: ClockUs,
+        end_us: ClockUs,
+        audio_mode: AudioExportMode,
+        exact: bool,
+    ) -> Result<TrimResult, RetraceError> {
         validate_trim_preconditions(src, dest, start_us, end_us, &audio_mode)?;
 
         #[cfg(not(feature = "ffmpeg"))]
@@ -74,7 +99,7 @@ impl LosslessTrimmer {
 
         #[cfg(feature = "ffmpeg")]
         {
-            trim_clip_ffmpeg(src, dest, start_us, end_us, audio_mode)
+            trim_clip_ffmpeg(src, dest, start_us, end_us, audio_mode, exact)
         }
     }
 }
@@ -204,6 +229,7 @@ fn trim_clip_ffmpeg(
     start_us: ClockUs,
     end_us: ClockUs,
     audio_mode: AudioExportMode,
+    exact: bool,
 ) -> Result<TrimResult, RetraceError> {
     use std::collections::{HashMap, HashSet};
 
@@ -215,6 +241,7 @@ fn trim_clip_ffmpeg(
         probe_duration_us, read_stream_title, rescale_from_us, rescale_to_us, set_stream_title,
         write_header_for_container,
     };
+    use crate::reencode::VideoReencoder;
     use crate::{MonotonicDtsTracker, TempFileGuard};
 
     init_ffmpeg()?;
@@ -327,8 +354,17 @@ fn trim_clip_ffmpeg(
             ))
         })?;
 
-        // 1. Add lossless video copy stream (zero video encoding).
-        let out_video_idx = {
+        // 1. Add the video stream, copied unless the cut has to be exact.
+        let mut reencoder = None;
+        let out_video_idx = if exact {
+            reencoder = Some(VideoReencoder::new(
+                &ictx,
+                video_stream_idx,
+                (start_us.0, end_us.0),
+                &mut octx,
+            )?);
+            0
+        } else {
             let mut vstream = octx.add_stream(None::<ffmpeg_next::Codec>).map_err(|e| {
                 RetraceError::Media(format!("failed to add output video stream: {e}"))
             })?;
@@ -408,6 +444,10 @@ fn trim_clip_ffmpeg(
             dm.bind_output_time_base(&octx);
         }
 
+        if let Some(reencoder) = &mut reencoder {
+            reencoder.bind_output_time_base(out_tbs[out_video_idx]);
+        }
+
         let mut dts_trackers = vec![MonotonicDtsTracker::default(); num_out_streams];
 
         // 4. Demux & stream-copy video + copy/downmix selected audio packets.
@@ -477,7 +517,11 @@ fn trim_clip_ffmpeg(
                     }
 
                     let anchor_pts = pts_us;
-                    let origin = pts_us.min(dts_us);
+                    let origin = if exact {
+                        start_us.0
+                    } else {
+                        pts_us.min(dts_us)
+                    };
                     anchor_video_pts_us = Some(anchor_pts);
                     rebase_origin_us = origin;
                     max_video_end_us = anchor_pts;
@@ -510,13 +554,18 @@ fn trim_clip_ffmpeg(
 
                 // Stop video once decode order reaches `end_us` so preceding B-frames keep their
                 // reference frames intact.
-                if video_packet_count > 0 && dts_us >= end_us.0 {
+                if (exact || video_packet_count > 0) && dts_us >= end_us.0 {
                     video_done = true;
                     if selected_audio_count == 0
                         || finished_audio_streams.len() >= selected_audio_count
                     {
                         break;
                     }
+                    continue;
+                }
+
+                if let Some(reencoder) = &mut reencoder {
+                    reencoder.push(Some(&mut read_pkt), &mut octx)?;
                     continue;
                 }
 
@@ -597,13 +646,18 @@ fn trim_clip_ffmpeg(
             }
         }
 
+        if let Some(reencoder) = &mut reencoder {
+            reencoder.push(None, &mut octx)?;
+            video_packet_count = reencoder.frames();
+            max_video_end_us = reencoder.reached_us();
+        }
         if let AudioPipeline::Downmix(dm) = audio_pipeline {
             dm.finish(&mut octx)?;
         }
 
         if video_packet_count == 0 {
             return Err(RetraceError::Media(format!(
-                "no video keyframes found within trim range {start_us}..{end_us}"
+                "no video found within trim range {start_us}..{end_us}"
             )));
         }
 
@@ -612,7 +666,7 @@ fn trim_clip_ffmpeg(
             return Err(av_err(trailer_rc, "av_write_trailer(trim)"));
         }
 
-        let actual_start = anchor_video_pts_us.unwrap_or(start_us.0);
+        let actual_start = anchor_video_pts_us.filter(|_| !exact).unwrap_or(start_us.0);
         let actual_end = max_video_end_us.max(actual_start);
         (
             actual_start,

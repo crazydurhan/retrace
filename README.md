@@ -30,7 +30,7 @@ The yellow strip is the recording held in memory, with the present at the right 
 
 **Clips**
 
-- Search, play, and trim clips in the app. Trimming does not re-encode the video.
+- Search, play, and trim clips in the app. Trimming keeps the original quality, or re-encodes the video to start at the exact frame.
 - Choose which audio tracks to export, combined or separate.
 - Copy a clip and paste it into a chat.
 - Set a space limit, and the oldest clips are deleted as new ones arrive. It is off by default, and clips you keep are never deleted.
@@ -40,6 +40,7 @@ The yellow strip is the recording held in memory, with the present at the right 
 - Closing the window ends the interface. A separate engine keeps recording from the system tray.
 - Uses Windows capture APIs. It does not inject code into games or hook their memory.
 - Checks your hotkeys for conflicts with other apps.
+- Tells you about new versions. It asks GitHub when you open the window, and you can turn that off.
 
 ## Screenshots
 

@@ -17,6 +17,8 @@ use retrace_core::RetraceError;
 pub mod audio_downmix;
 pub mod decoder;
 pub mod muxer;
+#[cfg(feature = "ffmpeg")]
+mod reencode;
 pub mod thumbnail;
 pub mod trimmer;
 
@@ -819,6 +821,45 @@ pub(crate) mod ff {
                 }
                 Ok(rgba)
             }
+        }
+
+        /// Converts `src` to the size and pixel format of `dst`.
+        ///
+        /// # Safety
+        /// Both must be valid CPU-resident frames, `dst` with writable buffers.
+        pub(crate) unsafe fn convert_frame(
+            &mut self,
+            src: *const ffi::AVFrame,
+            dst: *mut ffi::AVFrame,
+        ) -> Result<(), RetraceError> {
+            unsafe {
+                let known = 0..ffi::AVPixelFormat::AV_PIX_FMT_NB as i32;
+                if !known.contains(&(*src).format) || !known.contains(&(*dst).format) {
+                    return Err(RetraceError::Media("frame has no pixel format".into()));
+                }
+                self.ensure_ctx(
+                    (*src).width,
+                    (*src).height,
+                    std::mem::transmute::<i32, ffi::AVPixelFormat>((*src).format),
+                    (*dst).width,
+                    (*dst).height,
+                    std::mem::transmute::<i32, ffi::AVPixelFormat>((*dst).format),
+                    ffmpeg_next::software::scaling::Flags::BILINEAR.bits(),
+                )?;
+                let height = ffi::sws_scale(
+                    self.ctx,
+                    (*src).data.as_ptr().cast::<*const u8>(),
+                    (*src).linesize.as_ptr(),
+                    0,
+                    (*src).height,
+                    (*dst).data.as_ptr(),
+                    (*dst).linesize.as_ptr(),
+                );
+                if height <= 0 {
+                    return Err(RetraceError::Media("sws_scale failed".into()));
+                }
+            }
+            Ok(())
         }
 
         /// Scales tightly-packed RGBA8 pixels into tightly-packed RGB24 pixels of `dst_w x dst_h`.

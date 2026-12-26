@@ -122,6 +122,27 @@ fn render_notices(state: &UiAppState, cx: &mut Context<RetraceApp>) -> Vec<AnyEl
         );
     }
 
+    if let Some(version) = state.available_update.as_deref() {
+        notices.push(
+            notice(
+                "update-notice",
+                NoticeKind::Info,
+                format!("Retrace {version} is available."),
+            )
+            .child(
+                key("open-release-btn", "Open download page")
+                    .on_click(|_, _, cx| cx.open_url(retrace_ui::updates::RELEASE_PAGE)),
+            )
+            .child(
+                text_key("dismiss-update", "Dismiss").on_click(cx.listener(|this, _, _, cx| {
+                    this.state.available_update = None;
+                    cx.notify();
+                })),
+            )
+            .into_any_element(),
+        );
+    }
+
     notices
 }
 
