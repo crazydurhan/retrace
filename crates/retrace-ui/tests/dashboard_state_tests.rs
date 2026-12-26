@@ -1,0 +1,275 @@
+use std::path::PathBuf;
+
+use retrace_config::{AudioMode, RetraceConfig};
+use retrace_core::{EncoderBackendKind, ReplayState, VideoCodec};
+use retrace_gallery::ClipRecord;
+use retrace_ipc::{EngineEvent, EngineTelemetry};
+use retrace_ui::state::{
+    AppTab, ConnectionStatus, MAX_RECENT_CLIPS, UiAppState, format_bytes, format_clip_subtitle,
+    format_duration_ms, format_resolution, short_backend_label,
+};
+
+fn sample_rtx5060_telemetry(hdr_tonemap: bool, conflict_hotkey: Option<&str>) -> EngineTelemetry {
+    EngineTelemetry {
+        state: ReplayState::Buffering,
+        active_gpu_name: Some("RTX 5060 Laptop".to_string()),
+        active_backend: Some(EncoderBackendKind::NvencNative),
+        active_codec: Some(VideoCodec::Av1),
+        hdr_tonemap_active: hdr_tonemap,
+        optimus_bridge_active: false,
+        width: 1920,
+        height: 1080,
+        fps: 60,
+        buffered_secs: 60.0,
+        target_secs: 60,
+        buffer_ram_mb: 134.0,
+        dropped_frames: 0,
+        audio_mode: AudioMode::SingleMix,
+        hotkey_conflict: conflict_hotkey.map(|hk| format!("{hk}: already registered")),
+    }
+}
+
+fn sample_clip(id: i64, app_name: &str, duration_ms: u64, size_bytes: u64) -> ClipRecord {
+    ClipRecord {
+        id,
+        file_path: PathBuf::from(format!("/clips/{id}_{app_name}.mp4")),
+        file_name: format!("2026-12-26_12-00-0{id}_{app_name}.mp4"),
+        app_name: app_name.to_string(),
+        created_at_unix: 1_798_286_400 + id,
+        duration_ms,
+        size_bytes,
+        width: 1920,
+        height: 1080,
+        fps: 60.0,
+        codec: "av1".to_string(),
+        audio_track_names: vec!["Track 1".to_string()],
+        thumbnail_path: None,
+    }
+}
+
+#[test]
+fn dashboard_state_reflects_telemetry_fallback_and_hotkey_conflict() {
+    let mut st = UiAppState::new_disconnected();
+    st.apply_event(EngineEvent::TelemetryTick(sample_rtx5060_telemetry(
+        true,
+        Some("Alt+F10"),
+    )));
+    assert!(st.show_hdr_tonemap_badge());
+    assert!(st.hotkey_conflict_banner().is_some());
+    assert_eq!(st.formatted_buffer_summary(), "60/60 sn (134 MB RAM)");
+}
+
+#[test]
+fn disconnected_defaults_and_tab_switching() {
+    let mut st = UiAppState::new_disconnected();
+    assert_eq!(st.active_tab, AppTab::Dashboard);
+    assert_eq!(st.connection_status, ConnectionStatus::Disconnected);
+    assert_eq!(st.status_headline(), "TAMPON DURDURULDU");
+    assert!(!st.is_buffering());
+    assert!(!st.show_hdr_tonemap_badge());
+    assert!(!st.show_optimus_bridge_badge());
+    assert!(st.hotkey_conflict_banner().is_none());
+    assert!(st.encoder_fallback_banner().is_none());
+    assert!(st.recent_clips.is_empty());
+
+    st.set_active_tab(AppTab::Clips);
+    assert_eq!(st.active_tab, AppTab::Clips);
+    st.set_active_tab(AppTab::Settings);
+    assert_eq!(st.active_tab, AppTab::Settings);
+}
+
+#[test]
+fn encoder_fallback_and_optimus_badge_and_dismiss() {
+    let mut st = UiAppState::new_disconnected();
+    let mut tel = sample_rtx5060_telemetry(false, None);
+    tel.optimus_bridge_active = true;
+    st.apply_event(EngineEvent::TelemetryTick(tel));
+    assert!(!st.show_hdr_tonemap_badge());
+    assert!(st.show_optimus_bridge_badge());
+
+    st.apply_event(EngineEvent::EncoderFallback {
+        requested: EncoderBackendKind::NvencNative,
+        active: EncoderBackendKind::MediaFoundationHmft,
+        reason: "nvEncodeAPI64.dll unavailable".to_string(),
+    });
+    let banner = st
+        .encoder_fallback_banner()
+        .expect("fallback banner should be visible");
+    assert!(banner.contains("NVENC"));
+    assert!(banner.contains("HMFT"));
+    assert!(banner.contains("nvEncodeAPI64.dll unavailable"));
+
+    st.dismiss_encoder_fallback();
+    assert!(st.encoder_fallback_banner().is_none());
+}
+
+#[test]
+fn hotkey_conflict_event_and_telemetry_clearing() {
+    let mut st = UiAppState::new_disconnected();
+    st.apply_event(EngineEvent::HotkeyConflict {
+        hotkey: "Alt+F10".to_string(),
+        reason: "held by NVIDIA App".to_string(),
+    });
+    let banner = st
+        .hotkey_conflict_banner()
+        .expect("conflict banner should be set");
+    assert!(banner.contains("Alt+F10"));
+    assert!(banner.contains("NVIDIA App"));
+
+    st.apply_event(EngineEvent::TelemetryTick(sample_rtx5060_telemetry(
+        false, None,
+    )));
+    assert!(st.hotkey_conflict_banner().is_none());
+}
+
+#[test]
+fn recovery_state_changed_updates_headline_and_clears_toggle_flag() {
+    let mut st = UiAppState::new_disconnected();
+    st.buffer_toggle_in_flight = true;
+    st.apply_event(EngineEvent::RecoveryStateChanged {
+        state: ReplayState::Recovering,
+        detail: Some("DXGI_ERROR_ACCESS_LOST".to_string()),
+    });
+    assert_eq!(st.status_headline(), "TOPARLANIYOR");
+    assert_eq!(
+        st.last_recovery_detail.as_deref(),
+        Some("DXGI_ERROR_ACCESS_LOST")
+    );
+
+    st.apply_event(EngineEvent::RecoveryStateChanged {
+        state: ReplayState::Buffering,
+        detail: None,
+    });
+    assert_eq!(st.status_headline(), "REPLAY TAMPONU AKTİF");
+    assert!(!st.buffer_toggle_in_flight);
+    assert!(st.last_recovery_detail.is_none());
+
+    st.apply_event(EngineEvent::RecoveryStateChanged {
+        state: ReplayState::Error,
+        detail: Some("encoder lost".to_string()),
+    });
+    assert_eq!(st.status_headline(), "HATA");
+}
+
+#[test]
+fn recent_clips_capped_at_four_and_selection_opens_clips_tab() {
+    let mut st = UiAppState::new_disconnected();
+    let clips = vec![
+        sample_clip(1, "Valorant", 60_000, 42 * 1024 * 1024),
+        sample_clip(2, "CS2", 60_000, 39 * 1024 * 1024),
+        sample_clip(3, "Masaüstü", 45_000, 18 * 1024 * 1024),
+        sample_clip(4, "Elden Ring", 60_000, 51 * 1024 * 1024),
+        sample_clip(5, "Extra1", 30_000, 10 * 1024 * 1024),
+        sample_clip(6, "Extra2", 30_000, 10 * 1024 * 1024),
+    ];
+    st.set_recent_clips(clips);
+    assert_eq!(st.recent_clips.len(), MAX_RECENT_CLIPS);
+    assert_eq!(st.recent_clips[0].app_name, "Valorant");
+    assert_eq!(st.recent_clips[3].app_name, "Elden Ring");
+
+    st.select_clip_and_open_gallery(3);
+    assert_eq!(st.selected_clip_id, Some(3));
+    assert_eq!(st.active_tab, AppTab::Clips);
+}
+
+#[test]
+fn clip_saved_event_increments_seq_and_sets_notice() {
+    let mut st = UiAppState::new_disconnected();
+    st.save_in_flight = true;
+    assert_eq!(st.last_saved_seq, 0);
+
+    st.apply_event(EngineEvent::ClipSaved {
+        path: PathBuf::from("/clips/2026-12-26_12-00-00_Valorant.mp4"),
+        app_name: "Valorant".to_string(),
+        duration_ms: 60_000,
+        size_bytes: 40_265_318,
+    });
+    assert_eq!(st.last_saved_seq, 1);
+    assert!(!st.save_in_flight);
+    let notice = st
+        .last_saved_clip_notice
+        .as_deref()
+        .expect("saved clip notice should be populated");
+    assert!(notice.contains("Valorant"));
+    assert!(notice.contains("01:00"));
+    assert!(notice.contains("38.4 MB"));
+}
+
+#[test]
+fn hardware_line_audio_mode_chips_and_fill_ratio() {
+    let mut st = UiAppState::new_disconnected();
+    assert_eq!(
+        UiAppState::quick_duration_chips(),
+        &[(30, "30 sn"), (60, "60 sn"), (120, "2 dk"), (300, "5 dk")]
+    );
+    assert_eq!(st.buffer_fill_ratio(), 0.0);
+
+    let mut tel = sample_rtx5060_telemetry(true, None);
+    tel.buffered_secs = 60.4;
+    tel.buffer_ram_mb = 133.6;
+    st.apply_event(EngineEvent::TelemetryTick(tel));
+    assert_eq!(
+        st.formatted_hardware_line(),
+        "GPU: RTX 5060 Laptop (NVENC AV1) • 1080p 60 FPS • Tampon: 60/60 sn (134 MB RAM)"
+    );
+    assert_eq!(st.audio_mode_label(), "Tek Kanal");
+    assert!((st.buffer_fill_ratio() - 1.0).abs() < f32::EPSILON);
+
+    let mut multi_tel = sample_rtx5060_telemetry(false, None);
+    multi_tel.audio_mode = AudioMode::MultiTrack;
+    multi_tel.buffered_secs = 90.0;
+    multi_tel.target_secs = 60;
+    st.apply_event(EngineEvent::TelemetryTick(multi_tel));
+    assert_eq!(st.audio_mode_label(), "Çok Kanallı (OBS)");
+    assert!((st.buffer_fill_ratio() - 1.0).abs() < f32::EPSILON);
+
+    let mut nan_tel = sample_rtx5060_telemetry(false, None);
+    nan_tel.buffered_secs = f32::NAN;
+    nan_tel.buffer_ram_mb = f32::INFINITY;
+    st.apply_event(EngineEvent::TelemetryTick(nan_tel));
+    assert_eq!(st.formatted_buffer_summary(), "0/60 sn (0 MB RAM)");
+    assert_eq!(st.buffer_fill_ratio(), 0.0);
+}
+
+#[test]
+fn config_and_formatting_helpers() {
+    let mut st = UiAppState::new_disconnected();
+    let mut cfg = RetraceConfig::default();
+    cfg.hotkeys.save_replay = "Ctrl+Shift+R".to_string();
+    cfg.replay.duration_secs = 120;
+    st.apply_config(cfg);
+    assert_eq!(st.config.hotkeys.save_replay, "Ctrl+Shift+R");
+    assert_eq!(st.config.replay.duration_secs, 120);
+
+    assert_eq!(format_duration_ms(45_000), "00:45");
+    assert_eq!(format_duration_ms(60_000), "01:00");
+    assert_eq!(format_duration_ms(3_723_000), "01:02:03");
+
+    assert_eq!(format_bytes(512 * 1024), "512 KB");
+    assert_eq!(format_bytes(42 * 1024 * 1024), "42 MB");
+    assert_eq!(format_bytes(40_265_318), "38.4 MB");
+    assert_eq!(format_bytes(2 * 1024 * 1024 * 1024), "2.0 GB");
+
+    assert_eq!(format_resolution(1280, 720), "720p");
+    assert_eq!(format_resolution(1920, 1080), "1080p");
+    assert_eq!(format_resolution(2560, 1440), "1440p");
+    assert_eq!(format_resolution(3840, 2160), "2160p");
+    assert_eq!(format_resolution(3440, 1440), "3440×1440");
+
+    assert_eq!(
+        short_backend_label(EncoderBackendKind::NvencNative),
+        "NVENC"
+    );
+    assert_eq!(short_backend_label(EncoderBackendKind::AmfNative), "AMF");
+    assert_eq!(
+        short_backend_label(EncoderBackendKind::OneVplNative),
+        "oneVPL"
+    );
+    assert_eq!(
+        short_backend_label(EncoderBackendKind::MediaFoundationHmft),
+        "HMFT"
+    );
+
+    let clip = sample_clip(1, "Valorant", 60_000, 42 * 1024 * 1024);
+    assert_eq!(format_clip_subtitle(&clip), "01:00 • 42 MB");
+}
