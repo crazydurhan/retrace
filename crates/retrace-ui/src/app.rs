@@ -71,8 +71,8 @@ pub struct RetraceApp {
     pub(crate) volume_slider: Entity<SliderState>,
     pub(crate) scrub_preview_ms: Option<u64>,
     scrub_dragging: bool,
-    last_slider_duration_ms: u64,
-    last_slider_pos_ms: u64,
+    last_slider_duration_ms: Option<u64>,
+    last_slider_pos_ms: Option<u64>,
     clips_synced_once: bool,
     /// When set, the next gallery reload automatically selects and loads this clip ID.
     pending_select_clip_id: Option<i64>,
@@ -137,7 +137,7 @@ impl RetraceApp {
                     let target_ms = val.end().max(0.0).round() as u64;
                     this.scrub_dragging = false;
                     this.scrub_preview_ms = None;
-                    this.last_slider_pos_ms = target_ms;
+                    this.last_slider_pos_ms = Some(target_ms);
                     this.player.seek_ms(target_ms);
                     this.player_snapshot = this.player.snapshot();
                     cx.notify();
@@ -188,8 +188,8 @@ impl RetraceApp {
             volume_slider,
             scrub_preview_ms: None,
             scrub_dragging: false,
-            last_slider_duration_ms: 0,
-            last_slider_pos_ms: 0,
+            last_slider_duration_ms: None,
+            last_slider_pos_ms: None,
             clips_synced_once: false,
             pending_select_clip_id: None,
         };
@@ -325,8 +325,8 @@ impl RetraceApp {
             .player_snapshot
             .duration_ms
             .max(self.selected_clip.as_ref().map_or(0, |c| c.duration_ms));
-        if duration_ms != self.last_slider_duration_ms {
-            self.last_slider_duration_ms = duration_ms;
+        if self.last_slider_duration_ms != Some(duration_ms) {
+            self.last_slider_duration_ms = Some(duration_ms);
             let max_val = duration_ms.max(1) as f32;
             self.scrub_slider.update(cx, |s, cx| {
                 s.set_max(max_val, window, cx);
@@ -334,8 +334,8 @@ impl RetraceApp {
         }
         if !self.scrub_dragging {
             let pos_ms = self.player_snapshot.position_ms.min(duration_ms);
-            if pos_ms != self.last_slider_pos_ms {
-                self.last_slider_pos_ms = pos_ms;
+            if self.last_slider_pos_ms != Some(pos_ms) {
+                self.last_slider_pos_ms = Some(pos_ms);
                 self.scrub_slider.update(cx, |s, cx| {
                     s.set_value(pos_ms as f32, window, cx);
                 });
@@ -536,8 +536,8 @@ impl RetraceApp {
             {
                 self.pending_drop_images.push(old);
             }
-            self.last_slider_duration_ms = 0;
-            self.last_slider_pos_ms = 0;
+            self.last_slider_duration_ms = None;
+            self.last_slider_pos_ms = None;
             self.player.load(path);
             self.player_snapshot = self.player.snapshot();
         }
@@ -685,29 +685,40 @@ impl RetraceApp {
             return;
         };
         self.delete_confirm_id = None;
-        if self.player_snapshot.loaded_path.as_deref() == Some(clip.file_path.as_path()) {
-            self.player.stop();
-            self.player_snapshot = self.player.snapshot();
-            if let Some(old) = self.player_frame.take()
-                && self.pending_drop_images.len() < 8
-            {
-                self.pending_drop_images.push(old);
-            }
+        if self.pending_select_clip_id == Some(clip.id) {
+            self.pending_select_clip_id = None;
         }
+        if let Some(old) = self.player_frame.take()
+            && self.pending_drop_images.len() < 8
+        {
+            self.pending_drop_images.push(old);
+        }
+        self.scrub_dragging = false;
+        self.scrub_preview_ms = None;
+        self.last_slider_duration_ms = None;
+        self.last_slider_pos_ms = None;
         self.selected_clip = None;
         self.trim_state = None;
 
         let data_dir = self.data_dir.clone();
         let clip_id = clip.id;
         let clip_name = clip.file_name;
+        let stop_handle = self.player.stop_handle();
 
         let task = cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
-                .spawn(async move { delete_clip_from_store(&data_dir, clip_id) })
+                .spawn(async move {
+                    // Always stop and wait for the decode worker to drop `ClipDecoder` first so
+                    // Windows never fails `remove_file` with `ERROR_SHARING_VIOLATION` even when a
+                    // `Load` command was still queued and absent from `player_snapshot`.
+                    stop_handle.stop_and_wait();
+                    delete_clip_from_store(&data_dir, clip_id)
+                })
                 .await;
 
             let _ = this.update(cx, |app, cx| {
+                app.player_snapshot = app.player.snapshot();
                 match res {
                     Ok(()) => {
                         app.clips_status_banner =
