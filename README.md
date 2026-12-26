@@ -31,7 +31,7 @@
 
 ## Preview
 
-<sub>*Illustrative previews. Details may differ from the current release. The interface is in English from v0.1.1; v0.1.0 is in Turkish.*</sub>
+<sub>*Illustrative previews. Details may differ from the current release. Releases up to v0.1.1 have a Turkish interface; later releases are in English.*</sub>
 
 ### Dashboard
 

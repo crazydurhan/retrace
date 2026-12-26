@@ -59,7 +59,8 @@ jobs:
 
           ### Highlights
           - Continuous replay buffer in RAM, with no recording to disk until you save a clip
-          - Customizable global hotkey (default: \`Ctrl+Alt+R\`)
+          - Press-to-set hotkeys with conflict detection (default: \`Ctrl+Alt+R\`)
+          - Customizable theme, accent color, density, and dashboard layout
           - Hardware-accelerated encoding on all major graphics cards (H.264, HEVC, and AV1, depending on hardware)
           - Automatic HDR to SDR conversion and hybrid graphics support
           - Single-track or six-track audio, with per-app capture on Windows build 20348 or later
