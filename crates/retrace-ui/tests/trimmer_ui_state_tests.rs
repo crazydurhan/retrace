@@ -6,9 +6,9 @@ use retrace_core::ClockUs;
 use retrace_gallery::DEFAULT_QUERY_LIMIT;
 use retrace_media::AudioExportMode;
 use retrace_ui::player::{
-    ClipPlayerController, ClipsFilterState, MIN_TRIM_WINDOW_MS, PlayerSnapshot, PlayerStatus,
-    TrimRangeState, format_clip_created_time, format_timestamp_ms, next_trimmed_path,
-    rgba_to_bgra_scaled, scale_f32_samples_into,
+    AudioSampleQueue, ClipPlayerController, ClipsFilterState, MIN_TRIM_WINDOW_MS, PlayerSnapshot,
+    PlayerStatus, TrimRangeState, format_clip_created_time, format_timestamp_ms, next_trimmed_path,
+    rgba_to_bgra_scaled, scale_f32_samples_into, strip_windows_verbatim_prefix,
 };
 
 #[test]
@@ -272,4 +272,158 @@ fn clip_player_controller_handles_controls_and_missing_file_headlessly() {
     assert!(final_snap.muted);
     assert_eq!(final_snap.enabled_tracks, vec![0]);
     assert!(player.take_latest_frame().is_none());
+}
+
+#[test]
+fn strip_windows_verbatim_prefix_handles_drive_and_unc_paths() {
+    assert_eq!(
+        strip_windows_verbatim_prefix(r"\\?\C:\Users\dev\Videos\Retrace\Valorant.mp4"),
+        r"C:\Users\dev\Videos\Retrace\Valorant.mp4"
+    );
+    assert_eq!(
+        strip_windows_verbatim_prefix(r"\\?\UNC\server\share\Videos\clip.mp4"),
+        r"\\server\share\Videos\clip.mp4"
+    );
+    assert_eq!(
+        strip_windows_verbatim_prefix(r"C:\plain\clip.mp4"),
+        r"C:\plain\clip.mp4"
+    );
+    assert_eq!(
+        strip_windows_verbatim_prefix(r"\\server\share\clip.mp4"),
+        r"\\server\share\clip.mp4"
+    );
+}
+
+#[test]
+fn audio_sample_queue_drains_prefix_with_bounded_capacity() {
+    let mut queue = AudioSampleQueue::new();
+    let mut scratch = Vec::new();
+    let chunk: Vec<f32> = (0..256).map(|i| i as f32).collect();
+
+    // Verify partial peek/consume preserves FIFO ordering and leaves unconsumed samples intact.
+    queue.push_samples(&chunk);
+    assert_eq!(queue.peek_into(100, &mut scratch), 100);
+    assert_eq!(scratch[0], 0.0);
+    assert_eq!(scratch[99], 99.0);
+    // Simulate failed write: samples stay queued until consume() is called.
+    assert_eq!(queue.len(), 256);
+    queue.consume(100);
+    assert_eq!(queue.len(), 156);
+    assert_eq!(queue.peek_into(4, &mut scratch), 4);
+    assert_eq!(scratch, vec![100.0, 101.0, 102.0, 103.0]);
+    queue.consume(156);
+    assert!(queue.is_empty());
+
+    // Push/consume 1,000 chunks while always keeping a non-empty overlap so a naive Vec+offset
+    // buffer would grow to 256,000 elements. VecDeque must stay bounded.
+    queue.push_samples(&chunk[..64]);
+    let mut initial_cap = 0usize;
+    for iter in 0..1_000 {
+        queue.push_samples(&chunk);
+        queue.consume(256);
+        if iter == 10 {
+            initial_cap = queue.capacity();
+        }
+    }
+    assert_eq!(queue.len(), 64);
+    assert!(
+        queue.capacity() <= initial_cap.max(512),
+        "queue capacity grew unexpectedly: {} (initial {initial_cap})",
+        queue.capacity()
+    );
+    queue.clear();
+    assert!(queue.is_empty());
+}
+
+#[test]
+fn stop_and_wait_synchronously_clears_queued_load_and_resets_idle() {
+    let player = ClipPlayerController::new();
+    let stop_handle = player.stop_handle();
+
+    // Queue a Load immediately followed by StopAndAck without sleeping: stop_and_wait must
+    // process the Load first and only return after resetting back to Idle.
+    player.load(Path::new("/nonexistent/retrace_queued_before_stop.mp4").to_path_buf());
+    stop_handle.stop_and_wait();
+
+    let snap = player.snapshot();
+    assert_eq!(snap.status, PlayerStatus::Idle);
+    assert!(snap.loaded_path.is_none());
+    assert!(player.take_latest_frame().is_none());
+}
+
+#[cfg(all(feature = "ffmpeg", target_os = "linux"))]
+#[test]
+fn stop_and_wait_closes_decoder_file_descriptor_before_returning() {
+    use std::process::Command;
+
+    fn process_holds_fd_for(target: &Path) -> bool {
+        let Ok(canon) = fs::canonicalize(target) else {
+            return false;
+        };
+        let Ok(entries) = fs::read_dir("/proc/self/fd") else {
+            return false;
+        };
+        entries.flatten().any(|entry| {
+            fs::read_link(entry.path())
+                .ok()
+                .is_some_and(|link| link == canon)
+        })
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let clip = dir.path().join("handle_release_test.mp4");
+    let status = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=blue:s=64x64:d=0.5",
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc=r=48000:cl=stereo",
+            "-t",
+            "0.5",
+            "-c:v",
+            "mpeg4",
+            "-c:a",
+            "aac",
+        ])
+        .arg(&clip)
+        .status()
+        .expect("ffmpeg CLI must be available for fd release test");
+    assert!(status.success(), "ffmpeg failed to generate test clip");
+
+    let player = ClipPlayerController::new();
+    player.load(clip.clone());
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if player.snapshot().status == PlayerStatus::Paused {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(player.snapshot().status, PlayerStatus::Paused);
+    assert!(
+        process_holds_fd_for(&clip),
+        "expected open file descriptor while clip is loaded in ClipDecoder"
+    );
+
+    // Pause -> Play cycle keeps session open, then stop_and_wait must release the fd synchronously.
+    player.play();
+    player.pause();
+    player.stop_and_wait();
+
+    assert_eq!(player.snapshot().status, PlayerStatus::Idle);
+    assert!(player.snapshot().loaded_path.is_none());
+    assert!(player.take_latest_frame().is_none());
+    assert!(
+        !process_holds_fd_for(&clip),
+        "file descriptor remained open after stop_and_wait returned"
+    );
+    fs::remove_file(&clip).expect("remove_file must succeed immediately after stop_and_wait");
 }

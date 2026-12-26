@@ -5,6 +5,7 @@
 //! [`ClipPlayerController`] background worker run cleanly without a display server or GPU so
 //! unit and integration tests execute headlessly.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -32,9 +33,6 @@ pub const MAX_PREVIEW_WIDTH: u32 = 1280;
 
 /// Maximum preview frame height uploaded to GPUI's texture atlas.
 pub const MAX_PREVIEW_HEIGHT: u32 = 720;
-
-/// Maximum time the worker waits for incoming commands while playing before checking pacing.
-const PLAY_POLL_SLICE: Duration = Duration::from_millis(8);
 
 /// Lag threshold past which frame sleeping is skipped to catch up gently.
 const FRAME_LATE_SKIP_SLEEP_US: i64 = 50_000;
@@ -523,6 +521,66 @@ pub fn scale_f32_samples_into(samples: &[f32], gain: f32, out_bytes: &mut Vec<u8
     }
 }
 
+/// Bounded-growth ring queue of interleaved `f32` PCM samples used by the audio render worker.
+///
+/// Consumed samples are drained from the front immediately after device submission so long
+/// playback sessions never accumulate dead prefix memory.
+#[derive(Debug, Default)]
+pub struct AudioSampleQueue {
+    samples: VecDeque<f32>,
+}
+
+impl AudioSampleQueue {
+    /// Creates an empty sample queue.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns the number of queued scalar `f32` samples.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.samples.len()
+    }
+
+    /// Returns `true` when no samples are queued.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.samples.is_empty()
+    }
+
+    /// Appends interleaved PCM samples to the back of the queue.
+    pub fn push_samples(&mut self, samples: &[f32]) {
+        self.samples.extend(samples.iter().copied());
+    }
+
+    /// Clears all queued samples without retaining stale audio.
+    pub fn clear(&mut self) {
+        self.samples.clear();
+    }
+
+    /// Copies up to `count` leading samples into `dst` (reusing `dst`'s allocation) without
+    /// consuming them yet so failed device writes can be retried cleanly.
+    pub fn peek_into(&self, count: usize, dst: &mut Vec<f32>) -> usize {
+        let n = count.min(self.samples.len());
+        dst.clear();
+        dst.reserve(n);
+        dst.extend(self.samples.iter().take(n).copied());
+        n
+    }
+
+    /// Discards up to `count` leading samples after they have been accepted by the audio device.
+    pub fn consume(&mut self, count: usize) {
+        let n = count.min(self.samples.len());
+        drop(self.samples.drain(..n));
+    }
+
+    /// Returns the backing `VecDeque` allocation capacity in scalar `f32` samples.
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.samples.capacity()
+    }
+}
+
 enum PlayerCommand {
     Load(PathBuf),
     Play,
@@ -533,7 +591,33 @@ enum PlayerCommand {
     ToggleAudioTrack(u8),
     SetEnabledTracks(Vec<u8>),
     Stop,
+    StopAndAck(mpsc::SyncSender<()>),
     Shutdown,
+}
+
+/// Lightweight cloneable handle allowing background tasks (such as clip deletion) to
+/// synchronously stop the player and confirm the decoder file handle is released without
+/// blocking the GPUI main thread.
+#[derive(Clone)]
+pub struct PlayerStopHandle {
+    tx: Option<mpsc::Sender<PlayerCommand>>,
+    shared: Arc<SharedPlayerState>,
+}
+
+impl PlayerStopHandle {
+    /// Stops playback, waits until the background worker has dropped `ClipDecoder` (closing the
+    /// underlying OS file handle), clears the pending frame, and resets state to
+    /// [`PlayerStatus::Idle`].
+    pub fn stop_and_wait(&self) {
+        self.shared.clear_frame();
+        let Some(tx) = &self.tx else {
+            return;
+        };
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        if tx.send(PlayerCommand::StopAndAck(ack_tx)).is_ok() {
+            let _ = ack_rx.recv();
+        }
+    }
 }
 
 struct SharedPlayerState {
@@ -632,7 +716,7 @@ impl ClipPlayerController {
         self.send(PlayerCommand::Play);
     }
 
-    /// Pauses playback and flushes queued audio output.
+    /// Pauses playback while preserving buffered decoded audio so resuming does not drift.
     pub fn pause(&self) {
         self.send(PlayerCommand::Pause);
     }
@@ -700,6 +784,20 @@ impl ClipPlayerController {
     pub fn stop(&self) {
         self.shared.clear_frame();
         self.send(PlayerCommand::Stop);
+    }
+
+    /// Stops playback and blocks until the background worker has dropped `ClipDecoder` and
+    /// closed its underlying OS file handle.
+    pub fn stop_and_wait(&self) {
+        self.stop_handle().stop_and_wait();
+    }
+
+    /// Returns a cloneable [`PlayerStopHandle`] for off-thread synchronous stop before deletion.
+    pub fn stop_handle(&self) -> PlayerStopHandle {
+        PlayerStopHandle {
+            tx: self.tx.clone(),
+            shared: Arc::clone(&self.shared),
+        }
     }
 
     /// Takes the most recently decoded video frame if one is pending since the last call.
@@ -810,6 +908,32 @@ impl PlayerSession {
     }
 }
 
+fn stop_session(
+    session: &mut Option<PlayerSession>,
+    audio_out: &Option<audio::AudioOutput>,
+    shared: &SharedPlayerState,
+) {
+    // Drop `PlayerSession` / `ClipDecoder` first so the OS file handle is closed before returning
+    // or sending any `StopAndAck` signal.
+    *session = None;
+    if let Some(out) = audio_out {
+        out.clear();
+    }
+    shared.clear_frame();
+    shared.update_snapshot(|s| {
+        s.status = PlayerStatus::Idle;
+        s.loaded_path = None;
+        s.position_ms = 0;
+        s.duration_ms = 0;
+        s.width = 0;
+        s.height = 0;
+        s.fps = 0.0;
+        s.codec_name.clear();
+        s.hw_accel_active = false;
+        s.audio_tracks.clear();
+    });
+}
+
 fn player_worker_loop(rx: mpsc::Receiver<PlayerCommand>, shared: Arc<SharedPlayerState>) {
     let mut audio_out: Option<audio::AudioOutput> = None;
     let mut session: Option<PlayerSession> = None;
@@ -819,10 +943,12 @@ fn player_worker_loop(rx: mpsc::Receiver<PlayerCommand>, shared: Arc<SharedPlaye
         let is_playing = session.as_ref().is_some_and(|s| s.playing && !s.ended);
 
         let cmd = if is_playing {
-            let wait = session
+            let wait = match session
                 .as_ref()
                 .and_then(|s| s.pending_frame.as_ref().map(|f| (s, f.pts_us.0.max(0))))
-                .map_or(PLAY_POLL_SLICE, |(s, pts_us)| {
+            {
+                None => Duration::ZERO,
+                Some((s, pts_us)) => {
                     let due_us = pts_us.saturating_sub(s.origin_pts_us).max(0);
                     let elapsed_us = s.origin.elapsed().as_micros() as i64;
                     let rem_us = due_us - elapsed_us;
@@ -831,7 +957,8 @@ fn player_worker_loop(rx: mpsc::Receiver<PlayerCommand>, shared: Arc<SharedPlaye
                     } else {
                         Duration::from_micros((rem_us as u64).clamp(1_000, 8_000))
                     }
-                });
+                }
+            };
             match rx.recv_timeout(wait) {
                 Ok(c) => Some(c),
                 Err(mpsc::RecvTimeoutError::Timeout) => None,
@@ -851,23 +978,11 @@ fn player_worker_loop(rx: mpsc::Receiver<PlayerCommand>, shared: Arc<SharedPlaye
                     should_exit = true;
                 }
                 PlayerCommand::Stop => {
-                    session = None;
-                    if let Some(out) = &audio_out {
-                        out.clear();
-                    }
-                    shared.clear_frame();
-                    shared.update_snapshot(|s| {
-                        s.status = PlayerStatus::Idle;
-                        s.loaded_path = None;
-                        s.position_ms = 0;
-                        s.duration_ms = 0;
-                        s.width = 0;
-                        s.height = 0;
-                        s.fps = 0.0;
-                        s.codec_name.clear();
-                        s.hw_accel_active = false;
-                        s.audio_tracks.clear();
-                    });
+                    stop_session(&mut session, &audio_out, &shared);
+                }
+                PlayerCommand::StopAndAck(ack) => {
+                    stop_session(&mut session, &audio_out, &shared);
+                    let _ = ack.send(());
                 }
                 PlayerCommand::Load(path) => {
                     session = None;
@@ -971,6 +1086,9 @@ fn player_worker_loop(rx: mpsc::Receiver<PlayerCommand>, shared: Arc<SharedPlaye
                         } else {
                             sess.playing = true;
                             sess.reset_clock(sess.last_pts_us);
+                            if let Some(out) = &audio_out {
+                                out.resume();
+                            }
                             shared.update_snapshot(|s| s.status = PlayerStatus::Playing);
                         }
                     }
@@ -978,9 +1096,11 @@ fn player_worker_loop(rx: mpsc::Receiver<PlayerCommand>, shared: Arc<SharedPlaye
                 PlayerCommand::Pause => {
                     if let Some(sess) = session.as_mut() {
                         sess.playing = false;
-                        sess.overflow_audio = None;
+                        // Preserve `sess.overflow_audio` and pause the audio stream without
+                        // clearing its buffered queue so Pause -> Resume does not drop audio
+                        // or introduce cumulative A/V drift.
                         if let Some(out) = &audio_out {
-                            out.clear();
+                            out.pause();
                         }
                         if !sess.ended {
                             shared.update_snapshot(|s| s.status = PlayerStatus::Paused);
@@ -1119,7 +1239,7 @@ fn player_worker_loop(rx: mpsc::Receiver<PlayerCommand>, shared: Arc<SharedPlaye
 #[cfg(windows)]
 mod audio {
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::mpsc;
     use std::thread::{self, JoinHandle};
     use std::time::Duration;
@@ -1128,7 +1248,7 @@ mod audio {
     use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, S_FALSE, S_OK};
     use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 
-    use super::{SharedPlayerState, scale_f32_samples_into};
+    use super::{AudioSampleQueue, SharedPlayerState, scale_f32_samples_into};
 
     const SAMPLE_RATE: usize = 48_000;
     const CHANNELS: usize = 2;
@@ -1136,6 +1256,8 @@ mod audio {
 
     enum AudioMsg {
         Samples(u64, Vec<f32>),
+        Pause,
+        Resume,
         Clear,
         Shutdown,
     }
@@ -1166,6 +1288,7 @@ mod audio {
     pub struct AudioOutput {
         tx: Option<mpsc::SyncSender<AudioMsg>>,
         generation: Arc<AtomicU64>,
+        paused: Arc<AtomicBool>,
         worker: Option<JoinHandle<()>>,
     }
 
@@ -1173,14 +1296,17 @@ mod audio {
         pub fn try_spawn(shared: Arc<SharedPlayerState>) -> Option<Self> {
             let (tx, rx) = mpsc::sync_channel(CHANNEL_CAP);
             let generation = Arc::new(AtomicU64::new(0));
+            let paused = Arc::new(AtomicBool::new(false));
             let worker_gen = Arc::clone(&generation);
+            let worker_paused = Arc::clone(&paused);
             let worker = thread::Builder::new()
                 .name("retrace-player-audio".to_string())
-                .spawn(move || wasapi_render_loop(rx, shared, worker_gen))
+                .spawn(move || wasapi_render_loop(rx, shared, worker_gen, worker_paused))
                 .ok()?;
             Some(Self {
                 tx: Some(tx),
                 generation,
+                paused,
                 worker: Some(worker),
             })
         }
@@ -1197,9 +1323,25 @@ mod audio {
             }
         }
 
+        pub fn pause(&self) {
+            // Track pause state atomically so Pause never gets lost when the bounded channel is full.
+            self.paused.store(true, Ordering::Release);
+            if let Some(tx) = &self.tx {
+                let _ = tx.try_send(AudioMsg::Pause);
+            }
+        }
+
+        pub fn resume(&self) {
+            self.paused.store(false, Ordering::Release);
+            if let Some(tx) = &self.tx {
+                let _ = tx.try_send(AudioMsg::Resume);
+            }
+        }
+
         pub fn clear(&self) {
             // Bump generation unconditionally so stale queued/active samples are dropped even if
             // the bounded channel is currently full and `try_send(Clear)` cannot enqueue.
+            self.paused.store(false, Ordering::Release);
             self.generation.fetch_add(1, Ordering::AcqRel);
             if let Some(tx) = &self.tx {
                 let _ = tx.try_send(AudioMsg::Clear);
@@ -1220,12 +1362,10 @@ mod audio {
 
     fn reset_stream_state(
         audio_client: &mut wasapi::AudioClient,
-        current: &mut Vec<f32>,
-        sample_offset: &mut usize,
+        queue: &mut AudioSampleQueue,
         started: &mut bool,
     ) {
-        current.clear();
-        *sample_offset = 0;
+        queue.clear();
         if *started {
             let _ = audio_client.stop_stream();
             let _ = audio_client.reset_stream();
@@ -1237,6 +1377,7 @@ mod audio {
         rx: mpsc::Receiver<AudioMsg>,
         shared: Arc<SharedPlayerState>,
         generation: Arc<AtomicU64>,
+        paused_flag: Arc<AtomicBool>,
     ) {
         let _com = ComMtaGuard::enter();
 
@@ -1268,20 +1409,15 @@ mod audio {
 
         let mut started = false;
         let mut local_gen = generation.load(Ordering::Acquire);
-        let mut current: Vec<f32> = Vec::new();
-        let mut sample_offset = 0usize;
+        let mut queue = AudioSampleQueue::new();
+        let mut scratch = Vec::new();
         let mut pcm_bytes = Vec::new();
 
         loop {
             let latest_gen = generation.load(Ordering::Acquire);
             if latest_gen != local_gen {
                 local_gen = latest_gen;
-                reset_stream_state(
-                    &mut audio_client,
-                    &mut current,
-                    &mut sample_offset,
-                    &mut started,
-                );
+                reset_stream_state(&mut audio_client, &mut queue, &mut started);
             }
 
             while let Ok(msg) = rx.try_recv() {
@@ -1290,31 +1426,22 @@ mod audio {
                         let active_gen = generation.load(Ordering::Acquire);
                         if active_gen != local_gen {
                             local_gen = active_gen;
-                            reset_stream_state(
-                                &mut audio_client,
-                                &mut current,
-                                &mut sample_offset,
-                                &mut started,
-                            );
+                            reset_stream_state(&mut audio_client, &mut queue, &mut started);
                         }
-                        if msg_gen != local_gen {
-                            continue;
-                        }
-                        if sample_offset >= current.len() {
-                            current = samples;
-                            sample_offset = 0;
-                        } else {
-                            current.extend_from_slice(&samples);
+                        if msg_gen == local_gen {
+                            queue.push_samples(&samples);
                         }
                     }
+                    AudioMsg::Pause => {
+                        if started {
+                            let _ = audio_client.stop_stream();
+                            started = false;
+                        }
+                    }
+                    AudioMsg::Resume => {}
                     AudioMsg::Clear => {
                         local_gen = generation.load(Ordering::Acquire);
-                        reset_stream_state(
-                            &mut audio_client,
-                            &mut current,
-                            &mut sample_offset,
-                            &mut started,
-                        );
+                        reset_stream_state(&mut audio_client, &mut queue, &mut started);
                     }
                     AudioMsg::Shutdown => {
                         if started {
@@ -1325,32 +1452,58 @@ mod audio {
                 }
             }
 
-            if sample_offset >= current.len() {
+            if paused_flag.load(Ordering::Acquire) {
+                if started {
+                    let _ = audio_client.stop_stream();
+                    started = false;
+                }
                 match rx.recv_timeout(Duration::from_millis(20)) {
                     Ok(AudioMsg::Samples(msg_gen, samples)) => {
                         let active_gen = generation.load(Ordering::Acquire);
                         if active_gen != local_gen {
                             local_gen = active_gen;
-                            reset_stream_state(
-                                &mut audio_client,
-                                &mut current,
-                                &mut sample_offset,
-                                &mut started,
-                            );
+                            reset_stream_state(&mut audio_client, &mut queue, &mut started);
                         }
                         if msg_gen == local_gen {
-                            current = samples;
-                            sample_offset = 0;
+                            queue.push_samples(&samples);
                         }
                     }
+                    Ok(AudioMsg::Pause)
+                    | Ok(AudioMsg::Resume)
+                    | Err(mpsc::RecvTimeoutError::Timeout) => {}
                     Ok(AudioMsg::Clear) => {
                         local_gen = generation.load(Ordering::Acquire);
-                        reset_stream_state(
-                            &mut audio_client,
-                            &mut current,
-                            &mut sample_offset,
-                            &mut started,
-                        );
+                        reset_stream_state(&mut audio_client, &mut queue, &mut started);
+                    }
+                    Ok(AudioMsg::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        return;
+                    }
+                }
+                continue;
+            }
+
+            if queue.is_empty() {
+                match rx.recv_timeout(Duration::from_millis(20)) {
+                    Ok(AudioMsg::Samples(msg_gen, samples)) => {
+                        let active_gen = generation.load(Ordering::Acquire);
+                        if active_gen != local_gen {
+                            local_gen = active_gen;
+                            reset_stream_state(&mut audio_client, &mut queue, &mut started);
+                        }
+                        if msg_gen == local_gen {
+                            queue.push_samples(&samples);
+                        }
+                    }
+                    Ok(AudioMsg::Pause) => {
+                        if started {
+                            let _ = audio_client.stop_stream();
+                            started = false;
+                        }
+                    }
+                    Ok(AudioMsg::Resume) => {}
+                    Ok(AudioMsg::Clear) => {
+                        local_gen = generation.load(Ordering::Acquire);
+                        reset_stream_state(&mut audio_client, &mut queue, &mut started);
                     }
                     Ok(AudioMsg::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => {
                         if started {
@@ -1362,26 +1515,35 @@ mod audio {
                 }
             }
 
-            if sample_offset >= current.len() {
+            if queue.is_empty() || paused_flag.load(Ordering::Acquire) {
                 continue;
             }
 
             let avail_frames = audio_client.get_available_space_in_frames().unwrap_or(0) as usize;
             if avail_frames == 0 {
+                if !started {
+                    if audio_client.start_stream().is_ok() {
+                        started = true;
+                    } else {
+                        tracing::warn!("WASAPI start_stream failed for clip preview");
+                        return;
+                    }
+                }
                 thread::sleep(Duration::from_millis(5));
                 continue;
             }
 
-            let remaining_frames = (current.len() - sample_offset) / CHANNELS;
+            let remaining_frames = queue.len() / CHANNELS;
             let frames_to_write = avail_frames.min(remaining_frames);
             if frames_to_write == 0 {
-                sample_offset = current.len();
+                queue.clear();
                 continue;
             }
 
+            let sample_count = frames_to_write * CHANNELS;
+            queue.peek_into(sample_count, &mut scratch);
             let gain = f32::from_bits(shared.gain_bits.load(Ordering::Relaxed));
-            let slice = &current[sample_offset..sample_offset + frames_to_write * CHANNELS];
-            scale_f32_samples_into(slice, gain, &mut pcm_bytes);
+            scale_f32_samples_into(&scratch, gain, &mut pcm_bytes);
 
             if let Err(err) = render_client.write_to_device(&pcm_bytes, None) {
                 tracing::debug!(error = %err, "WASAPI write_to_device failed for clip preview");
@@ -1389,11 +1551,7 @@ mod audio {
                 continue;
             }
 
-            sample_offset += frames_to_write * CHANNELS;
-            if sample_offset >= current.len() {
-                current.clear();
-                sample_offset = 0;
-            }
+            queue.consume(sample_count);
 
             if !started {
                 if audio_client.start_stream().is_ok() {
@@ -1423,6 +1581,10 @@ mod audio {
         pub fn try_push(&self, _samples: Vec<f32>) -> Result<(), Vec<f32>> {
             Ok(())
         }
+
+        pub fn pause(&self) {}
+
+        pub fn resume(&self) {}
 
         pub fn clear(&self) {}
     }
@@ -1475,11 +1637,24 @@ pub fn delete_clip_from_store(data_dir: &Path, clip_id: i64) -> Result<(), Retra
     store.delete_clip(clip_id, true)
 }
 
+/// Strips Windows extended-length verbatim path prefixes (`\\?\UNC\` and `\\?\`).
+///
+/// Maps `\\?\UNC\server\share\clip.mp4` → `\\server\share\clip.mp4` and
+/// `\\?\C:\dir\clip.mp4` → `C:\dir\clip.mp4`.
+pub fn strip_windows_verbatim_prefix(text: &str) -> String {
+    if let Some(unc_rest) = text.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc_rest}")
+    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        text.to_string()
+    }
+}
+
 #[cfg(windows)]
 fn normalize_win_path(path: &Path) -> String {
     let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let text = resolved.to_string_lossy();
-    text.strip_prefix(r"\\?\").unwrap_or(&text).to_string()
+    strip_windows_verbatim_prefix(&resolved.to_string_lossy())
 }
 
 /// Copies `path` to the Windows clipboard as `CF_HDROP` so users can paste the video file directly
