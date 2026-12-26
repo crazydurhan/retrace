@@ -1,15 +1,14 @@
-//! Clip Gallery, D3D11VA Video Player, Multi-Track Preview & Lossless Trimmer (`Klipler`) view.
+//! Clips: searchable list, player, trim timeline, and export actions.
 
 use gpui_kit::component::Disableable;
-use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::Input;
-use gpui_kit::component::radio::Radio;
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::slider::Slider;
 use gpui_kit::{
-    Context, InteractiveElement, IntoElement, ObjectFit, ParentElement, Rgba,
-    StatefulInteractiveElement, Styled, StyledImage, div, img, px, relative,
+    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
+    MouseMoveEvent, ObjectFit, ParentElement, StatefulInteractiveElement, Styled, StyledImage,
+    canvas, div, img, px, relative,
 };
 use retrace_gallery::ClipRecord;
 use retrace_ui::player::{PlayerStatus, format_clip_created_time, format_timestamp_ms};
@@ -17,14 +16,21 @@ use retrace_ui::state::{format_clip_subtitle, format_duration_ms, format_resolut
 use retrace_ui::theme;
 
 use crate::app::RetraceApp;
+use crate::views::dashboard::clip_thumbnail;
+use crate::views::widgets::{
+    KeyExt, NoticeKind, danger_key, group_title, key, main_key, note, notice, option, option_group,
+    text_key,
+};
 
-/// Viewport height chosen so video + playback/trim/action controls fit comfortably on 1120×740
-/// while scrolling cleanly inside the 920×620 minimum window size.
-const VIEWPORT_HEIGHT_PX: f32 = 300.0;
-const SIDEBAR_WIDTH_PX: f32 = 256.0;
-const TRIM_STEP_MS: u64 = 1_000;
+/// Viewport height chosen so the video and every control below it fit on 1120×740 while
+/// scrolling cleanly inside the 920×620 minimum window size.
+const VIEWPORT_HEIGHT_PX: f32 = 336.0;
+const SIDEBAR_WIDTH_PX: f32 = 270.0;
+const LABEL_WIDTH_PX: f32 = 110.0;
+const HANDLE_WIDTH_PX: f32 = 14.0;
+const TRIM_STEP_MS: i64 = 1_000;
 
-/// Renders the full Clip Gallery, video player, multi-track selector, and lossless GOP trimmer.
+/// Renders the clip list next to the player and trimmer.
 pub fn render_clips(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoElement {
     div()
         .flex()
@@ -33,6 +39,21 @@ pub fn render_clips(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl Into
         .min_h_0()
         .w_full()
         .overflow_hidden()
+        // Listening here keeps a timeline drag alive when the pointer leaves the bar.
+        .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+            if this.timeline_drag.is_none() {
+                return;
+            }
+            if event.dragging() {
+                this.update_timeline_drag(event.position.x, cx);
+            } else {
+                this.end_timeline_drag(cx);
+            }
+        }))
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| this.end_timeline_drag(cx)),
+        )
         .child(render_sidebar(app, cx))
         .child(render_main_pane(app, cx))
 }
@@ -41,34 +62,37 @@ fn render_sidebar(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoEl
     let selected_id = app.selected_clip.as_ref().map(|c| c.id);
     let active_app = app.clips_filter.selected_app.as_deref();
 
-    let mut app_chips = Vec::with_capacity(app.clips_app_names.len() + 1);
-    app_chips.push(render_app_filter_chip(
-        gpui_kit::ElementId::from("filter-app-all"),
-        "All".to_string(),
-        active_app.is_none(),
-        None,
-        cx,
-    ));
-    for (idx, name) in app.clips_app_names.iter().enumerate() {
-        let is_selected = active_app.is_some_and(|a| a.eq_ignore_ascii_case(name));
-        app_chips.push(render_app_filter_chip(
-            gpui_kit::ElementId::from(("filter-app", idx)),
-            name.clone(),
-            is_selected,
-            Some(name.clone()),
-            cx,
-        ));
-    }
+    // One app needs no filter.
+    let filter = (app.clips_app_names.len() > 1).then(|| {
+        let mut options = vec![option(
+            "filter-app-all",
+            "All",
+            active_app.is_none(),
+            cx.listener(|this, _, _, cx| this.set_clips_app_filter(None, cx)),
+        )];
+        options.extend(app.clips_app_names.iter().enumerate().map(|(idx, name)| {
+            let target = name.clone();
+            option(
+                ("filter-app", idx),
+                name.clone(),
+                active_app.is_some_and(|a| a.eq_ignore_ascii_case(name)),
+                cx.listener(move |this, _, _, cx| {
+                    this.set_clips_app_filter(Some(target.clone()), cx);
+                }),
+            )
+        }));
+        option_group(options)
+    });
 
     let list_body = if app.clips_loading && app.clips_list.is_empty() {
-        sidebar_empty_message("Loading clips...")
+        sidebar_empty_message("Loading clips")
     } else if app.clips_list.is_empty() {
         let has_filter = !app.clips_filter.search_query.trim().is_empty()
             || app.clips_filter.selected_app.is_some();
         if has_filter {
-            sidebar_empty_message("No clips match the filter")
+            sidebar_empty_message("No clips match your search.")
         } else {
-            sidebar_empty_message("No saved clips yet")
+            sidebar_empty_message("No clips yet. Saved clips appear here.")
         }
     } else {
         let rows = app
@@ -96,105 +120,30 @@ fn render_sidebar(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoEl
         .h_full()
         .min_h_0()
         .p(px(theme::space_md()))
-        .gap(px(theme::space_sm()))
-        .bg(theme::bg_nav())
-        .border_r_1()
-        .border_color(theme::border_subtle())
+        .gap(px(theme::space_md()))
+        .bg(theme::bg_panel())
         .child(
             div()
                 .flex()
                 .items_center()
                 .justify_between()
+                .pl(px(6.0))
+                .child(group_title(match app.clips_list.len() {
+                    1 => "1 clip".to_string(),
+                    count => format!("{count} clips"),
+                }))
                 .child(
-                    div()
-                        .text_sm()
-                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                        .text_color(theme::text_primary())
-                        .child(format!("Clips ({})", app.clips_list.len())),
-                )
-                .child(
-                    Button::new("clips-refresh-btn")
-                        .ghost()
-                        .label("⟳")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.refresh_gallery(true, cx);
-                        })),
+                    text_key("clips-refresh-btn", "Refresh")
+                        .on_click(cx.listener(|this, _, _, cx| this.refresh_gallery(true, cx))),
                 ),
         )
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(theme::space_xs()))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme::text_muted())
-                        .child("Search:"),
-                )
-                .child(Input::new(&app.clips_search_input).cleanable(true)),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_wrap()
-                .gap(px(theme::space_xs()))
-                .children(app_chips),
-        )
+        .child(Input::new(&app.clips_search_input).cleanable(true))
+        .children(filter)
         .child(list_body)
 }
 
-fn render_app_filter_chip(
-    id: gpui_kit::ElementId,
-    label: String,
-    selected: bool,
-    target_app: Option<String>,
-    cx: &mut Context<RetraceApp>,
-) -> impl IntoElement + use<> {
-    let (bg, border, fg) = if selected {
-        (
-            theme::accent_brand_bg(),
-            theme::accent_brand_border(),
-            theme::text_primary(),
-        )
-    } else {
-        (
-            theme::bg_elevated(),
-            theme::border_subtle(),
-            theme::text_secondary(),
-        )
-    };
-
-    div()
-        .id(id)
-        .px(px(theme::space_sm()))
-        .py(px(3.0))
-        .rounded(px(theme::RADIUS_PILL))
-        .bg(bg)
-        .border_1()
-        .border_color(border)
-        .text_xs()
-        .font_weight(gpui_kit::FontWeight::MEDIUM)
-        .text_color(fg)
-        .cursor_pointer()
-        .hover(|s| s.border_color(theme::border_strong()))
-        .on_click(cx.listener(move |this, _, _, cx| {
-            this.set_clips_app_filter(target_app.clone(), cx);
-        }))
-        .child(label)
-}
-
-fn sidebar_empty_message(text: &'static str) -> gpui_kit::AnyElement {
-    div()
-        .flex()
-        .flex_1()
-        .items_center()
-        .justify_center()
-        .p(px(theme::space_lg()))
-        .text_xs()
-        .text_color(theme::text_muted())
-        .child(text)
-        .into_any_element()
+fn sidebar_empty_message(text: &'static str) -> AnyElement {
+    note(text).px(px(6.0)).into_any_element()
 }
 
 fn render_clip_row(
@@ -203,70 +152,36 @@ fn render_clip_row(
     cx: &mut Context<RetraceApp>,
 ) -> impl IntoElement + use<> {
     let clip_clone = clip.clone();
-    let (bg, border) = if selected {
-        (theme::accent_brand_bg(), theme::accent_brand_border())
-    } else {
-        (theme::bg_card(), theme::border_subtle())
-    };
-
-    let created_hhmm = format_clip_created_time(&clip.file_name);
-    let title = if created_hhmm.is_empty() {
-        clip.app_name.clone()
-    } else {
-        format!("{}  {}", clip.app_name, created_hhmm)
-    };
-    let subtitle = format_clip_subtitle(clip);
-
-    let thumb = match clip.thumbnail_path.as_ref() {
-        Some(path) if path.is_file() => img(path.clone())
-            .w_full()
-            .h_full()
-            .object_fit(ObjectFit::Cover)
-            .into_any_element(),
-        _ => div()
-            .flex()
-            .items_center()
-            .justify_center()
-            .w_full()
-            .h_full()
-            .text_xs()
-            .text_color(theme::text_muted())
-            .child("▶")
-            .into_any_element(),
-    };
+    let created = format_clip_created_time(&clip.file_name);
 
     div()
         .id(("gallery-clip-row", clip.id as usize))
         .flex()
+        .flex_shrink_0()
         .items_center()
-        .gap(px(theme::space_sm()))
+        .gap(px(12.0))
         .w_full()
-        .p(px(6.0))
-        .rounded(px(theme::radius_sm()))
-        .bg(bg)
-        .border_1()
-        .border_color(border)
+        .p(px(theme::space_sm()))
+        .rounded(px(theme::radius()))
         .cursor_pointer()
-        .hover(|s| {
-            if selected {
-                s
-            } else {
-                s.bg(theme::bg_card_hover())
-                    .border_color(theme::border_strong())
-            }
+        .bg(if selected {
+            theme::bg_window()
+        } else {
+            theme::bg_panel()
         })
+        .hover(|s| if selected { s } else { s.bg(theme::key()) })
         .on_click(cx.listener(move |this, _, _, cx| {
             this.select_gallery_clip(clip_clone.clone(), cx);
         }))
         .child(
             div()
-                .w(px(56.0))
-                .h(px(34.0))
+                .w(px(80.0))
+                .h(px(45.0))
                 .flex_shrink_0()
-                .rounded(px(4.0))
-                .bg(theme::bg_thumb_placeholder())
+                .rounded(px(theme::radius()))
+                .bg(theme::bg_well())
                 .overflow_hidden()
-                .child(thumb),
+                .child(clip_thumbnail(clip)),
         )
         .child(
             div()
@@ -274,22 +189,15 @@ fn render_clip_row(
                 .flex_col()
                 .flex_1()
                 .min_w_0()
-                .gap(px(2.0))
                 .child(
                     div()
-                        .text_xs()
-                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                        .text_color(theme::text_primary())
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
                         .truncate()
-                        .child(title),
+                        .child(clip.app_name.clone()),
                 )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme::text_secondary())
-                        .truncate()
-                        .child(subtitle),
-                ),
+                .children((!created.is_empty()).then(|| note(created).truncate()))
+                .child(note(format_clip_subtitle(clip)).truncate()),
         )
 }
 
@@ -307,66 +215,27 @@ fn render_main_pane(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl Into
         .overflow_y_scrollbar();
 
     if let Some((is_error, ref message)) = app.clips_status_banner {
-        let (fg, bg, border) = if is_error {
-            (
-                theme::hex(theme::STATUS_ERROR),
-                theme::hexa(theme::STATUS_ERROR_BG),
-                theme::hexa(theme::STATUS_ERROR_BORDER),
-            )
+        let kind = if is_error {
+            NoticeKind::Error
         } else {
-            (
-                theme::hex(theme::STATUS_ACTIVE),
-                theme::hexa(theme::STATUS_ACTIVE_BG),
-                theme::hexa(theme::STATUS_ACTIVE_BORDER),
-            )
+            NoticeKind::Info
         };
-        pane = pane.child(status_banner(fg, bg, border, message.clone(), cx));
+        pane = pane.child(notice("clips-notice", kind, message.clone()).child(
+            text_key("clips-notice-dismiss", "Dismiss").on_click(cx.listener(|this, _, _, cx| {
+                this.clips_status_banner = None;
+                cx.notify();
+            })),
+        ));
     }
 
     pane = pane
         .child(render_viewport(app))
-        .child(render_playback_controls(app, cx))
-        .child(render_trim_and_audio_panel(app, cx))
-        .child(render_action_bar(app, cx));
+        .child(render_timeline(app, cx))
+        .child(render_transport(app, cx))
+        .child(render_export_options(app, cx))
+        .child(render_actions(app, cx));
 
     pane
-}
-
-fn status_banner(
-    fg: Rgba,
-    bg: Rgba,
-    border: Rgba,
-    text: String,
-    cx: &mut Context<RetraceApp>,
-) -> impl IntoElement {
-    div()
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(theme::space_sm()))
-        .px(px(theme::space_md()))
-        .py(px(theme::space_sm()))
-        .rounded(px(theme::radius_md()))
-        .bg(bg)
-        .border_1()
-        .border_color(border)
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .text_xs()
-                .text_color(fg)
-                .child(text),
-        )
-        .child(
-            Button::new("clips-banner-dismiss")
-                .ghost()
-                .label("×")
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.clips_status_banner = None;
-                    cx.notify();
-                })),
-        )
 }
 
 fn render_viewport(app: &RetraceApp) -> impl IntoElement {
@@ -379,12 +248,12 @@ fn render_viewport(app: &RetraceApp) -> impl IntoElement {
             .into_any_element()
     } else {
         let message = match (&app.selected_clip, &snap.status) {
-            (None, _) => "Select a clip from the list to preview it.".to_string(),
-            (Some(_), PlayerStatus::Loading) => "Loading video...".to_string(),
+            (None, _) => "Select a clip to play and trim it.".to_string(),
+            (Some(_), PlayerStatus::Loading) => "Loading clip".to_string(),
             (Some(_), PlayerStatus::Error(err)) => format!("Playback failed: {err}"),
-            (Some(_), PlayerStatus::Idle) => "Video player ready.".to_string(),
+            (Some(_), PlayerStatus::Idle) => "Ready to play.".to_string(),
             (Some(_), PlayerStatus::Playing | PlayerStatus::Paused | PlayerStatus::Ended) => {
-                "Waiting for a video frame...".to_string()
+                "Loading clip".to_string()
             }
         };
         div()
@@ -400,124 +269,134 @@ fn render_viewport(app: &RetraceApp) -> impl IntoElement {
             .into_any_element()
     };
 
-    let mut container = div()
-        .relative()
+    div()
         .flex()
         .items_center()
         .justify_center()
         .w_full()
         .h(px(VIEWPORT_HEIGHT_PX))
         .flex_shrink_0()
-        .rounded(px(theme::radius_lg()))
-        .bg(theme::hex(0x090a0d))
-        .border_1()
-        .border_color(theme::border_subtle())
+        .rounded(px(theme::radius()))
+        .bg(theme::bg_well())
         .overflow_hidden()
-        .child(body);
-
-    if snap.width > 0 && snap.height > 0 {
-        let decode_tag = if snap.hw_accel_active {
-            "D3D11VA"
-        } else {
-            "SW"
-        };
-        let codec_tag = snap.codec_name.to_ascii_uppercase();
-        let badge_text = if codec_tag.is_empty() {
-            format!(
-                "{decode_tag} • {}",
-                format_resolution(snap.width, snap.height)
-            )
-        } else {
-            format!(
-                "{decode_tag} • {} {codec_tag}",
-                format_resolution(snap.width, snap.height)
-            )
-        };
-        container = container.child(
-            div()
-                .absolute()
-                .top(px(theme::space_sm()))
-                .right(px(theme::space_sm()))
-                .px(px(theme::space_sm()))
-                .py(px(3.0))
-                .rounded(px(theme::RADIUS_PILL))
-                .bg(theme::hexa(0x111216cc))
-                .border_1()
-                .border_color(theme::border_strong())
-                .text_xs()
-                .text_color(theme::text_secondary())
-                .child(badge_text),
-        );
-    }
-
-    container
+        .child(body)
 }
 
-fn render_playback_controls(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoElement {
+/// The whole clip, with the kept range between two drag handles and the playback position.
+fn render_timeline(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoElement {
+    let duration_ms = app.clip_duration_ms();
+    let position_ms = app
+        .scrub_preview_ms
+        .unwrap_or(app.player_snapshot.position_ms)
+        .min(duration_ms);
+    let bounds_cell = app.timeline_bounds.clone();
+
+    let mut bar = div()
+        .id("clip-timeline")
+        .relative()
+        .flex_shrink_0()
+        .w_full()
+        .h(px(48.0))
+        .rounded(px(theme::radius()))
+        .overflow_hidden()
+        .bg(theme::bg_well())
+        .child(
+            canvas(move |bounds, _, _| bounds_cell.set(bounds), |_, _, _, _| {})
+                .absolute()
+                .size_full(),
+        );
+
+    if let Some(trim) = app.trim_state.as_ref().filter(|_| duration_ms > 0) {
+        let (start, end) = (trim.start_ratio(), trim.end_ratio());
+        let playhead = (position_ms as f64 / duration_ms as f64) as f32;
+        let handle = || {
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .w(px(HANDLE_WIDTH_PX))
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(theme::hex(theme::BONE))
+                .cursor_ew_resize()
+                .child(div().w(px(2.0)).h(px(16.0)).bg(theme::hex(theme::INK)))
+        };
+        bar = bar
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                    this.begin_timeline_drag(event.position.x, cx);
+                }),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left(relative(start))
+                    .w(relative((end - start).max(0.0)))
+                    .bg(theme::key())
+                    .child(handle().left_0())
+                    .child(handle().right_0()),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left(relative(playhead.min(0.998)))
+                    .w(px(2.0))
+                    .bg(theme::text_primary()),
+            );
+    }
+    bar
+}
+
+fn render_transport(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoElement {
     let snap = &app.player_snapshot;
-    let has_clip = app.selected_clip.is_some();
-    let duration_ms = snap
-        .duration_ms
-        .max(app.selected_clip.as_ref().map_or(0, |c| c.duration_ms));
-    let display_pos_ms = app
+    let duration_ms = app.clip_duration_ms();
+    let position_ms = app
         .scrub_preview_ms
         .unwrap_or(snap.position_ms)
         .min(duration_ms);
-    let play_label = if snap.is_playing() { "⏸" } else { "▶" };
-    let mute_label = if snap.muted || snap.effective_volume() <= 0.0 {
-        "🔇"
-    } else {
-        "🔊"
-    };
-
-    let trim_bar = render_trim_range_bar(app, display_pos_ms, duration_ms);
+    let play_label = if snap.is_playing() { "Pause" } else { "Play" };
+    let silent = snap.muted || snap.effective_volume() <= 0.0;
 
     div()
         .flex()
-        .flex_col()
+        .flex_wrap()
+        .flex_shrink_0()
+        .items_center()
+        .justify_between()
         .gap(px(theme::space_sm()))
-        .p(px(theme::space_md()))
-        .rounded(px(theme::radius_lg()))
-        .bg(theme::bg_card())
-        .border_1()
-        .border_color(theme::border_subtle())
         .child(
             div()
                 .flex()
                 .items_center()
                 .gap(px(theme::space_sm()))
                 .child(
-                    Button::new("player-play-pause-btn")
-                        .primary()
-                        .label(play_label)
-                        .disabled(!has_clip || matches!(snap.status, PlayerStatus::Error(_)))
+                    key("player-play-pause-btn", play_label)
+                        .w(px(72.0))
+                        .off_when(
+                            app.selected_clip.is_none()
+                                || matches!(snap.status, PlayerStatus::Error(_)),
+                        )
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.player.toggle_play_pause();
                             this.player_snapshot = this.player.snapshot();
                             cx.notify();
                         })),
                 )
+                .child(note(format!(
+                    "{} / {}",
+                    format_duration_ms(position_ms),
+                    format_duration_ms(duration_ms)
+                )))
                 .child(
-                    div()
-                        .flex_shrink_0()
-                        .text_xs()
-                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                        .text_color(theme::text_secondary())
-                        .child(format!(
-                            "{} / {}",
-                            format_duration_ms(display_pos_ms),
-                            format_duration_ms(duration_ms)
-                        )),
-                )
-                .child(
-                    div().flex_1().min_w_0().px(px(theme::space_xs())).child(
-                        Slider::new(&app.scrub_slider).disabled(!has_clip || duration_ms == 0),
-                    ),
-                )
-                .child(
-                    Button::new("player-mute-btn")
-                        .ghost()
-                        .label(mute_label)
+                    text_key("player-mute-btn", if silent { "Unmute" } else { "Mute" })
+                        .w(px(72.0))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.player.toggle_mute();
                             this.player_snapshot = this.player.snapshot();
@@ -531,285 +410,193 @@ fn render_playback_controls(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> i
                         .child(Slider::new(&app.volume_slider)),
                 ),
         )
-        .child(trim_bar)
+        .children(app.trim_state.as_ref().map(|trim| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(theme::space_md()))
+                .child(trim_bound("Start", trim.start_ms, true, cx))
+                .child(trim_bound("End", trim.end_ms, false, cx))
+        }))
 }
 
-fn render_trim_range_bar(app: &RetraceApp, position_ms: u64, duration_ms: u64) -> impl IntoElement {
-    let (start_ratio, end_ratio) = app
-        .trim_state
-        .as_ref()
-        .map_or((0.0, 1.0), |t| (t.start_ratio(), t.end_ratio()));
-    let width_ratio = (end_ratio - start_ratio).clamp(0.01, 1.0);
-    let playhead_ratio = if duration_ms == 0 {
-        0.0
-    } else {
-        (position_ms as f64 / duration_ms as f64).clamp(0.0, 1.0) as f32
+/// One edge of the kept range: nudge it by a second, or move it to the playback position.
+fn trim_bound(
+    label: &'static str,
+    value_ms: u64,
+    is_start: bool,
+    cx: &mut Context<RetraceApp>,
+) -> impl IntoElement {
+    let id = if is_start { "trim-start" } else { "trim-end" };
+    let nudge = |slot: usize, text: &'static str, delta_ms: i64| {
+        text_key((id, slot), text)
+            .h(px(30.0))
+            .px(px(8.0))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.nudge_trim_bound(is_start, delta_ms, cx);
+            }))
     };
 
     div()
-        .relative()
-        .w_full()
-        .h(px(8.0))
-        .rounded(px(theme::RADIUS_PILL))
-        .bg(theme::bg_elevated())
-        .overflow_hidden()
+        .flex()
+        .items_center()
+        .gap(px(6.0))
         .child(
-            div()
-                .absolute()
-                .top_0()
-                .bottom_0()
-                .left(relative(start_ratio))
-                .w(relative(width_ratio))
-                .rounded(px(theme::RADIUS_PILL))
-                .bg(theme::accent_brand_border()),
+            text_key((id, 2usize), label)
+                .h(px(30.0))
+                .px(px(6.0))
+                .tooltip(if is_start {
+                    "Start the clip at the current position"
+                } else {
+                    "End the clip at the current position"
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.set_trim_bound_to_playhead(is_start, cx);
+                })),
         )
         .child(
             div()
-                .absolute()
-                .top_0()
-                .bottom_0()
-                .left(relative(playhead_ratio.min(0.99)))
-                .w(px(3.0))
-                .rounded(px(theme::RADIUS_PILL))
-                .bg(theme::text_primary()),
+                .flex()
+                .items_center()
+                .p(px(3.0))
+                .rounded(px(theme::radius()))
+                .bg(theme::bg_well())
+                .child(nudge(0, "−1 s", -TRIM_STEP_MS))
+                .child(
+                    div()
+                        .w(px(62.0))
+                        .flex()
+                        .justify_center()
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(format_timestamp_ms(value_ms)),
+                )
+                .child(nudge(1, "+1 s", TRIM_STEP_MS)),
         )
 }
 
-fn render_trim_and_audio_panel(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoElement {
-    let Some(trim) = app.trim_state.as_ref() else {
-        return div()
-            .p(px(theme::space_md()))
-            .rounded(px(theme::radius_lg()))
-            .bg(theme::bg_card())
-            .border_1()
-            .border_color(theme::border_subtle())
-            .text_xs()
-            .text_color(theme::text_muted())
-            .child("Select a clip to see trim and audio track options.");
+fn render_export_options(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoElement {
+    let row = |label: &'static str, control: AnyElement| {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(theme::space_md()))
+            .min_h(px(36.0))
+            .child(
+                div()
+                    .w(px(LABEL_WIDTH_PX))
+                    .flex_shrink_0()
+                    .text_sm()
+                    .text_color(theme::text_secondary())
+                    .child(label),
+            )
+            .child(control)
     };
 
-    let start_label = format_timestamp_ms(trim.start_ms);
-    let end_label = format_timestamp_ms(trim.end_ms);
-    let summary_label = format!("(~{}, GOP)", trim.format_selected_duration());
+    let Some(trim) = app.trim_state.as_ref() else {
+        return div();
+    };
+    let snap = &app.player_snapshot;
+    let source = (snap.width > 0 && snap.height > 0).then(|| {
+        format!(
+            "{} {}, decoded on the {}",
+            format_resolution(snap.width, snap.height),
+            snap.codec_name.to_ascii_uppercase(),
+            if snap.hw_accel_active { "GPU" } else { "CPU" }
+        )
+    });
+    let has_audio = !trim.enabled_track_indices().is_empty();
     let downmix = trim.downmix_to_stereo;
-    let enabled_count = trim.enabled_track_indices().len();
 
-    let track_controls = if trim.track_names.is_empty() {
-        vec![
-            div()
-                .text_xs()
-                .text_color(theme::text_muted())
-                .child("No audio tracks")
-                .into_any_element(),
-        ]
+    let tracks = if trim.track_names.is_empty() {
+        note("This clip has no audio.").into_any_element()
     } else {
-        trim.track_names
-            .iter()
-            .enumerate()
-            .map(|(idx, name)| {
-                let checked = trim.is_track_enabled(idx);
-                let label = format!("T{}: {}", idx + 1, name);
+        div()
+            .flex()
+            .flex_wrap()
+            .gap(px(18.0))
+            .children(trim.track_names.iter().enumerate().map(|(idx, name)| {
                 Checkbox::new(("audio-track-cb", idx))
-                    .label(label)
-                    .checked(checked)
-                    .on_click(cx.listener(move |this, next_checked: &bool, _, cx| {
-                        this.set_clip_track_enabled(idx, *next_checked, cx);
+                    .label(name.clone())
+                    .checked(trim.is_track_enabled(idx))
+                    .on_click(cx.listener(move |this, next: &bool, _, cx| {
+                        this.set_clip_track_enabled(idx, *next, cx);
                     }))
-                    .into_any_element()
-            })
-            .collect()
+            }))
+            .into_any_element()
+    };
+
+    let export = if has_audio {
+        option_group([
+            option(
+                "export-downmix",
+                "One track",
+                downmix,
+                cx.listener(|this, _, _, cx| this.set_trim_downmix(true, cx)),
+            ),
+            option(
+                "export-separate",
+                "Separate tracks",
+                !downmix,
+                cx.listener(|this, _, _, cx| this.set_trim_downmix(false, cx)),
+            ),
+        ])
+        .into_any_element()
+    } else {
+        note("The trimmed clip will have no audio.").into_any_element()
     };
 
     div()
         .flex()
         .flex_col()
-        .gap(px(theme::space_sm()))
-        .p(px(theme::space_md()))
-        .rounded(px(theme::radius_lg()))
-        .bg(theme::bg_card())
-        .border_1()
-        .border_color(theme::border_subtle())
-        .child(
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(px(theme::space_sm()))
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                        .text_color(theme::text_primary())
-                        .child("Trim:"),
-                )
-                .child(trim_handle_group(
-                    "trim-start",
-                    "Start",
-                    start_label,
-                    true,
-                    cx,
-                ))
-                .child(trim_handle_group("trim-end", "End", end_label, false, cx))
-                .child(
-                    div()
-                        .px(px(theme::space_sm()))
-                        .py(px(3.0))
-                        .rounded(px(theme::RADIUS_PILL))
-                        .bg(theme::bg_elevated())
-                        .border_1()
-                        .border_color(theme::border_subtle())
-                        .text_xs()
-                        .text_color(theme::text_secondary())
-                        .child(summary_label),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(px(theme::space_md()))
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                        .text_color(theme::text_primary())
-                        .child("Audio Tracks:"),
-                )
-                .children(track_controls),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(px(theme::space_md()))
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                        .text_color(theme::text_primary())
-                        .child("Audio Output:"),
-                )
-                .child(
-                    Radio::new("export-downmix-radio")
-                        .label("Merge to Single Track (Share)")
-                        .checked(downmix)
-                        .disabled(enabled_count == 0)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.set_trim_downmix(true, cx);
-                        })),
-                )
-                .child(
-                    Radio::new("export-separate-radio")
-                        .label("Keep Separate")
-                        .checked(!downmix)
-                        .disabled(enabled_count == 0)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.set_trim_downmix(false, cx);
-                        })),
-                )
-                .children((enabled_count == 0).then(|| {
-                    div()
-                        .text_xs()
-                        .text_color(theme::text_muted())
-                        .child("(Export without audio)")
-                })),
-        )
+        .flex_shrink_0()
+        .gap(px(2.0))
+        .children(source.map(|text| row("Video", note(text).into_any_element())))
+        .child(row("Audio tracks", tracks))
+        .child(row("Export as", export))
 }
 
-fn trim_handle_group(
-    id_prefix: &'static str,
-    label: &'static str,
-    value: String,
-    is_start: bool,
-    cx: &mut Context<RetraceApp>,
-) -> impl IntoElement {
-    div()
-        .flex()
-        .items_center()
-        .gap(px(4.0))
-        .child(
-            div()
-                .text_xs()
-                .text_color(theme::text_secondary())
-                .child(label),
-        )
-        .child(
-            Button::new((id_prefix, 0usize))
-                .ghost()
-                .label("−1s")
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.nudge_trim_bound(is_start, -(TRIM_STEP_MS as i64), cx);
-                })),
-        )
-        .child(
-            div()
-                .px(px(theme::space_sm()))
-                .py(px(3.0))
-                .rounded(px(theme::radius_sm()))
-                .bg(theme::bg_elevated())
-                .border_1()
-                .border_color(theme::border_strong())
-                .text_xs()
-                .font_weight(gpui_kit::FontWeight::MEDIUM)
-                .text_color(theme::text_primary())
-                .child(value),
-        )
-        .child(
-            Button::new((id_prefix, 1usize))
-                .ghost()
-                .label("+1s")
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.nudge_trim_bound(is_start, TRIM_STEP_MS as i64, cx);
-                })),
-        )
-        .child(
-            Button::new((id_prefix, 2usize))
-                .outline()
-                .label(if is_start { "Set Start" } else { "Set End" })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.set_trim_bound_to_playhead(is_start, cx);
-                })),
-        )
-}
-
-fn render_action_bar(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoElement {
+fn render_actions(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoElement {
     let selected = app.selected_clip.as_ref();
     let has_clip = selected.is_some();
     let can_trim = has_clip
         && !app.trim_in_flight
         && app.trim_state.as_ref().is_some_and(|t| t.duration_ms > 0);
-    let awaiting_delete_confirm =
-        selected.is_some_and(|clip| app.delete_confirm_id == Some(clip.id));
+    let confirming = selected.is_some_and(|clip| app.delete_confirm_id == Some(clip.id));
+    let trim_label = match app.trim_state.as_ref() {
+        _ if app.trim_in_flight => "Trimming".to_string(),
+        Some(trim) if trim.duration_ms > 0 => {
+            format!(
+                "Trim to {}",
+                format_duration_ms(trim.selected_duration_ms())
+            )
+        }
+        _ => "Trim".to_string(),
+    };
 
-    let delete_controls = if awaiting_delete_confirm {
+    let delete = if confirming {
         div()
             .flex()
             .items_center()
             .gap(px(theme::space_xs()))
             .child(
-                Button::new("confirm-delete-clip-btn")
-                    .danger()
-                    .label("Confirm Delete")
-                    .on_click(cx.listener(|this, _, _, cx| {
+                danger_key("confirm-delete-clip-btn", "Delete clip").on_click(cx.listener(
+                    |this, _, _, cx| {
                         this.confirm_delete_selected_clip(cx);
-                    })),
+                    },
+                )),
             )
             .child(
-                Button::new("cancel-delete-clip-btn")
-                    .ghost()
-                    .label("Cancel")
-                    .on_click(cx.listener(|this, _, _, cx| {
+                text_key("cancel-delete-clip-btn", "Cancel").on_click(cx.listener(
+                    |this, _, _, cx| {
                         this.delete_confirm_id = None;
                         cx.notify();
-                    })),
+                    },
+                )),
             )
             .into_any_element()
     } else {
-        Button::new("delete-clip-btn")
-            .danger()
-            .label("Delete")
+        text_key("delete-clip-btn", "Delete")
             .disabled(!has_clip)
             .on_click(cx.listener(|this, _, _, cx| {
                 if let Some(clip) = &this.selected_clip {
@@ -823,46 +610,33 @@ fn render_action_bar(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl Int
     div()
         .flex()
         .flex_wrap()
+        .flex_shrink_0()
         .items_center()
         .justify_between()
         .gap(px(theme::space_sm()))
+        .pt(px(theme::space_md()))
+        .border_t_1()
+        .border_color(theme::line())
         .child(
             div()
                 .flex()
-                .flex_wrap()
                 .items_center()
                 .gap(px(theme::space_sm()))
                 .child(
-                    Button::new("trim-clip-btn")
-                        .primary()
-                        .label(if app.trim_in_flight {
-                            "Trimming..."
-                        } else {
-                            "✂ Lossless Trim (Instant)"
-                        })
-                        .disabled(!can_trim)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.start_lossless_trim(cx);
-                        })),
+                    main_key("trim-clip-btn", trim_label)
+                        .off_when(!can_trim)
+                        .on_click(cx.listener(|this, _, _, cx| this.start_lossless_trim(cx))),
                 )
                 .child(
-                    Button::new("copy-clip-btn")
-                        .outline()
-                        .label("Copy File")
-                        .disabled(!has_clip)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.copy_selected_clip(cx);
-                        })),
+                    key("copy-clip-btn", "Copy file")
+                        .off_when(!has_clip)
+                        .on_click(cx.listener(|this, _, _, cx| this.copy_selected_clip(cx))),
                 )
                 .child(
-                    Button::new("reveal-clip-btn")
-                        .outline()
-                        .label("Show in Folder")
+                    text_key("reveal-clip-btn", "Show in folder")
                         .disabled(!has_clip)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.reveal_selected_clip(cx);
-                        })),
+                        .on_click(cx.listener(|this, _, _, cx| this.reveal_selected_clip(cx))),
                 ),
         )
-        .child(delete_controls)
+        .child(delete)
 }

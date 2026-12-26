@@ -91,6 +91,7 @@ New-Item -ItemType Directory -Path $LicensesStage -Force | Out-Null
 Copy-Item -LiteralPath $EngineSrc -Destination (Join-Path $StagingDir "retrace-engine.exe") -Force
 Copy-Item -LiteralPath $UiSrc -Destination (Join-Path $StagingDir "retrace-ui.exe") -Force
 Copy-Item -LiteralPath $LicenseFile -Destination (Join-Path $LicensesStage "FFMPEG-LGPL-2.1.txt") -Force
+Copy-Item -LiteralPath (Join-Path $RepoRoot "crates\retrace-ui\assets\fonts\OFL.txt") -Destination (Join-Path $LicensesStage "ARCHIVO-OFL-1.1.txt") -Force
 
 foreach ($optLicense in @("LICENSE", "LICENSE-MIT", "LICENSE-APACHE", "NOTICE")) {
     $p = Join-Path $RepoRoot $optLicense

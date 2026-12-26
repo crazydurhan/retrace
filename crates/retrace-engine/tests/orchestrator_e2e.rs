@@ -1157,7 +1157,7 @@ fn embedded_chime_wav_parses_cleanly_and_scales_volume() {
 #[test]
 fn toast_pill_formatting_positioning_and_tray_status_icons() {
     let text = format_saved_toast_text(60_000, 40_265_318);
-    assert_eq!(text, "✓ Retrace • Saved last 60 s (38.4 MB)");
+    assert_eq!(text, "Saved the last 60 s, 38.4 MB");
 
     let work = (0, 0, 1920, 1080);
     assert_eq!(
@@ -1196,13 +1196,13 @@ fn toast_pill_formatting_positioning_and_tray_status_icons() {
     tel.state = ReplayState::Recovering;
     assert_eq!(TrayStatus::from_telemetry(&tel), TrayStatus::Recovering);
 
-    let green = generate_status_icon_rgba(TrayStatus::Buffering, 32);
-    let amber = generate_status_icon_rgba(TrayStatus::Recovering, 32);
-    let gray = generate_status_icon_rgba(TrayStatus::Stopped, 32);
-    assert_eq!(green.len(), 32 * 32 * 4);
-    assert_ne!(green, amber);
-    assert_ne!(amber, gray);
-    assert_ne!(green, gray);
+    let recording = generate_status_icon_rgba(TrayStatus::Buffering, 32);
+    let recovering = generate_status_icon_rgba(TrayStatus::Recovering, 32);
+    let stopped = generate_status_icon_rgba(TrayStatus::Stopped, 32);
+    assert_eq!(recording.len(), 32 * 32 * 4);
+    assert_ne!(recording, recovering);
+    assert_ne!(recovering, stopped);
+    assert_ne!(recording, stopped);
 }
 
 struct CountingStartHardwareProvider {

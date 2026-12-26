@@ -28,7 +28,7 @@ fn section_labels_match_retrace_turkish_spec() {
             "Video",
             "Encoder",
             "Audio",
-            "Replay Buffer",
+            "Replay buffer",
             "Hotkeys",
             "Notifications",
         ]
@@ -195,14 +195,14 @@ fn desktop_exclude_can_be_cleared_on_old_os_for_imported_configs() {
 fn encoder_backend_labels_show_v1_1_roadmap_for_amd_and_intel() {
     assert_eq!(
         SettingsEditorState::encoder_backend_label(EncoderBackendKind::AmfNative, GpuVendor::Amd),
-        "AMD AMF — coming in V1.1 (HMFT active)"
+        "AMD AMF, planned"
     );
     assert_eq!(
         SettingsEditorState::encoder_backend_label(
             EncoderBackendKind::OneVplNative,
             GpuVendor::Intel
         ),
-        "Intel oneVPL — coming in V1.1 (HMFT active)"
+        "Intel oneVPL, planned"
     );
     assert_eq!(
         SettingsEditorState::encoder_backend_label(
@@ -540,7 +540,7 @@ fn theme_palette_adapts_to_ui_config_presets() {
     });
 
     assert_ne!(def.bg_window, oled.bg_window);
-    assert_ne!(def.accent_brand, oled.accent_brand);
+    assert_ne!(def.signal, oled.signal);
     assert!(oled.space_scale < def.space_scale);
-    assert!(oled.radius_md > def.radius_md);
+    assert!(oled.radius > def.radius);
 }

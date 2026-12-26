@@ -383,7 +383,7 @@ impl EngineState {
             Ok(saved) => Ok(saved),
             Err(err) => {
                 self.notifier
-                    .notify_error("Could Not Save Clip", &err.to_string());
+                    .notify_error("Clip not saved", &err.to_string());
                 Err(err)
             }
         }

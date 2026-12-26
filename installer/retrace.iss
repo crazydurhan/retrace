@@ -35,6 +35,7 @@ OutputBaseFilename=Retrace-Setup-{#AppVersion}-x64
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
+SetupIconFile=..\assets\brand\retrace.ico
 UninstallDisplayName={#AppName}
 UninstallDisplayIcon={app}\{#UiExe}
 CloseApplications=yes
@@ -65,8 +66,8 @@ Source: "{#StagingDir}\swscale-*.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StagingDir}\LICENSES\*"; DestDir: "{app}\LICENSES"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#UiExe}"; Comment: "Retrace Instant Replay"
-Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#UiExe}"; Tasks: desktopicon; Comment: "Retrace Instant Replay"
+Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#UiExe}"; Comment: "Instant replay for Windows"
+Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#UiExe}"; Tasks: desktopicon; Comment: "Instant replay for Windows"
 
 [Registry]
 Root: HKCU; Subkey: "{#RunRegKey}"; ValueType: string; ValueName: "{#AppName}"; ValueData: """{app}\{#EngineExe}"""; Flags: uninsdeletevalue; Tasks: autostart

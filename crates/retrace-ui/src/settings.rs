@@ -18,10 +18,10 @@ pub const PROCESS_LOOPBACK_MIN_OS_TOOLTIP: &str =
     "Per-app audio capture requires Windows build 20348 or later, such as Windows 11.";
 
 /// Roadmap label displayed when an AMD GPU is detected in V1.
-pub const V1_1_AMD_AMF_LABEL: &str = "AMD AMF — coming in V1.1 (HMFT active)";
+pub const V1_1_AMD_AMF_LABEL: &str = "AMD AMF, planned";
 
 /// Roadmap label displayed when an Intel GPU is detected in V1.
-pub const V1_1_INTEL_ONEVPL_LABEL: &str = "Intel oneVPL — coming in V1.1 (HMFT active)";
+pub const V1_1_INTEL_ONEVPL_LABEL: &str = "Intel oneVPL, planned";
 
 /// The 8 settings sections rendered in the left navigation rail.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
@@ -59,7 +59,7 @@ impl SettingsSection {
             Self::Video => "Video",
             Self::Encoder => "Encoder",
             Self::Audio => "Audio",
-            Self::ReplayBuffer => "Replay Buffer",
+            Self::ReplayBuffer => "Replay buffer",
             Self::Hotkeys => "Hotkeys",
             Self::Notifications => "Notifications",
         }
@@ -70,15 +70,13 @@ impl SettingsSection {
     pub const fn description(self) -> &'static str {
         match self {
             Self::General => "Startup behavior and system tray.",
-            Self::Appearance => {
-                "Theme, accent color, interface density, corner radius, and panel visibility."
-            }
-            Self::Video => "Monitor, resolution, frame rate, and HDR→SDR tone mapping.",
+            Self::Appearance => "Surface, signal color, density, corners, and dashboard contents.",
+            Self::Video => "Monitor, resolution, frame rate, and HDR conversion.",
             Self::Encoder => "Hardware encoder, codec, rate control, and backend options.",
             Self::Audio => "Single mixed track by default, or six tracks with per-app routing.",
-            Self::ReplayBuffer => "GOP-aligned RAM ring buffer, file format, and output folder.",
-            Self::Hotkeys => "Global hotkeys, instant conflict check, and raw input fallback.",
-            Self::Notifications => "Click-through corner notification and save sound.",
+            Self::ReplayBuffer => "Replay length, memory limit, file format, and output folder.",
+            Self::Hotkeys => "Global hotkeys with a conflict check.",
+            Self::Notifications => "Corner notification and save sound.",
         }
     }
 
@@ -290,7 +288,7 @@ impl SettingsEditorState {
         self.save_in_flight = false;
         self.saved = committed;
         self.sync_dirty();
-        self.status_notice = Some((false, "✓ Settings saved and applied.".to_string()));
+        self.status_notice = Some((false, "Settings saved and applied.".to_string()));
     }
 
     /// Clears `save_in_flight` and surfaces a save failure notice.
@@ -704,7 +702,7 @@ impl SettingsEditorState {
     /// Returns a compact Turkish display name for an audio source row.
     pub fn audio_source_label(source: &AudioSourceConfig) -> String {
         match source {
-            AudioSourceConfig::DesktopLoopback { .. } => "Desktop Audio (System)".to_string(),
+            AudioSourceConfig::DesktopLoopback { .. } => "System audio".to_string(),
             AudioSourceConfig::Microphone { .. } => "Microphone".to_string(),
             AudioSourceConfig::AppProcessInclude { process_name, .. } => {
                 format!("App: {process_name}")

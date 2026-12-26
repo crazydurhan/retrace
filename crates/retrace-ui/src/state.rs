@@ -4,6 +4,7 @@
 //! integration testing via `cargo test -p retrace-ui` without requiring a GPU or display server.
 
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use retrace_config::{AudioMode, RetraceConfig};
 use retrace_core::{CaptureTarget, EncoderBackendKind, ReplayState, RetraceError};
@@ -13,7 +14,7 @@ use retrace_ipc::{EngineEvent, EngineTelemetry};
 /// Maximum number of recent clip thumbnail cards displayed on the Control Center dashboard.
 pub const MAX_RECENT_CLIPS: usize = 4;
 
-/// Preset replay buffer durations offered as quick-select chips on the dashboard.
+/// Preset replay lengths marked along the dashboard memory strip.
 const QUICK_DURATION_CHIPS: &[(u32, &str)] =
     &[(30, "30 s"), (60, "60 s"), (120, "2 min"), (300, "5 min")];
 
@@ -68,7 +69,7 @@ impl ConnectionStatus {
             Self::Disconnected => "Disconnected",
             Self::Connecting => "Connecting…",
             Self::Connected => "Connected",
-            Self::Error(_) => "Connection Error",
+            Self::Error(_) => "Connection error",
         }
     }
 }
@@ -100,6 +101,8 @@ pub struct UiAppState {
     pub last_saved_clip_notice: Option<String>,
     /// Last command or IPC error banner shown to the user.
     pub last_error_banner: Option<String>,
+    /// When the latest clip was saved, used to run the strip's flyback animation once.
+    pub last_saved_at: Option<Instant>,
     /// Monotonic counter incremented on every [`EngineEvent::ClipSaved`] notification.
     pub last_saved_seq: u64,
     /// Whether a manual `SaveReplay` command is currently awaiting engine completion.
@@ -126,6 +129,7 @@ impl UiAppState {
             last_recovery_detail: None,
             last_saved_clip_notice: None,
             last_error_banner: None,
+            last_saved_at: None,
             last_saved_seq: 0,
             save_in_flight: false,
             buffer_toggle_in_flight: false,
@@ -152,6 +156,7 @@ impl UiAppState {
                 size_bytes,
             } => {
                 self.last_saved_seq = self.last_saved_seq.wrapping_add(1);
+                self.last_saved_at = Some(Instant::now());
                 self.save_in_flight = false;
                 let label = if app_name.trim().is_empty() {
                     path.file_stem()
@@ -162,7 +167,7 @@ impl UiAppState {
                     app_name.trim().to_string()
                 };
                 self.last_saved_clip_notice = Some(format!(
-                    "✓ {label} saved • {} • {}",
+                    "{label} clip saved, {}, {}",
                     format_duration_ms(duration_ms),
                     format_bytes(size_bytes)
                 ));
@@ -180,7 +185,7 @@ impl UiAppState {
                 let req = short_backend_label(requested);
                 let act = short_backend_label(active);
                 self.encoder_fallback = Some(format!(
-                    "Encoder switched to fallback: {req} → {act} ({reason})"
+                    "{req} is unavailable, so {act} is encoding instead ({reason})."
                 ));
             }
             EngineEvent::RecoveryStateChanged { state, detail } => {
@@ -297,18 +302,127 @@ impl UiAppState {
             && matches!(self.telemetry.state, ReplayState::Buffering)
     }
 
-    /// Returns the uppercase Turkish status headline for the dashboard hero bar.
+    /// Returns the dashboard headline describing what the engine is doing.
     #[inline]
     pub fn status_headline(&self) -> &'static str {
         if !self.connection_status.is_connected() {
-            return "WAITING FOR CONNECTION";
+            return "Waiting for the engine";
         }
         match self.telemetry.state {
-            ReplayState::Buffering => "REPLAY BUFFER ACTIVE",
-            ReplayState::Recovering => "RECOVERING",
-            ReplayState::Error => "ERROR",
-            ReplayState::Stopped => "BUFFER STOPPED",
+            ReplayState::Buffering => "Recording to memory",
+            ReplayState::Recovering => "Recovering capture",
+            ReplayState::Error => "Recording failed",
+            ReplayState::Stopped => "Recording stopped",
         }
+    }
+
+    /// Returns the sentence shown under [`Self::status_headline`].
+    pub fn status_detail(&self) -> String {
+        if !self.connection_status.is_connected() {
+            return format!(
+                "The background engine is not reachable ({}).",
+                self.connection_status.label()
+            );
+        }
+        if let Some(detail) = self.last_recovery_detail.as_deref() {
+            return detail.to_string();
+        }
+        if !self.is_buffering() {
+            return "Start recording to save clips.".to_string();
+        }
+        let target = self.telemetry.target_secs;
+        let held = self.buffered_secs();
+        if held < target {
+            format!(
+                "Filling up, {} of {} held.",
+                format_duration_ms(u64::from(held) * 1000),
+                format_duration_ms(u64::from(target) * 1000)
+            )
+        } else {
+            format!("The last {} are ready to save.", format_span(target))
+        }
+    }
+
+    /// Whole seconds of recording currently held in memory, capped at the target length.
+    pub fn buffered_secs(&self) -> u32 {
+        rounded_non_negative_u64(self.telemetry.buffered_secs)
+            .min(u64::from(self.telemetry.target_secs)) as u32
+    }
+
+    /// Label of the save button, naming exactly how much will be saved.
+    pub fn save_label(&self) -> String {
+        match self.buffered_secs() {
+            0 => "Save clip".to_string(),
+            held => format!("Save last {}", format_span(held)),
+        }
+    }
+
+    /// Length in seconds covered by the full width of the memory strip.
+    pub fn strip_scale_secs(&self) -> u32 {
+        let longest = QUICK_DURATION_CHIPS.last().map_or(300, |&(secs, _)| secs);
+        longest.max(self.config.replay.duration_secs)
+    }
+
+    /// Fraction of the memory strip, measured from "now", that `secs` occupies.
+    ///
+    /// Square-root spacing gives recent seconds more room, so 30 s and 60 s stay easy to tell
+    /// apart next to 5 min.
+    pub fn strip_position(&self, secs: u32) -> f32 {
+        (secs as f32 / self.strip_scale_secs() as f32)
+            .sqrt()
+            .clamp(0.0, 1.0)
+    }
+
+    /// Lengths marked along the memory strip: the presets plus a custom configured length.
+    /// A preset too close to the custom length to be readable is left out.
+    pub fn strip_stops(&self) -> Vec<(u32, String)> {
+        const MIN_GAP: f32 = 0.05;
+        let current = self.config.replay.duration_secs;
+        let mut stops: Vec<(u32, String)> = QUICK_DURATION_CHIPS
+            .iter()
+            .filter(|&&(secs, _)| {
+                secs == current
+                    || (self.strip_position(secs) - self.strip_position(current)).abs() >= MIN_GAP
+            })
+            .map(|&(secs, label)| (secs, label.to_string()))
+            .collect();
+        if stops.iter().all(|&(secs, _)| secs != current) {
+            stops.push((current, format_span(current)));
+            stops.sort_by_key(|&(secs, _)| secs);
+        }
+        stops
+    }
+
+    /// Telemetry shown under the memory strip as `(value, description)` pairs.
+    pub fn telemetry_facts(&self) -> Vec<(String, String)> {
+        let tel = &self.telemetry;
+        let mut facts = Vec::new();
+        if let Some(codec) = tel.active_codec {
+            let detail = if tel.width > 0 && tel.height > 0 && tel.fps > 0 {
+                format!(
+                    "{} at {} fps",
+                    format_resolution(tel.width, tel.height),
+                    tel.fps
+                )
+            } else {
+                "video".to_string()
+            };
+            facts.push((codec.to_string(), detail));
+        }
+        if let Some(gpu) = tel.active_gpu_name.as_deref() {
+            let detail = tel.active_backend.map_or_else(String::new, |backend| {
+                format!("with {}", short_backend_label(backend))
+            });
+            facts.push((gpu.to_string(), detail));
+        }
+        facts.push((
+            format!("{} MB", rounded_non_negative_u64(tel.buffer_ram_mb)),
+            "of memory".to_string(),
+        ));
+        facts.push((tel.dropped_frames.to_string(), "dropped frames".to_string()));
+        facts.push((self.audio_mode_label().to_string(), "audio".to_string()));
+        facts.push((self.active_monitor_label(), String::new()));
+        facts
     }
 
     /// Returns the configured primary save-replay hotkey chord (e.g. `"Ctrl+Alt+R"`).
@@ -317,66 +431,12 @@ impl UiAppState {
         self.config.hotkeys.save_replay.as_str()
     }
 
-    /// Formats the RAM ring buffer fill summary (e.g. `"60/60 s (134 MB RAM)"`).
-    pub fn formatted_buffer_summary(&self) -> String {
-        let buffered = rounded_non_negative_u64(self.telemetry.buffered_secs);
-        let ram_mb = rounded_non_negative_u64(self.telemetry.buffer_ram_mb);
-        format!(
-            "{buffered}/{} s ({ram_mb} MB RAM)",
-            self.telemetry.target_secs
-        )
-    }
-
-    /// Formats the single-line hardware telemetry summary shown below the dashboard hero bar.
-    pub fn formatted_hardware_line(&self) -> String {
-        let summary = self.formatted_buffer_summary();
-        let gpu_segment = match (
-            self.telemetry.active_gpu_name.as_deref(),
-            self.telemetry.active_backend,
-            self.telemetry.active_codec,
-        ) {
-            (Some(gpu), Some(backend), Some(codec)) => {
-                format!("GPU: {gpu} ({} {codec})", short_backend_label(backend))
-            }
-            (Some(gpu), Some(backend), None) => {
-                format!("GPU: {gpu} ({})", short_backend_label(backend))
-            }
-            (Some(gpu), None, Some(codec)) => format!("GPU: {gpu} ({codec})"),
-            (Some(gpu), None, None) => format!("GPU: {gpu}"),
-            (None, _, _) => "GPU: Waiting".to_string(),
-        };
-
-        if self.telemetry.width > 0 && self.telemetry.height > 0 && self.telemetry.fps > 0 {
-            let res = format_resolution(self.telemetry.width, self.telemetry.height);
-            format!(
-                "{gpu_segment} • {res} {} FPS • Buffer: {summary}",
-                self.telemetry.fps
-            )
-        } else {
-            format!("{gpu_segment} • Buffer: {summary}")
-        }
-    }
-
-    /// Returns the normalized ring buffer fill progress in `0.0..=1.0`.
-    pub fn buffer_fill_ratio(&self) -> f32 {
-        if self.telemetry.target_secs == 0 || !self.telemetry.buffered_secs.is_finite() {
-            return 0.0;
-        }
-        (self.telemetry.buffered_secs.max(0.0) / self.telemetry.target_secs as f32).clamp(0.0, 1.0)
-    }
-
-    /// Returns the preset quick-select duration chips `(seconds, Turkish label)`.
-    #[inline]
-    pub const fn quick_duration_chips() -> &'static [(u32, &'static str)] {
-        QUICK_DURATION_CHIPS
-    }
-
-    /// Returns the localized Turkish label for the active audio track mode.
+    /// Returns the label for the active audio track mode.
     #[inline]
     pub fn audio_mode_label(&self) -> &'static str {
         match self.telemetry.audio_mode {
-            AudioMode::SingleMix => "Single Track",
-            AudioMode::MultiTrack => "Multi-Track (6 Tracks)",
+            AudioMode::SingleMix => "Single track",
+            AudioMode::MultiTrack => "Six-track",
         }
     }
 
@@ -397,6 +457,15 @@ fn rounded_non_negative_u64(value: f32) -> u64 {
         value.max(0.0).round() as u64
     } else {
         0
+    }
+}
+
+/// Formats a replay length for labels: `45 s`, `60 s`, `2 min`, or `2 min 30 s`.
+pub fn format_span(secs: u32) -> String {
+    match (secs / 60, secs % 60) {
+        (0 | 1, _) if secs <= 90 => format!("{secs} s"),
+        (mins, 0) => format!("{mins} min"),
+        (mins, rest) => format!("{mins} min {rest} s"),
     }
 }
 
@@ -439,7 +508,7 @@ pub fn format_bytes(bytes: u64) -> String {
 /// Formats video pixel dimensions into standard shorthand (`720p`, `1080p`, `1440p`, `2160p`) or `W×H`.
 pub fn format_resolution(width: u32, height: u32) -> String {
     match (width, height) {
-        (0, _) | (_, 0) => "—".to_string(),
+        (0, _) | (_, 0) => "Unknown".to_string(),
         (1280, 720) => "720p".to_string(),
         (1920, 1080) => "1080p".to_string(),
         (2560, 1440) => "1440p".to_string(),
@@ -459,10 +528,10 @@ pub const fn short_backend_label(backend: EncoderBackendKind) -> &'static str {
     }
 }
 
-/// Formats a clip card's duration and size subtitle (e.g. `"01:00 • 42 MB"`).
+/// Formats a clip card's duration and size subtitle (e.g. `"01:00, 42 MB"`).
 pub fn format_clip_subtitle(clip: &ClipRecord) -> String {
     format!(
-        "{} • {}",
+        "{}, {}",
         format_duration_ms(clip.duration_ms),
         format_bytes(clip.size_bytes)
     )

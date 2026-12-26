@@ -3,16 +3,18 @@
 use retrace_core::ReplayState;
 use retrace_ipc::EngineTelemetry;
 
-/// Visual status reflected by the system tray icon dot.
+use crate::brand;
+
+/// Visual status reflected by the system tray icon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TrayStatus {
-    /// Background replay buffer is active and healthy (Green).
+    /// Background replay buffer is active and healthy (yellow).
     Buffering,
-    /// Capture or encoder is recovering after display/device reset (Amber).
+    /// Capture or encoder is recovering after display/device reset (orange).
     Recovering,
-    /// A global hotkey registration conflict is active (Amber).
+    /// A global hotkey registration conflict is active (orange).
     HotkeyConflict,
-    /// Background replay buffering is stopped (Gray).
+    /// Background replay buffering is stopped (grey).
     Stopped,
 }
 
@@ -36,9 +38,9 @@ impl TrayStatus {
     #[inline]
     pub const fn indicator_rgb(self) -> (u8, u8, u8) {
         match self {
-            Self::Buffering => (34, 197, 94), // Emerald Green
-            Self::Recovering | Self::HotkeyConflict => (245, 158, 11), // Amber
-            Self::Stopped => (148, 163, 184), // Cool Gray
+            Self::Buffering => brand::SIGNAL_RGB,
+            Self::Recovering | Self::HotkeyConflict => brand::WARNING_RGB,
+            Self::Stopped => brand::IDLE_RGB,
         }
     }
 }
@@ -48,100 +50,50 @@ impl TrayStatus {
 pub enum TrayAction {
     /// Launch or focus the sibling `retrace-ui.exe` desktop window (`"Open Retrace"`).
     OpenUi,
-    /// Flush and save the replay buffer immediately (`"Save Now (Ctrl+Alt+R)"`).
+    /// Flush and save the replay buffer immediately (`"Save clip (Ctrl+Alt+R)"`).
     SaveReplay,
-    /// Start or stop background replay buffering (`"Stop/Start Buffer"`).
+    /// Start or stop background replay buffering (`"Stop/Start recording"`).
     ToggleBuffer,
-    /// Open the configured clips directory in Explorer (`"Open Clips Folder"`).
+    /// Open the configured clips directory in Explorer (`"Open clips folder"`).
     OpenClipsFolder,
     /// Gracefully shut down `retrace-engine` (`"Exit"`).
     Exit,
 }
 
-/// Formats a concise Turkish tooltip reflecting current engine state.
+/// Formats a concise tooltip reflecting current engine state.
 pub fn format_tray_tooltip(telemetry: &EngineTelemetry) -> String {
     match TrayStatus::from_telemetry(telemetry) {
         TrayStatus::Buffering => format!(
-            "Retrace • Recording ({:.0} s • {:.1} MB)",
+            "Retrace is recording, {:.0} s in {:.1} MB",
             telemetry.buffered_secs, telemetry.buffer_ram_mb
         ),
-        TrayStatus::Recovering => "Retrace • Recovering capture...".to_string(),
-        TrayStatus::HotkeyConflict => "Retrace • Hotkey conflict detected".to_string(),
-        TrayStatus::Stopped => "Retrace • Buffer stopped".to_string(),
+        TrayStatus::Recovering => "Retrace is recovering capture".to_string(),
+        TrayStatus::HotkeyConflict => "Retrace is recording, but its hotkey is taken".to_string(),
+        TrayStatus::Stopped => "Retrace is not recording".to_string(),
     }
 }
 
-/// Generates a crisp `size x size` straight-alpha RGBA icon featuring a dark circular Retrace
-/// badge and a glowing status dot (Green = Buffering, Amber = Recovering/Conflict, Gray = Stopped).
+/// Generates a `size x size` straight-alpha RGBA icon: the Retrace mark on a dark plate, with
+/// the end of its last bar in the status color. While stopped, the bars dim as well.
 pub fn generate_status_icon_rgba(status: TrayStatus, size: u32) -> Vec<u8> {
     let dim = size.max(1) as usize;
-    let mut rgba = vec![0u8; dim * dim * 4];
-    let center = (dim as f32) * 0.5;
-    let outer_r = center - 1.0;
-    let ring_outer = outer_r * 0.72;
-    let ring_inner = outer_r * 0.48;
-    let (ir, ig, ib) = status.indicator_rgb();
-
-    // Status dot sits prominently in the bottom-right quadrant.
-    let dot_cx = center + outer_r * 0.42;
-    let dot_cy = center + outer_r * 0.42;
-    let dot_r = (outer_r * 0.36).max(2.5);
+    let side = dim as f32;
+    let inset = side * 0.09;
+    let bars_rgb = match status {
+        TrayStatus::Stopped => brand::IDLE_RGB,
+        _ => brand::BAR_RGB,
+    };
+    let mut rgba = Vec::with_capacity(dim * dim * 4);
 
     for y in 0..dim {
-        let py = y as f32 + 0.5;
         for x in 0..dim {
-            let px = x as f32 + 0.5;
-            let dx = px - center;
-            let dy = py - center;
-            let dist = (dx * dx + dy * dy).sqrt();
-
-            let mut r = 0.0f32;
-            let mut g = 0.0f32;
-            let mut b = 0.0f32;
-            let mut a = 0.0f32;
-
-            // Dark circular badge background (#161922).
-            let bg_cov = (outer_r + 0.5 - dist).clamp(0.0, 1.0);
-            if bg_cov > 0.0 {
-                r = 22.0;
-                g = 25.0;
-                b = 34.0;
-                a = bg_cov;
-
-                // Crisp replay loop ring inside the badge.
-                let ring_cov = ((ring_outer + 0.5 - dist).clamp(0.0, 1.0))
-                    * ((dist - ring_inner + 0.5).clamp(0.0, 1.0));
-                if ring_cov > 0.0 {
-                    r = r + (238.0 - r) * ring_cov;
-                    g = g + (242.0 - g) * ring_cov;
-                    b = b + (250.0 - b) * ring_cov;
-                }
-            }
-
-            // Status indicator dot with dark halo for contrast.
-            let ddx = px - dot_cx;
-            let ddy = py - dot_cy;
-            let ddist = (ddx * ddx + ddy * ddy).sqrt();
-            let halo_cov = (dot_r + 1.6 - ddist).clamp(0.0, 1.0);
-            if halo_cov > 0.0 {
-                r = r + (14.0 - r) * halo_cov;
-                g = g + (16.0 - g) * halo_cov;
-                b = b + (22.0 - b) * halo_cov;
-                a = a.max(halo_cov);
-            }
-            let dot_cov = (dot_r + 0.4 - ddist).clamp(0.0, 1.0);
-            if dot_cov > 0.0 {
-                r = r + (f32::from(ir) - r) * dot_cov;
-                g = g + (f32::from(ig) - g) * dot_cov;
-                b = b + (f32::from(ib) - b) * dot_cov;
-                a = a.max(dot_cov);
-            }
-
-            let idx = (y * dim + x) * 4;
-            rgba[idx] = r.round().clamp(0.0, 255.0) as u8;
-            rgba[idx + 1] = g.round().clamp(0.0, 255.0) as u8;
-            rgba[idx + 2] = b.round().clamp(0.0, 255.0) as u8;
-            rgba[idx + 3] = (a * 255.0).round().clamp(0.0, 255.0) as u8;
+            let (x, y) = (x as f32, y as f32);
+            let mark = brand::mark_coverage(x - inset, y - inset, side - inset * 2.0);
+            let color = brand::blend(brand::channels(brand::PLATE_RGB), bars_rgb, mark.bars);
+            let color = brand::blend(color, status.indicator_rgb(), mark.end);
+            let alpha = brand::plate_coverage(x + 0.5, y + 0.5, side, side, side * 0.14);
+            rgba.extend(color.map(|c| c.round() as u8));
+            rgba.push((alpha * 255.0).round() as u8);
         }
     }
 
@@ -376,14 +328,14 @@ mod win_impl {
         let thread_id = unsafe { GetCurrentThreadId() };
 
         let item_open_ui = MenuItem::new("Open Retrace", true, None);
-        let item_save = MenuItem::new(format!("Save Now ({initial_hotkey})"), true, None);
+        let item_save = MenuItem::new(format!("Save clip ({initial_hotkey})"), true, None);
         let toggle_label = if initial_status == TrayStatus::Stopped {
-            "Start Buffer"
+            "Start recording"
         } else {
-            "Stop Buffer"
+            "Stop recording"
         };
         let item_toggle = MenuItem::new(toggle_label, true, None);
-        let item_folder = MenuItem::new("Open Clips Folder", true, None);
+        let item_folder = MenuItem::new("Open clips folder", true, None);
         let item_exit = MenuItem::new("Exit", true, None);
 
         let menu = Menu::new();
@@ -413,7 +365,7 @@ mod win_impl {
         };
 
         let tray = match TrayIconBuilder::new()
-            .with_tooltip("Retrace • Ready")
+            .with_tooltip("Retrace")
             .with_menu(Box::new(menu))
             .with_icon(icon)
             .with_menu_on_left_click(false)
@@ -459,11 +411,11 @@ mod win_impl {
                         current_status = upd.status;
                     }
                     let _ = tray.set_tooltip(Some(upd.tooltip));
-                    item_save.set_text(format!("Save Now ({})", upd.save_hotkey));
+                    item_save.set_text(format!("Save clip ({})", upd.save_hotkey));
                     item_toggle.set_text(if upd.is_buffering {
-                        "Stop Buffer"
+                        "Stop recording"
                     } else {
-                        "Start Buffer"
+                        "Start recording"
                     });
                 }
                 continue;

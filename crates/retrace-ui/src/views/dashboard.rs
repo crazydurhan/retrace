@@ -1,11 +1,13 @@
-//! Control Center dashboard view.
+//! Dashboard: the memory strip, the save action, live telemetry, and recent clips.
+
+use std::time::Duration;
 
 use gpui_kit::component::Disableable;
-use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::{
-    Context, InteractiveElement, IntoElement, ObjectFit, ParentElement, Rgba,
-    StatefulInteractiveElement, Styled, StyledImage, div, img, px,
+    Animation, AnimationExt, AnyElement, Context, FontWeight, InteractiveElement, IntoElement,
+    ObjectFit, ParentElement, StatefulInteractiveElement, Styled, StyledImage, div, ease_out_quint,
+    img, px, relative,
 };
 use retrace_core::ReplayState;
 use retrace_gallery::ClipRecord;
@@ -14,102 +16,80 @@ use retrace_ui::state::{UiAppState, format_clip_subtitle};
 use retrace_ui::theme;
 
 use crate::app::RetraceApp;
+use crate::views::widgets::{
+    KeyExt, NoticeKind, group_title, heading, key, main_key, note, notice, text_key,
+};
 
-/// Renders the Control Center dashboard.
+const STRIP_HEIGHT_PX: f32 = 92.0;
+const FLYBACK: Duration = Duration::from_millis(420);
+
+/// Renders the dashboard.
 pub fn render_dashboard(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoElement {
     let state = &app.state;
-    let show_badges = app.settings.draft.ui.show_telemetry_badges;
-    let show_recent = app.settings.draft.ui.show_recent_clips;
+    let ui = &app.settings.draft.ui;
 
-    let mut root = div()
+    div()
         .id("dashboard-scroll")
         .flex()
         .flex_col()
         .flex_1()
         .min_h_0()
         .w_full()
-        .gap(px(theme::space_lg()))
+        .gap(px(theme::space_xl()))
         .p(px(theme::space_xl()))
         .overflow_y_scrollbar()
-        .children(render_banners(state, cx))
-        .child(render_status_hero(state, cx))
-        .child(render_telemetry_strip(state, show_badges))
-        .child(render_quick_settings(state, cx));
-
-    if show_recent {
-        root = root.child(render_recent_clips(state, cx));
-    }
-
-    root
+        .children(render_notices(state, cx))
+        .child(render_recorder(state, cx))
+        .child(render_facts(state, ui.show_telemetry_badges))
+        .children(
+            ui.show_recent_clips
+                .then(|| render_recent_clips(state, cx).into_any_element()),
+        )
 }
 
-fn render_banners(state: &UiAppState, cx: &mut Context<RetraceApp>) -> Vec<gpui_kit::AnyElement> {
-    let mut banners = Vec::new();
+fn render_notices(state: &UiAppState, cx: &mut Context<RetraceApp>) -> Vec<AnyElement> {
+    let mut notices = Vec::new();
 
     if let Some(err) = state.last_error_banner.as_deref() {
-        banners.push(
-            alert_banner(
-                "error-banner",
-                theme::hex(theme::STATUS_ERROR),
-                theme::hexa(theme::STATUS_ERROR_BG),
-                theme::hexa(theme::STATUS_ERROR_BORDER),
-                format!("Error: {err}"),
-                Some(cx.listener(|this, _, _, cx| {
-                    this.state.dismiss_error();
-                    cx.notify();
-                })),
+        notices.push(
+            notice("error-notice", NoticeKind::Error, err.to_string())
+                .child(text_key("dismiss-error", "Dismiss").on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.state.dismiss_error();
+                        cx.notify();
+                    },
+                )))
+                .into_any_element(),
+        );
+    }
+
+    if let Some(conflict) = state.hotkey_conflict_banner() {
+        notices.push(
+            notice(
+                "hotkey-conflict-notice",
+                NoticeKind::Warning,
+                format!("Another app uses this hotkey. {conflict}"),
+            )
+            .child(
+                key("rebind-conflict-hotkey-btn", "Change hotkey").on_click(cx.listener(
+                    |this, _, window, cx| {
+                        this.open_hotkeys_and_capture(HotkeyCaptureSlot::SaveReplay, window, cx);
+                    },
+                )),
             )
             .into_any_element(),
         );
     }
 
-    if let Some(conflict) = state.hotkey_conflict_banner() {
-        banners.push(
-            div()
-                .id("hotkey-conflict-banner")
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(theme::space_md()))
-                .px(px(theme::space_lg()))
-                .py(px(theme::space_md()))
-                .rounded(px(theme::radius_md()))
-                .bg(theme::hexa(theme::STATUS_RECOVERING_BG))
-                .border_1()
-                .border_color(theme::hexa(theme::STATUS_RECOVERING_BORDER))
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(theme::hex(theme::STATUS_RECOVERING))
-                        .child(format!(
-                            "⚠ Hotkey Conflict ({conflict}) — Another application is using this key combination."
-                        )),
-                )
-                .child(
-                    Button::new("rebind-conflict-hotkey-btn")
-                        .label("Change Hotkey")
-                        .outline()
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.open_hotkeys_and_capture(
-                                HotkeyCaptureSlot::SaveReplay,
-                                window,
-                                cx,
-                            );
-                        })),
-                )
-                .into_any_element(),
-        );
-    }
-
     if let Some(fallback) = state.encoder_fallback_banner() {
-        banners.push(
-            alert_banner(
-                "encoder-fallback-banner",
-                theme::hex(theme::STATUS_RECOVERING),
-                theme::hexa(theme::STATUS_RECOVERING_BG),
-                theme::hexa(theme::STATUS_RECOVERING_BORDER),
-                format!("⚠ {fallback}"),
-                Some(cx.listener(|this, _, _, cx| {
+        notices.push(
+            notice(
+                "encoder-fallback-notice",
+                NoticeKind::Warning,
+                fallback.to_string(),
+            )
+            .child(
+                text_key("dismiss-fallback", "Dismiss").on_click(cx.listener(|this, _, _, cx| {
                     this.state.dismiss_encoder_fallback();
                     cx.notify();
                 })),
@@ -118,444 +98,252 @@ fn render_banners(state: &UiAppState, cx: &mut Context<RetraceApp>) -> Vec<gpui_
         );
     }
 
-    if let Some(notice) = state.last_saved_clip_notice.as_deref() {
-        banners.push(
-            alert_banner(
-                "clip-saved-banner",
-                theme::hex(theme::STATUS_ACTIVE),
-                theme::hexa(theme::STATUS_ACTIVE_BG),
-                theme::hexa(theme::STATUS_ACTIVE_BORDER),
-                notice.to_string(),
-                Some(cx.listener(|this, _, _, cx| {
-                    this.state.dismiss_saved_notice();
-                    cx.notify();
-                })),
-            )
-            .into_any_element(),
+    if let Some(saved) = state.last_saved_clip_notice.as_deref() {
+        notices.push(
+            notice("clip-saved-notice", NoticeKind::Info, saved.to_string())
+                .child(text_key("dismiss-saved", "Dismiss").on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.state.dismiss_saved_notice();
+                        cx.notify();
+                    },
+                )))
+                .into_any_element(),
         );
     }
 
-    banners
+    notices
 }
 
-fn alert_banner(
-    id: &'static str,
-    accent: Rgba,
-    bg: Rgba,
-    border: Rgba,
-    text: String,
-    on_dismiss: Option<
-        impl Fn(&gpui_kit::ClickEvent, &mut gpui_kit::Window, &mut gpui_kit::App) + 'static,
-    >,
-) -> impl IntoElement {
-    let mut row = div()
-        .id(id)
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(theme::space_md()))
-        .px(px(theme::space_lg()))
-        .py(px(theme::space_sm() + 2.0))
-        .rounded(px(theme::radius_md()))
-        .bg(bg)
-        .border_1()
-        .border_color(border)
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .text_sm()
-                .text_color(accent)
-                .child(text),
-        );
-
-    if let Some(handler) = on_dismiss {
-        row = row.child(
-            Button::new((id, 1usize))
-                .ghost()
-                .label("×")
-                .on_click(handler),
-        );
-    }
-
-    row
-}
-
-fn status_colors(state: ReplayState) -> (Rgba, Rgba, Rgba) {
-    match state {
-        ReplayState::Buffering => (
-            theme::hex(theme::STATUS_ACTIVE),
-            theme::hexa(theme::STATUS_ACTIVE_BG),
-            theme::hexa(theme::STATUS_ACTIVE_BORDER),
-        ),
-        ReplayState::Recovering => (
-            theme::hex(theme::STATUS_RECOVERING),
-            theme::hexa(theme::STATUS_RECOVERING_BG),
-            theme::hexa(theme::STATUS_RECOVERING_BORDER),
-        ),
-        ReplayState::Error => (
-            theme::hex(theme::STATUS_ERROR),
-            theme::hexa(theme::STATUS_ERROR_BG),
-            theme::hexa(theme::STATUS_ERROR_BORDER),
-        ),
-        ReplayState::Stopped => (
-            theme::hex(theme::STATUS_STOPPED),
-            theme::hexa(theme::STATUS_STOPPED_BG),
-            theme::hexa(theme::STATUS_STOPPED_BORDER),
-        ),
-    }
-}
-
-fn render_status_hero(state: &UiAppState, cx: &mut Context<RetraceApp>) -> impl IntoElement {
+fn render_recorder(state: &UiAppState, cx: &mut Context<RetraceApp>) -> impl IntoElement {
     let connected = state.connection_status.is_connected();
-    let (dot_color, pill_bg, pill_border) = if connected {
-        status_colors(state.telemetry.state)
-    } else {
-        status_colors(ReplayState::Stopped)
-    };
-    let is_active_or_recovering = connected
+    let running = connected
         && matches!(
             state.telemetry.state,
             ReplayState::Buffering | ReplayState::Recovering
         );
-
-    let sub_text = if !connected {
-        format!(
-            "Waiting for the background engine ({})",
-            state.connection_status.label()
-        )
-    } else if let Some(detail) = state.last_recovery_detail.as_deref() {
-        detail.to_string()
-    } else if state.is_buffering() {
-        "Buffering continuously in RAM, with no recording to disk".to_string()
+    let can_save = connected && !state.save_in_flight && state.buffered_secs() > 0;
+    let toggle_label = if running {
+        "Stop recording"
     } else {
-        "Start the buffer to enable instant clips".to_string()
+        "Start recording"
     };
-
-    let save_label = format!("SAVE NOW ({})", state.save_hotkey());
-    let toggle_label = if is_active_or_recovering {
-        "STOP"
-    } else {
-        "START"
-    };
-
-    let toggle_btn = {
-        let base = Button::new("toggle-buffer-btn")
-            .label(toggle_label)
-            .disabled(!connected || state.buffer_toggle_in_flight)
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.toggle_buffer(cx);
-            }));
-        if is_active_or_recovering {
-            base.danger()
-        } else {
-            base.secondary()
-        }
-    };
-
-    div()
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(theme::space_lg()))
-        .p(px(theme::space_xl()))
-        .rounded(px(theme::radius_lg()))
-        .bg(theme::bg_card())
-        .border_1()
-        .border_color(theme::border_subtle())
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(theme::space_sm()))
-                .min_w_0()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(theme::space_md()))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(theme::space_sm()))
-                                .px(px(theme::space_md()))
-                                .py(px(6.0))
-                                .rounded(px(theme::RADIUS_PILL))
-                                .bg(pill_bg)
-                                .border_1()
-                                .border_color(pill_border)
-                                .child(
-                                    div()
-                                        .w(px(10.0))
-                                        .h(px(10.0))
-                                        .rounded(px(theme::RADIUS_PILL))
-                                        .bg(dot_color),
-                                )
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                        .text_color(dot_color)
-                                        .child(state.status_headline()),
-                                ),
-                        ),
-                )
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(theme::text_secondary())
-                        .child(sub_text),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(theme::space_sm()))
-                .flex_shrink_0()
-                .child(
-                    Button::new("save-replay-btn")
-                        .primary()
-                        .label(save_label)
-                        .disabled(!connected || state.save_in_flight)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.save_replay(cx);
-                        })),
-                )
-                .child(toggle_btn),
-        )
-}
-
-fn render_telemetry_strip(state: &UiAppState, show_badges: bool) -> impl IntoElement {
-    let (bar_color, _, _) = if state.connection_status.is_connected() {
-        status_colors(state.telemetry.state)
-    } else {
-        status_colors(ReplayState::Stopped)
-    };
-    let fill_ratio = state.buffer_fill_ratio();
-
-    let mut chips = vec![
-        metric_pill(
-            format!("Dropped Frames: {}", state.telemetry.dropped_frames),
-            theme::text_primary(),
-            theme::bg_elevated(),
-            theme::border_subtle(),
-        ),
-        metric_pill(
-            state.active_monitor_label(),
-            theme::text_primary(),
-            theme::bg_elevated(),
-            theme::border_subtle(),
-        ),
-        metric_pill(
-            format!("Audio: {}", state.audio_mode_label()),
-            theme::text_primary(),
-            theme::bg_elevated(),
-            theme::border_subtle(),
-        ),
-    ];
-
-    if show_badges && state.show_hdr_tonemap_badge() {
-        chips.push(metric_pill(
-            "HDR→SDR Active".to_string(),
-            theme::hex(theme::BADGE_HDR),
-            theme::hexa(theme::BADGE_HDR_BG),
-            theme::hexa(theme::BADGE_HDR_BORDER),
-        ));
-    }
-
-    if show_badges && state.show_optimus_bridge_badge() {
-        chips.push(metric_pill(
-            "Hybrid GPU".to_string(),
-            theme::hex(theme::BADGE_OPTIMUS),
-            theme::hexa(theme::BADGE_OPTIMUS_BG),
-            theme::hexa(theme::BADGE_OPTIMUS_BORDER),
-        ));
-    }
 
     div()
         .flex()
         .flex_col()
-        .gap(px(theme::space_md()))
-        .p(px(theme::space_lg()))
-        .rounded(px(theme::radius_lg()))
-        .bg(theme::bg_card())
-        .border_1()
-        .border_color(theme::border_subtle())
+        .flex_shrink_0()
         .child(
             div()
-                .text_sm()
-                .font_weight(gpui_kit::FontWeight::MEDIUM)
-                .text_color(theme::text_primary())
-                .child(state.formatted_hardware_line()),
-        )
-        .child(
-            div()
-                .w_full()
-                .h(px(5.0))
-                .rounded(px(theme::RADIUS_PILL))
-                .bg(theme::bg_elevated())
-                .overflow_hidden()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(theme::space_lg()))
                 .child(
                     div()
-                        .h_full()
-                        .w(gpui_kit::relative(fill_ratio))
-                        .rounded(px(theme::RADIUS_PILL))
-                        .bg(bar_color),
+                        .flex()
+                        .flex_col()
+                        .min_w_0()
+                        .child(heading(state.status_headline()))
+                        .child(note(state.status_detail()).text_sm()),
+                )
+                .child(
+                    key("toggle-buffer-btn", toggle_label)
+                        .off_when(!connected || state.buffer_toggle_in_flight)
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_buffer(cx))),
                 ),
         )
+        .child(render_strip_scale(state, cx).mt(px(theme::space_xl())))
+        .child(render_strip(state))
         .child(
             div()
                 .flex()
-                .flex_wrap()
                 .items_center()
                 .gap(px(theme::space_sm()))
-                .children(chips),
+                .mt(px(theme::space_lg()))
+                .child(
+                    main_key("save-replay-btn", state.save_label())
+                        .h(px(44.0))
+                        .px(px(20.0))
+                        .children(can_save.then(|| {
+                            div()
+                                .ml(px(6.0))
+                                .font_weight(FontWeight::NORMAL)
+                                .text_color(theme::hex(0x4b5552))
+                                .child(state.save_hotkey().to_string())
+                        }))
+                        .off_when(!can_save)
+                        .on_click(cx.listener(|this, _, _, cx| this.save_replay(cx))),
+                )
+                .child(
+                    text_key("open-clips-folder-btn", "Open folder")
+                        .disabled(!connected)
+                        .on_click(cx.listener(|this, _, _, cx| this.open_clips_folder(cx))),
+                ),
         )
 }
 
-fn metric_pill(label: String, fg: Rgba, bg: Rgba, border: Rgba) -> impl IntoElement {
+/// Selectable lengths, each placed where that much recording ends on the strip below.
+fn render_strip_scale(state: &UiAppState, cx: &mut Context<RetraceApp>) -> gpui_kit::Div {
+    const LABEL_WIDTH: f32 = 84.0;
+    let editable = state.can_edit_quick_settings();
+    let current = state.config.replay.duration_secs;
+
+    let stops = state.strip_stops().into_iter().map(|(secs, label)| {
+        let left = 1.0 - state.strip_position(secs);
+        let selected = state.config_loaded && secs == current;
+        let slot = div().absolute().bottom_0().left(relative(left)).flex();
+        // The longest length sits at the strip's edge, so its label starts there.
+        let slot = if left < 0.02 {
+            slot.justify_start()
+        } else {
+            slot.w(px(LABEL_WIDTH))
+                .ml(px(-LABEL_WIDTH / 2.0))
+                .justify_center()
+        };
+        let button = text_key(("strip-stop", secs as usize), label)
+            .h(px(26.0))
+            .px(px(if left < 0.02 { 0.0 } else { 6.0 }))
+            .toggled(selected)
+            .disabled(!editable)
+            .on_click(cx.listener(move |this, _, _, cx| this.set_quick_duration(secs, cx)));
+        slot.child(if selected {
+            button
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme::text_primary())
+        } else {
+            button
+        })
+    });
+
     div()
-        .px(px(theme::space_md()))
-        .py(px(5.0))
-        .rounded(px(theme::RADIUS_PILL))
-        .bg(bg)
-        .border_1()
-        .border_color(border)
-        .text_xs()
-        .font_weight(gpui_kit::FontWeight::MEDIUM)
-        .text_color(fg)
-        .child(label)
+        .relative()
+        .w_full()
+        .h(px(28.0))
+        .children(stops.collect::<Vec<_>>())
+        .child(
+            div()
+                .absolute()
+                .right_0()
+                .bottom(px(2.0))
+                .text_sm()
+                .text_color(theme::text_secondary())
+                .child("now"),
+        )
 }
 
-fn render_quick_settings(state: &UiAppState, cx: &mut Context<RetraceApp>) -> impl IntoElement {
-    let active_duration = state.config.replay.duration_secs;
-    let connected = state.connection_status.is_connected();
-    let editable = state.can_edit_quick_settings();
+/// Recording held in memory. The right edge is now, and older recording extends to the left.
+fn render_strip(state: &UiAppState) -> impl IntoElement {
+    let live = state.is_buffering();
+    let held = if state.connection_status.is_connected() {
+        state.buffered_secs()
+    } else {
+        0
+    };
+    let target = if state.config_loaded {
+        state.config.replay.duration_secs
+    } else {
+        state.telemetry.target_secs
+    };
+    let step = if held > 120 { 30 } else { 10 };
 
-    let duration_chips = UiAppState::quick_duration_chips()
-        .iter()
-        .map(|&(secs, label)| {
-            let selected = state.config_loaded && active_duration == secs;
-            let (bg, border, fg) = if !editable {
-                (
-                    theme::bg_elevated(),
-                    theme::border_subtle(),
-                    theme::text_muted(),
-                )
-            } else if selected {
-                (
-                    theme::accent_brand_bg(),
-                    theme::accent_brand_border(),
-                    theme::text_primary(),
-                )
-            } else {
-                (
-                    theme::bg_elevated(),
-                    theme::border_subtle(),
-                    theme::text_secondary(),
-                )
-            };
-
-            let mut chip = div()
-                .id(("duration-chip", secs as usize))
-                .flex()
-                .items_center()
-                .gap(px(6.0))
-                .px(px(theme::space_md()))
-                .py(px(6.0))
-                .rounded(px(theme::RADIUS_PILL))
-                .bg(bg)
-                .border_1()
-                .border_color(border)
-                .text_xs()
-                .font_weight(gpui_kit::FontWeight::MEDIUM)
-                .text_color(fg);
-
-            if selected && editable {
-                chip = chip.child(
-                    div()
-                        .w(px(6.0))
-                        .h(px(6.0))
-                        .rounded(px(theme::RADIUS_PILL))
-                        .bg(theme::accent_brand()),
-                );
-            }
-
-            if editable {
-                chip = chip
-                    .cursor_pointer()
-                    .hover(|s| s.border_color(theme::border_strong()))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.set_quick_duration(secs, cx);
-                    }));
-            }
-
-            chip.child(label)
+    let ticks = (1..)
+        .map(|n| n * step)
+        .take_while(|&secs| secs < held)
+        .map(|secs| {
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .right(relative(state.strip_position(secs)))
+                .w(px(1.0))
+                .bg(gpui_kit::rgba((theme::INK << 8) | 0x59))
         })
         .collect::<Vec<_>>();
 
+    let mut strip = div()
+        .relative()
+        .w_full()
+        .h(px(STRIP_HEIGHT_PX))
+        .rounded(px(theme::radius()))
+        .overflow_hidden()
+        .bg(theme::bg_well())
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .right_0()
+                .w(relative(state.strip_position(target)))
+                .bg(theme::bg_panel())
+                .border_l_2()
+                .border_color(theme::text_primary()),
+        )
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .right_0()
+                .w(relative(state.strip_position(held)))
+                .bg(if live {
+                    theme::signal()
+                } else {
+                    theme::hex(theme::IDLE)
+                }),
+        )
+        .children(ticks);
+
+    // The flyback: one sweep from now back to the start of the clip that was just saved.
+    if state.last_saved_at.is_some_and(|at| at.elapsed() < FLYBACK) {
+        let end = state.strip_position(held);
+        strip = strip.child(
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .w(px(3.0))
+                .bg(gpui_kit::white())
+                .with_animation(
+                    ("strip-flyback", state.last_saved_seq as usize),
+                    Animation::new(FLYBACK).with_easing(ease_out_quint()),
+                    move |line, progress| line.right(relative(end * progress)),
+                ),
+        );
+    }
+
+    strip
+}
+
+fn render_facts(state: &UiAppState, show_pipeline: bool) -> impl IntoElement {
+    let mut facts = if state.connection_status.is_connected() {
+        state.telemetry_facts()
+    } else {
+        Vec::new()
+    };
+    if show_pipeline && state.show_hdr_tonemap_badge() {
+        facts.push(("HDR".to_string(), "converted to SDR".to_string()));
+    }
+    if show_pipeline && state.show_optimus_bridge_badge() {
+        facts.push(("Hybrid GPU".to_string(), "in use".to_string()));
+    }
+
     div()
         .flex()
-        .items_center()
-        .justify_between()
         .flex_wrap()
-        .gap(px(theme::space_md()))
-        .p(px(theme::space_lg()))
-        .rounded(px(theme::radius_lg()))
-        .bg(theme::bg_card())
-        .border_1()
-        .border_color(theme::border_subtle())
-        .child(
+        .flex_shrink_0()
+        .gap_x(px(28.0))
+        .gap_y(px(4.0))
+        .pt(px(theme::space_md()))
+        .border_t_1()
+        .border_color(theme::line())
+        .text_sm()
+        .children(facts.into_iter().map(|(value, detail)| {
             div()
                 .flex()
-                .items_center()
-                .flex_wrap()
-                .gap(px(theme::space_sm()))
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                        .text_color(theme::text_primary())
-                        .mr(px(theme::space_sm()))
-                        .child("Quick Settings"),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme::text_muted())
-                        .child("Length:"),
-                )
-                .children(duration_chips),
-        )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(theme::space_sm()))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme::text_muted())
-                        .child("Hotkey:"),
-                )
-                .child(metric_pill(
-                    state.save_hotkey().to_string(),
-                    theme::text_primary(),
-                    theme::bg_elevated(),
-                    theme::border_strong(),
-                ))
-                .child(
-                    Button::new("open-clips-folder-btn")
-                        .outline()
-                        .label("Open Folder")
-                        .disabled(!connected)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.open_clips_folder(cx);
-                        })),
-                ),
-        )
+                .gap(px(5.0))
+                .child(div().font_weight(FontWeight::MEDIUM).child(value))
+                .child(div().text_color(theme::text_secondary()).child(detail))
+        }))
 }
 
 fn render_recent_clips(state: &UiAppState, cx: &mut Context<RetraceApp>) -> impl IntoElement {
@@ -563,62 +351,34 @@ fn render_recent_clips(state: &UiAppState, cx: &mut Context<RetraceApp>) -> impl
         .flex()
         .items_center()
         .justify_between()
+        .child(group_title("Recent clips"))
         .child(
-            div()
-                .text_base()
-                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                .text_color(theme::text_primary())
-                .child("Recent Clips"),
-        )
-        .child(
-            Button::new("see-all-clips-btn")
-                .ghost()
-                .label("View All →")
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.open_clips_tab(this.state.selected_clip_id, cx);
-                })),
+            text_key("see-all-clips-btn", "View all").on_click(cx.listener(|this, _, _, cx| {
+                this.open_clips_tab(this.state.selected_clip_id, cx);
+            })),
         );
 
     let body = if state.recent_clips.is_empty() {
-        div()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap(px(theme::space_sm()))
-            .py(px(36.0))
-            .px(px(theme::space_xl()))
-            .rounded(px(theme::radius_lg()))
-            .bg(theme::bg_card())
-            .border_1()
-            .border_color(theme::border_subtle())
-            .child(
-                div()
-                    .text_sm()
-                    .font_weight(gpui_kit::FontWeight::MEDIUM)
-                    .text_color(theme::text_secondary())
-                    .child("No saved clips yet"),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(theme::text_muted())
-                    .child(format!(
-                        "Press {} or use the 'SAVE NOW' button above to save a clip.",
-                        state.save_hotkey()
-                    )),
-            )
-            .into_any_element()
+        note(format!(
+            "No clips yet. Press {} at any time to save what just happened.",
+            state.save_hotkey()
+        ))
+        .text_sm()
+        .into_any_element()
     } else {
-        let mut cards = Vec::with_capacity(state.recent_clips.len());
-        for clip in &state.recent_clips {
-            cards.push(render_clip_card(clip, cx));
+        let mut cards = state
+            .recent_clips
+            .iter()
+            .map(|clip| render_clip_card(clip, cx).into_any_element())
+            .collect::<Vec<_>>();
+        // Keep thumbnails the same size when there are fewer than four.
+        while cards.len() < 4 {
+            cards.push(div().flex_1().into_any_element());
         }
-
         div()
             .flex()
             .w_full()
-            .gap(px(theme::space_md()))
+            .gap(px(16.0))
             .children(cards)
             .into_any_element()
     };
@@ -626,81 +386,55 @@ fn render_recent_clips(state: &UiAppState, cx: &mut Context<RetraceApp>) -> impl
     div()
         .flex()
         .flex_col()
-        .gap(px(theme::space_md()))
+        .flex_shrink_0()
+        .gap(px(theme::space_sm()))
         .child(header)
         .child(body)
 }
 
 fn render_clip_card(clip: &ClipRecord, cx: &mut Context<RetraceApp>) -> impl IntoElement + use<> {
     let clip_id = clip.id;
-    let subtitle = format_clip_subtitle(clip);
-    let thumb_element = match clip.thumbnail_path.as_ref() {
-        Some(path) if path.is_file() => img(path.clone())
-            .w_full()
-            .h_full()
-            .object_fit(ObjectFit::Cover)
-            .into_any_element(),
-        _ => div()
-            .flex()
-            .items_center()
-            .justify_center()
-            .w_full()
-            .h_full()
-            .bg(theme::bg_thumb_placeholder())
-            .text_xs()
-            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-            .text_color(theme::text_muted())
-            .child("▶ NO PREVIEW")
-            .into_any_element(),
-    };
 
     div()
         .id(("recent-clip-card", clip_id as usize))
+        .group("clip-card")
         .flex()
         .flex_col()
         .flex_1()
         .min_w_0()
-        .rounded(px(theme::radius_lg()))
-        .bg(theme::bg_card())
-        .border_1()
-        .border_color(theme::border_subtle())
-        .overflow_hidden()
         .cursor_pointer()
-        .hover(|s| {
-            s.bg(theme::bg_card_hover())
-                .border_color(theme::border_strong())
-        })
         .on_click(cx.listener(move |this, _, _, cx| {
             this.open_clips_tab(Some(clip_id), cx);
         }))
         .child(
             div()
                 .w_full()
-                .h(px(118.0))
-                .bg(theme::bg_thumb_placeholder())
+                .h(px(134.0))
+                .rounded(px(theme::radius()))
+                .bg(theme::bg_well())
                 .overflow_hidden()
-                .child(thumb_element),
+                .child(clip_thumbnail(clip)),
         )
         .child(
             div()
-                .flex()
-                .flex_col()
-                .gap(px(2.0))
-                .p(px(theme::space_md()))
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                        .text_color(theme::text_primary())
-                        .truncate()
-                        .child(clip.app_name.clone()),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme::text_secondary())
-                        .truncate()
-                        .child(subtitle),
-                ),
+                .mt(px(8.0))
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .truncate()
+                .group_hover("clip-card", |s| s.underline())
+                .child(clip.app_name.clone()),
         )
+        .child(note(format_clip_subtitle(clip)).truncate())
+}
+
+/// Cached thumbnail filling its parent, or nothing but the parent's well when it is missing.
+pub fn clip_thumbnail(clip: &ClipRecord) -> AnyElement {
+    match clip.thumbnail_path.as_ref() {
+        Some(path) if path.is_file() => img(path.clone())
+            .size_full()
+            .rounded(px(theme::radius()))
+            .object_fit(ObjectFit::Cover)
+            .into_any_element(),
+        _ => div().size_full().into_any_element(),
+    }
 }

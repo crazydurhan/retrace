@@ -376,8 +376,8 @@ mod win_main {
                 && let Some(toast) = &self.toast
             {
                 toast.show_alert(
-                    "Hotkey Conflict",
-                    &format!("{hotkey} is already used by another application"),
+                    "Hotkey unavailable",
+                    &format!("{hotkey} is used by another app"),
                     PillAccent::Warning,
                     notif_cfg.corner,
                     notif_cfg.duration_ms.max(3_500),
@@ -402,8 +402,8 @@ mod win_main {
                 && let Some(toast) = &self.toast
             {
                 toast.show_alert(
-                    "Encoder Fallback",
-                    &format!("{requested} -> {active}"),
+                    "Encoder changed",
+                    &format!("{active} instead of {requested}"),
                     PillAccent::Warning,
                     notif_cfg.corner,
                     notif_cfg.duration_ms.max(3_500),
@@ -937,14 +937,14 @@ mod win_main {
                 }
                 Err(err) => {
                     tracing::warn!(error = %err, "WASAPI audio start failed; continuing video-only");
-                    handle.notify_error("Audio Capture Error", &err.to_string());
+                    handle.notify_error("Audio capture failed", &err.to_string());
                     handle.update_audio_tracks(Vec::new());
                     None
                 }
             },
             Err(err) => {
                 tracing::warn!(error = %err, "WASAPI audio init failed; continuing video-only");
-                handle.notify_error("Audio Capture Error", &err.to_string());
+                handle.notify_error("Audio capture failed", &err.to_string());
                 handle.update_audio_tracks(Vec::new());
                 None
             }
@@ -1380,7 +1380,7 @@ mod win_main {
                                                 Ok(Ok(())) => {}
                                                 Ok(Err(err)) => {
                                                     tracing::warn!(error = %err, "failed to launch retrace-ui.exe");
-                                                    err_h.notify_error("Could Not Open Retrace", &err.to_string());
+                                                    err_h.notify_error("Could not open Retrace", &err.to_string());
                                                 }
                                                 Err(err) => {
                                                     tracing::warn!(error = %err, "spawn_retrace_ui task failed");
@@ -1425,7 +1425,7 @@ mod win_main {
                                                 Ok(Ok(())) => {}
                                                 Ok(Err(err)) => {
                                                     tracing::warn!(error = %err, "tray OpenClipsFolder failed");
-                                                    err_h.notify_error("Could Not Open Folder", &err.to_string());
+                                                    err_h.notify_error("Could not open the folder", &err.to_string());
                                                 }
                                                 Err(err) => {
                                                     tracing::warn!(error = %err, "open_clips_folder task failed");
