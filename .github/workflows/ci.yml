@@ -142,6 +142,6 @@ jobs:
       - name: Upload Windows setup installer artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Retrace-Setup-0.1.1-x64
-          path: installer/Output/Retrace-Setup-0.1.1-x64.exe
+          name: Retrace-Setup-0.1.2-x64
+          path: installer/Output/Retrace-Setup-0.1.2-x64.exe
           if-no-files-found: error
