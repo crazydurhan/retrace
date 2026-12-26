@@ -1649,7 +1649,56 @@ pub fn delete_clip_from_store(data_dir: &Path, clip_id: i64) -> Result<(), Retra
     let db_path = data_dir.join("gallery.db");
     let thumb_dir = data_dir.join("thumbs");
     let mut store = GalleryStore::open(&db_path, &thumb_dir)?;
-    store.delete_clip(clip_id, true)
+    store.delete_clip_with(clip_id, move_to_trash)
+}
+
+/// Moves a clip to the Recycle Bin. Windows asks first when the drive has none and the file would
+/// be deleted for good. Other systems delete the file directly.
+fn move_to_trash(path: &Path) -> Result<(), RetraceError> {
+    match path.try_exists() {
+        Ok(false) => return Ok(()),
+        Ok(true) => {}
+        Err(err) => return Err(err.into()),
+    }
+
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::Shell::{
+            FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
+            FOF_WANTNUKEWARNING, SHFILEOPSTRUCTW, SHFileOperationW,
+        };
+        use windows::core::PCWSTR;
+
+        let list: Vec<u16> = normalize_win_path(path)
+            .encode_utf16()
+            .chain([0, 0])
+            .collect();
+        let mut op = SHFILEOPSTRUCTW {
+            wFunc: FO_DELETE,
+            pFrom: PCWSTR(list.as_ptr()),
+            fFlags: (FOF_ALLOWUNDO
+                | FOF_NOCONFIRMATION
+                | FOF_NOERRORUI
+                | FOF_SILENT
+                | FOF_WANTNUKEWARNING)
+                .0 as u16,
+            ..Default::default()
+        };
+        let code = unsafe { SHFileOperationW(&mut op) };
+        // The call can report success or cancellation in several ways, so trust the file itself.
+        if path.exists() {
+            return Err(RetraceError::Io(std::io::Error::other(format!(
+                "the file was not moved to the Recycle Bin (code {code:#x})"
+            ))));
+        }
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    {
+        std::fs::remove_file(path)?;
+        Ok(())
+    }
 }
 
 /// Strips Windows extended-length verbatim path prefixes (`\\?\UNC\` and `\\?\`).

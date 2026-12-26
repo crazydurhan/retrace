@@ -937,7 +937,7 @@ impl RetraceApp {
                 app.player_snapshot = app.player.snapshot();
                 match res {
                     Ok(()) => {
-                        app.clips_status_banner = Some((false, format!("Deleted {clip_name}.")));
+                        app.clips_status_banner = Some((false, deleted_clip_message(&clip_name)));
                         app.refresh_gallery(false, cx);
                         app.refresh_recent_clips(cx);
                     }
@@ -1429,5 +1429,14 @@ fn parse_optional_u32(raw: &str) -> Option<u32> {
     } else {
         // Invalid non-empty input maps to `Some(0)` so `validate_config` flags it clearly.
         Some(trimmed.parse::<u32>().unwrap_or(0))
+    }
+}
+
+/// Tells the user where a deleted clip went.
+fn deleted_clip_message(clip_name: &str) -> String {
+    if cfg!(windows) {
+        format!("Deleted {clip_name}. You can restore it from the Recycle Bin.")
+    } else {
+        format!("Deleted {clip_name}.")
     }
 }

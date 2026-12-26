@@ -13,6 +13,13 @@ use retrace_media::TEMP_FILE_SUFFIX;
 /// sanitization.
 pub const FALLBACK_APP_NAME: &str = "Desktop";
 
+/// Returns `true` when `process_name` (without extension) is one of Retrace's own executables.
+pub fn is_retrace_process(process_name: &str) -> bool {
+    ["retrace-ui", "retrace-engine"]
+        .iter()
+        .any(|own| process_name.eq_ignore_ascii_case(own))
+}
+
 /// Fallback filename stem when an entire rendered template becomes empty after sanitization.
 const FALLBACK_CLIP_STEM: &str = "retrace_clip";
 

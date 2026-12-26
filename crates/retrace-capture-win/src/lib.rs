@@ -9,6 +9,7 @@
 
 use retrace_core::{CaptureTarget, ClockUs, MonitorInfo};
 
+pub mod cursor;
 pub mod hdr_tonemap;
 pub mod optimus;
 pub mod pacer;
@@ -64,6 +65,8 @@ pub struct CaptureSessionConfig {
     pub target_fps: u32,
     /// Per-poll DXGI acquire timeout in milliseconds (e.g. `16` ms for 60 FPS).
     pub acquire_timeout_ms: u32,
+    /// Whether the mouse cursor is drawn into captured frames.
+    pub capture_cursor: bool,
 }
 
 impl Default for CaptureSessionConfig {
@@ -74,6 +77,7 @@ impl Default for CaptureSessionConfig {
             output_height: None,
             target_fps: 60,
             acquire_timeout_ms: 16,
+            capture_cursor: true,
         }
     }
 }

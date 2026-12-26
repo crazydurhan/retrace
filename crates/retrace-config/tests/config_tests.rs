@@ -4,8 +4,8 @@ use retrace_config::{
     AmfOptions, AmfQualityPreset, AmfUsage, AudioConfig, AudioMode, AudioSourceConfig,
     CURRENT_CONFIG_VERSION, ConfigError, ConfigLoadStatus, ConfigStore, EncoderConfig, HmftOptions,
     MAX_AUDIO_TRACKS, NotificationCorner, NvencMultipass, NvencOptions, NvencPreset, NvencTuning,
-    OneVplOptions, OneVplRateControl, OneVplTargetUsage, RetraceConfig, ScaleFilter, SettingsMode,
-    VideoProfile, default_config_path, default_output_dir, validate_config,
+    OneVplOptions, OneVplRateControl, OneVplTargetUsage, RetraceConfig, SettingsMode, VideoProfile,
+    default_config_path, default_output_dir, validate_config,
 };
 use retrace_core::{
     AudioCodec, CaptureTarget, ContainerFormat, EncoderBackendKind, RateControl, RetraceError,
@@ -21,7 +21,6 @@ fn default_config_matches_spec_and_validates() {
     assert!(!cfg.general.start_with_windows);
     assert_eq!(cfg.video.fps, 60);
     assert_eq!(cfg.video.capture_target, CaptureTarget::PrimaryMonitor);
-    assert!(cfg.video.hdr_to_sdr_tonemap);
     assert_eq!(cfg.encoder.codec, VideoCodec::Hevc);
     assert_eq!(cfg.encoder.rate_control, RateControl::Cqp);
     assert_eq!(cfg.encoder.cqp, 20);
@@ -330,9 +329,7 @@ fn full_advanced_obs_config_roundtrips_through_toml_and_json() {
     cfg.video.fps = 120;
     cfg.video.output_width = Some(2560);
     cfg.video.output_height = Some(1440);
-    cfg.video.hdr_to_sdr_tonemap = true;
     cfg.video.capture_cursor = false;
-    cfg.video.scale_filter = ScaleFilter::Lanczos;
     cfg.video.capture_target = CaptureTarget::MonitorId(r"\\.\DISPLAY2".to_string());
 
     cfg.encoder = EncoderConfig {
@@ -426,7 +423,6 @@ fn full_advanced_obs_config_roundtrips_through_toml_and_json() {
     cfg.notifications.duration_ms = 3500;
     cfg.notifications.chime_enabled = false;
     cfg.notifications.chime_volume = 0.25;
-    cfg.notifications.windows_toast_fallback = true;
 
     assert!(validate_config(&cfg).is_ok());
 
@@ -763,4 +759,15 @@ fn retired_accent_colors_load_as_signal() {
     let cfg: RetraceConfig = toml::from_str("version = 1\n[ui]\naccent_color = \"sky\"\n")
         .expect("config with a kept accent must load");
     assert_eq!(cfg.ui.accent_color, AccentColor::Sky);
+}
+
+#[test]
+fn settings_removed_in_later_versions_do_not_break_old_files() {
+    let cfg: RetraceConfig = toml::from_str(
+        "[video]\nfps = 120\nhdr_to_sdr_tonemap = false\nscale_filter = \"lanczos\"\n\
+         [notifications]\nchime_enabled = false\nwindows_toast_fallback = true\n",
+    )
+    .expect("old config still loads");
+    assert_eq!(cfg.video.fps, 120);
+    assert!(!cfg.notifications.chime_enabled);
 }

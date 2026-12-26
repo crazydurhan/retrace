@@ -182,6 +182,10 @@ impl WgcMonitorCapture {
         // Best-effort border suppression on Windows 11 / 10 21H1+ (ignored on older builds).
         let _ = session.SetIsBorderRequired(false);
 
+        if let Err(err) = session.SetIsCursorCaptureEnabled(config.capture_cursor) {
+            tracing::warn!(error = %err, "cursor capture setting is not supported on this system");
+        }
+
         session
             .StartCapture()
             .map_err(|e| map_d3d_err("GraphicsCaptureSession::StartCapture", e))?;

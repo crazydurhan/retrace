@@ -51,7 +51,6 @@ fn simple_and_advanced_filtering_controls_visible_fields() {
     let simple_video = editor.visible_fields_for_section(SettingsSection::Video);
     assert!(simple_video.contains(&"capture_target"));
     assert!(simple_video.contains(&"fps"));
-    assert!(!simple_video.contains(&"scale_filter"));
 
     let simple_replay = editor.visible_fields_for_section(SettingsSection::ReplayBuffer);
     assert!(simple_replay.contains(&"duration_secs"));
@@ -82,7 +81,6 @@ fn simple_and_advanced_filtering_controls_visible_fields() {
     assert!(adv_encoder.contains(&"keyframe_interval_secs"));
 
     let adv_video = editor.visible_fields_for_section(SettingsSection::Video);
-    assert!(adv_video.contains(&"scale_filter"));
     assert!(adv_video.contains(&"capture_cursor"));
 
     let adv_replay = editor.visible_fields_for_section(SettingsSection::ReplayBuffer);
@@ -97,7 +95,6 @@ fn simple_and_advanced_filtering_controls_visible_fields() {
     let adv_notif = editor.visible_fields_for_section(SettingsSection::Notifications);
     assert!(adv_notif.contains(&"duration_ms"));
     assert!(adv_notif.contains(&"chime_volume"));
-    assert!(adv_notif.contains(&"windows_toast_fallback"));
 }
 
 #[test]

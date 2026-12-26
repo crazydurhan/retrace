@@ -220,26 +220,6 @@ impl Default for UiConfig {
     }
 }
 
-/// GPU scaling filter applied when output resolution differs from monitor resolution.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ScaleFilter {
-    Bilinear,
-    #[default]
-    Bicubic,
-    Lanczos,
-}
-
-impl fmt::Display for ScaleFilter {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Bilinear => write!(f, "Bilinear"),
-            Self::Bicubic => write!(f, "Bicubic"),
-            Self::Lanczos => write!(f, "Lanczos"),
-        }
-    }
-}
-
 /// Single-monitor video capture and HDR-to-SDR preprocessing settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -250,12 +230,8 @@ pub struct VideoConfig {
     pub output_width: Option<u32>,
     /// Optional scaled output height in pixels (`None` keeps native monitor resolution).
     pub output_height: Option<u32>,
-    /// Automatically apply D3D11 HLSL HDR-to-SDR tone mapping when capturing an HDR monitor.
-    pub hdr_to_sdr_tonemap: bool,
     /// Include the mouse cursor in captured frames.
     pub capture_cursor: bool,
-    /// Scaling filter used when downscaling/upscaling on the GPU.
-    pub scale_filter: ScaleFilter,
     /// Monitor capture target (placed last so non-unit variants serialize cleanly in TOML).
     pub capture_target: CaptureTarget,
 }
@@ -266,9 +242,7 @@ impl Default for VideoConfig {
             fps: 60,
             output_width: None,
             output_height: None,
-            hdr_to_sdr_tonemap: true,
             capture_cursor: true,
-            scale_filter: ScaleFilter::Bicubic,
             capture_target: CaptureTarget::PrimaryMonitor,
         }
     }
@@ -809,8 +783,6 @@ pub struct NotificationConfig {
     pub chime_enabled: bool,
     /// Confirmation chime volume in `0.0..=1.0` (default `0.6`).
     pub chime_volume: f32,
-    /// Also emit a Windows Toast notification as fallback for exclusive fullscreen games.
-    pub windows_toast_fallback: bool,
 }
 
 impl Default for NotificationConfig {
@@ -821,7 +793,6 @@ impl Default for NotificationConfig {
             duration_ms: 2_500,
             chime_enabled: true,
             chime_volume: 0.6,
-            windows_toast_fallback: true,
         }
     }
 }

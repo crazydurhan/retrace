@@ -1279,3 +1279,11 @@ async fn shutdown_prevents_start_and_toggle_buffer_from_restarting_hardware() {
 
     env.shutdown().await;
 }
+
+#[test]
+fn own_windows_are_not_mistaken_for_the_recorded_app() {
+    use retrace_engine::filename::is_retrace_process;
+    assert!(is_retrace_process("retrace-ui"));
+    assert!(is_retrace_process("Retrace-Engine"));
+    assert!(!is_retrace_process("RetraceRacing"));
+}

@@ -193,7 +193,9 @@ mod win_main {
     use retrace_encode_win::{
         EncoderFactory, EncoderInitParams, WindowsEncoderProvider, probe_gpu_encoders_with_adapters,
     };
+    use retrace_engine::autostart;
     use retrace_engine::chime::ChimePlayer;
+    use retrace_engine::filename::is_retrace_process;
     use retrace_engine::hotkey::{GlobalHotkeyService, HotkeyAction, HotkeyEvent};
     use retrace_engine::orchestrator::{
         EngineHandle, EngineHardwareProvider, EngineOrchestrator, EngineOrchestratorOptions,
@@ -208,8 +210,10 @@ mod win_main {
     use retrace_ipc::EngineEvent;
     use tokio::sync::broadcast;
     use windows::Win32::Foundation::{
-        CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, RPC_E_CHANGED_MODE, S_FALSE, S_OK,
+        CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, RPC_E_CHANGED_MODE, S_FALSE,
+        S_OK,
     };
+    use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
     use windows::Win32::Graphics::Dxgi::{
         CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_NOT_FOUND, IDXGIAdapter1,
         IDXGIFactory1,
@@ -220,7 +224,8 @@ mod win_main {
         QueryFullProcessImageNameW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId,
+        GW_HWNDNEXT, GetForegroundWindow, GetShellWindow, GetWindow, GetWindowTextLengthW,
+        GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
     };
     use windows::core::{PCWSTR, PWSTR};
 
@@ -629,7 +634,7 @@ mod win_main {
                 }
             }
 
-            Ok(())
+            autostart::set_enabled(config.general.start_with_windows)
         }
 
         fn open_clips_folder(&self, dir: &Path) -> Result<(), RetraceError> {
@@ -892,6 +897,7 @@ mod win_main {
             output_height: cfg.video.output_height,
             target_fps: fps,
             acquire_timeout_ms: (1_000 / fps).clamp(4, 33),
+            capture_cursor: cfg.video.capture_cursor,
         };
 
         let mut capture = WinCaptureBackend::open(session_cfg, encode_target)?;
@@ -1197,12 +1203,54 @@ mod win_main {
         }
     }
 
+    /// Names the app being recorded: the foreground one, or the next window below it when the
+    /// clip is saved from Retrace itself.
     fn query_foreground_app_name() -> String {
-        let hwnd = unsafe { GetForegroundWindow() };
-        if hwnd.is_invalid() {
+        /// Bounds the walk, since windows can be reordered while it runs.
+        const MAX_WINDOWS: usize = 512;
+
+        let foreground = unsafe { GetForegroundWindow() };
+        if foreground.is_invalid() {
             return retrace_engine::FALLBACK_APP_NAME.to_string();
         }
+        if let Some(name) = window_app_name(foreground).filter(|n| !is_retrace_process(n)) {
+            return name;
+        }
 
+        let desktop = unsafe { GetShellWindow() };
+        let mut hwnd = foreground;
+        for _ in 0..MAX_WINDOWS {
+            hwnd = match unsafe { GetWindow(hwnd, GW_HWNDNEXT) } {
+                Ok(next) if !next.is_invalid() && next != desktop => next,
+                _ => break,
+            };
+            if is_app_window(hwnd)
+                && let Some(name) = window_app_name(hwnd).filter(|n| !is_retrace_process(n))
+            {
+                return name;
+            }
+        }
+        retrace_engine::FALLBACK_APP_NAME.to_string()
+    }
+
+    /// Returns `true` for windows the user can see and would recognize as an app.
+    fn is_app_window(hwnd: HWND) -> bool {
+        let mut cloaked = 0u32;
+        unsafe {
+            let _ = DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED,
+                (&raw mut cloaked).cast(),
+                size_of::<u32>() as u32,
+            );
+            cloaked == 0
+                && IsWindowVisible(hwnd).as_bool()
+                && !IsIconic(hwnd).as_bool()
+                && GetWindowTextLengthW(hwnd) > 0
+        }
+    }
+
+    fn window_app_name(hwnd: HWND) -> Option<String> {
         let mut pid = 0u32;
         unsafe {
             let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
@@ -1232,7 +1280,7 @@ mod win_main {
                     .and_then(|s| s.to_str())
                     .filter(|s| !s.trim().is_empty())
                 {
-                    return stem.to_string();
+                    return Some(stem.to_string());
                 }
             }
         }
@@ -1244,11 +1292,11 @@ mod win_main {
             let title = String::from_utf16_lossy(&title_buf[..len as usize]);
             let trimmed = title.trim();
             if !trimmed.is_empty() {
-                return trimmed.to_string();
+                return Some(trimmed.to_string());
             }
         }
 
-        retrace_engine::FALLBACK_APP_NAME.to_string()
+        None
     }
 
     pub async fn run() -> Result<(), RetraceError> {
@@ -1258,7 +1306,10 @@ mod win_main {
         };
 
         let config_path = default_config_path();
-        let config = load_initial_config(&config_path);
+        let mut config = load_initial_config(&config_path);
+        // The installer and Task Manager change this setting too, so show what Windows will do.
+        config.general.start_with_windows = autostart::is_enabled();
+        let open_window = !config.general.start_minimized;
         let auto_start = config.general.auto_start_buffer;
         let save_hotkey = config.hotkeys.save_replay.clone();
         let hotkey_cfg = config.hotkeys.clone();
@@ -1376,6 +1427,11 @@ mod win_main {
                 None
             }
         };
+
+        // Harmless when the window itself started the engine: a second one only focuses it.
+        if open_window && let Err(err) = spawn_retrace_ui() {
+            tracing::warn!(error = %err, "could not open the Retrace window at startup");
+        }
 
         // Start Windows system tray icon and context menu.
         let initial_tray_status = if auto_start {

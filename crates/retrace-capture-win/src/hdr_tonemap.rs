@@ -90,7 +90,7 @@ fn linear_to_srgb_scalar(c: f32) -> f32 {
 
 #[cfg(windows)]
 mod win_impl {
-    use std::ffi::c_void;
+    use std::ffi::{CStr, c_void};
     use std::ptr;
 
     use retrace_core::RetraceError;
@@ -145,7 +145,7 @@ mod win_impl {
             device: ID3D11Device,
             context: ID3D11DeviceContext,
         ) -> Result<Self, RetraceError> {
-            let bytecode = compile_hdr_compute_shader()?;
+            let bytecode = compile_shader(HDR_TO_SDR_HLSL, c"hdr_to_sdr.hlsl", c"main", c"cs_5_0")?;
             let shader = unsafe {
                 let mut cs: Option<ID3D11ComputeShader> = None;
                 device
@@ -379,19 +379,25 @@ mod win_impl {
         DXGI_FORMAT_R8G8B8A8_UNORM
     }
 
-    fn compile_hdr_compute_shader() -> Result<Vec<u8>, RetraceError> {
+    /// Compiles one HLSL entry point for the given shader `target` profile.
+    pub(crate) fn compile_shader(
+        source: &str,
+        name: &CStr,
+        entry: &CStr,
+        target: &CStr,
+    ) -> Result<Vec<u8>, RetraceError> {
         let mut code_blob: Option<ID3DBlob> = None;
         let mut err_blob: Option<ID3DBlob> = None;
 
         let compile_res = unsafe {
             D3DCompile(
-                HDR_TO_SDR_HLSL.as_ptr().cast::<c_void>(),
-                HDR_TO_SDR_HLSL.len(),
-                PCSTR(c"hdr_to_sdr.hlsl".as_ptr().cast::<u8>()),
+                source.as_ptr().cast::<c_void>(),
+                source.len(),
+                PCSTR(name.as_ptr().cast::<u8>()),
                 None,
                 None,
-                PCSTR(c"main".as_ptr().cast::<u8>()),
-                PCSTR(c"cs_5_0".as_ptr().cast::<u8>()),
+                PCSTR(entry.as_ptr().cast::<u8>()),
+                PCSTR(target.as_ptr().cast::<u8>()),
                 D3DCOMPILE_OPTIMIZATION_LEVEL3,
                 0,
                 &mut code_blob,
@@ -411,7 +417,8 @@ mod win_impl {
                 })
                 .unwrap_or_default();
             return Err(RetraceError::Capture(format!(
-                "D3DCompile(hdr_to_sdr.hlsl) failed ({err}): {details}"
+                "D3DCompile({}) failed ({err}): {details}",
+                name.to_string_lossy()
             )));
         }
 
@@ -428,3 +435,5 @@ mod win_impl {
 
 #[cfg(windows)]
 pub use win_impl::HdrToneMapper;
+#[cfg(windows)]
+pub(crate) use win_impl::compile_shader;

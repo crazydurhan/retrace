@@ -9,8 +9,8 @@ pub use schema::{
     CURRENT_CONFIG_VERSION, CornerRadiusStyle, EncoderConfig, GeneralConfig, HmftOptions,
     HotkeyConfig, MAX_AUDIO_TRACKS, NotificationConfig, NotificationCorner, NvencMultipass,
     NvencOptions, NvencPreset, NvencTuning, OneVplOptions, OneVplRateControl, OneVplTargetUsage,
-    ReplayConfig, RetraceConfig, ScaleFilter, SettingsMode, ThemePreset, UiConfig, UiDensity,
-    VideoConfig, VideoProfile, default_config_path, default_output_dir,
+    ReplayConfig, RetraceConfig, SettingsMode, ThemePreset, UiConfig, UiDensity, VideoConfig,
+    VideoProfile, default_config_path, default_output_dir,
 };
 pub use store::{ConfigError, ConfigLoadStatus, ConfigStore};
 pub use validate::{

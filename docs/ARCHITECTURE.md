@@ -27,7 +27,7 @@ flowchart LR
 ## Recording pipeline
 
 1. **Capture:** The engine records one monitor through DXGI Desktop Duplication, with Windows Graphics Capture as a fallback. It restarts capture after display changes and similar interruptions.
-2. **Processing:** HDR frames are tone-mapped to SDR, then scaled and converted to NV12 on the GPU. On hybrid graphics systems, frames are transferred between adapters when capture and encoding use different ones.
+2. **Processing:** HDR frames are tone-mapped to SDR, the mouse cursor is drawn if enabled, and the result is scaled and converted to NV12 on the GPU. On hybrid graphics systems, frames are transferred between adapters when capture and encoding use different ones.
 3. **Encoding:** Retrace detects the available hardware encoders. It uses a native backend where one is available and otherwise falls back to the universal Windows Media Foundation backend.
 4. **Audio:** WASAPI sources are mixed into one to six tracks and encoded as AAC.
 5. **Buffering:** Encoded packets are kept in a RAM ring buffer limited by both duration and memory use.

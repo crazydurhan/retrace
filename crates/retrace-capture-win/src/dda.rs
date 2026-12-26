@@ -26,6 +26,7 @@ use windows::Win32::Graphics::Dxgi::{
 use windows::core::{Error as WinError, Interface};
 
 use crate::CaptureSessionConfig;
+use crate::cursor::CursorOverlay;
 use crate::hdr_tonemap::{HdrToneMapper, SCRGB_REFERENCE_WHITE_NITS};
 use crate::monitor::{
     map_d3d_err, qpc_now_us, query_monitor_is_hdr_fresh, query_output_is_hdr,
@@ -129,6 +130,7 @@ pub struct DxgiDda1Capture {
     context: ID3D11DeviceContext,
     duplication: Option<IDXGIOutputDuplication>,
     tone_mapper: Option<HdrToneMapper>,
+    cursor: Option<CursorOverlay>,
     processor: D3d11VideoProcessor,
     bridge: OptimusBridge,
     is_hdr_active: bool,
@@ -230,6 +232,10 @@ impl DxgiDda1Capture {
             None
         };
 
+        let cursor = config
+            .capture_cursor
+            .then(|| CursorOverlay::new(device.clone(), context.clone()));
+
         Ok(Self {
             config,
             encode_target,
@@ -239,6 +245,7 @@ impl DxgiDda1Capture {
             context,
             duplication: Some(duplication),
             tone_mapper,
+            cursor,
             processor,
             bridge,
             is_hdr_active,
@@ -301,9 +308,16 @@ impl DxgiDda1Capture {
         // Guarantee ReleaseFrame() is invoked on every exit path from here on.
         let _release_guard = FrameReleaseGuard { duplication };
 
+        let cursor_changed = self
+            .cursor
+            .as_mut()
+            .is_some_and(|cursor| cursor.update(duplication, &frame_info));
+
         // Pointer-only update before any desktop image has been presented can yield an
-        // uninitialized surface; treat as a benign timeout until the first DWM present.
-        if frame_info.LastPresentTime == 0 && frame_info.AccumulatedFrames == 0 {
+        // uninitialized surface; treat as a benign timeout until the first DWM present. Later
+        // ones carry the current desktop and matter only when the recorded cursor changed.
+        let pointer_only = frame_info.LastPresentTime == 0 && frame_info.AccumulatedFrames == 0;
+        if pointer_only && !(cursor_changed && self.last_output_texture.is_some()) {
             return Err(CaptureError::Timeout);
         }
 
@@ -350,6 +364,10 @@ impl DxgiDda1Capture {
                 .map_err(retrace_to_capture_error)?
         } else {
             desktop_tex
+        };
+        let rgb_sdr_tex = match self.cursor.as_mut() {
+            Some(cursor) => cursor.draw(rgb_sdr_tex),
+            None => rgb_sdr_tex,
         };
 
         let nv12_tex = self

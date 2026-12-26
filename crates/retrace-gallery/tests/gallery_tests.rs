@@ -632,7 +632,16 @@ fn delete_clip_handles_keep_file_remove_file_and_already_missing_file() {
     assert!(store.get_clip(r3.id).unwrap().is_none());
     assert!(!t3.exists());
 
-    // Case D: deleting an unknown id is a graceful no-op.
+    // Case D: a file that could not be disposed of stays in the gallery.
+    let r1 = store.register_clip(&p1, "Clip1").unwrap();
+    let refused = store.delete_clip_with(r1.id, |path| {
+        assert!(path.ends_with(p1.file_name().unwrap()));
+        Err(retrace_core::RetraceError::InvalidArgument("busy".into()))
+    });
+    assert!(refused.is_err());
+    assert!(store.get_clip(r1.id).unwrap().is_some());
+
+    // Case E: deleting an unknown id is a graceful no-op.
     store.delete_clip(999_999, true).unwrap();
 }
 

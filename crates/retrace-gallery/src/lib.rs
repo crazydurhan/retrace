@@ -152,13 +152,26 @@ impl GalleryStore {
     /// [`std::io::ErrorKind::NotFound`] gracefully. If `id` does not exist in the database,
     /// returns `Ok(())`.
     pub fn delete_clip(&mut self, id: i64, delete_file: bool) -> Result<(), RetraceError> {
+        self.delete_clip_with(id, |path| {
+            if delete_file {
+                scanner::remove_file_if_exists(path)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Deletes a clip from the index after `dispose_file` has dealt with its file, for example by
+    /// moving it to the Recycle Bin. When that fails, the clip stays in the gallery.
+    pub fn delete_clip_with(
+        &mut self,
+        id: i64,
+        dispose_file: impl FnOnce(&Path) -> Result<(), RetraceError>,
+    ) -> Result<(), RetraceError> {
         let Some((file_path, thumb_path)) = db::get_paths_by_id(&self.conn, id)? else {
             return Ok(());
         };
 
-        if delete_file {
-            scanner::remove_file_if_exists(&file_path)?;
-        }
+        dispose_file(&file_path)?;
 
         db::delete_clip_row(&self.conn, id)?;
 

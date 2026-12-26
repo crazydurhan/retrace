@@ -416,19 +416,9 @@ impl SettingsEditorState {
                 "show_recent_clips",
             ],
             SettingsSection::Video => {
-                let mut fields = vec![
-                    "capture_target",
-                    "fps",
-                    "output_resolution",
-                    "hdr_to_sdr_tonemap",
-                ];
+                let mut fields = vec!["capture_target", "fps", "output_resolution"];
                 if adv {
-                    fields.extend([
-                        "output_width",
-                        "output_height",
-                        "scale_filter",
-                        "capture_cursor",
-                    ]);
+                    fields.extend(["output_width", "output_height", "capture_cursor"]);
                 }
                 fields
             }
@@ -489,7 +479,7 @@ impl SettingsEditorState {
             SettingsSection::Notifications => {
                 let mut fields = vec!["overlay_enabled", "corner", "chime_enabled"];
                 if adv {
-                    fields.extend(["duration_ms", "chime_volume", "windows_toast_fallback"]);
+                    fields.extend(["duration_ms", "chime_volume"]);
                 }
                 fields
             }

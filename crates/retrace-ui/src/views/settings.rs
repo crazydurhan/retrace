@@ -13,8 +13,8 @@ use gpui_kit::{
 };
 use retrace_config::{
     AccentColor, AudioMode, AudioSourceConfig, CornerRadiusStyle, MAX_AUDIO_TRACKS,
-    NotificationCorner, NvencMultipass, NvencPreset, NvencTuning, ScaleFilter, SettingsMode,
-    ThemePreset, UiConfig, UiDensity, VideoProfile,
+    NotificationCorner, NvencMultipass, NvencPreset, NvencTuning, SettingsMode, ThemePreset,
+    UiConfig, UiDensity, VideoProfile,
 };
 use retrace_core::{
     AudioCodec, CaptureTarget, ContainerFormat, EncoderBackendKind, GpuVendor, RateControl,
@@ -446,7 +446,7 @@ fn render_general_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> imp
         .child(setting_switch_row(
             "gen-start-minimized",
             "Start hidden in the system tray",
-            "Recording continues from the tray when this window is closed.",
+            "Turn this off to open this window whenever the engine starts.",
             cfg.start_minimized,
             cx.listener(|this, checked: &bool, _, cx| {
                 this.settings.draft.general.start_minimized = *checked;
@@ -559,17 +559,6 @@ fn render_video_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl 
             Some("Scaled on the GPU when it differs from the monitor."),
             None,
             option_group(res_chips),
-        ))
-        .child(setting_switch_row(
-            "vid-hdr-tonemap",
-            "Convert HDR to SDR",
-            "Keeps colors natural when a monitor uses Windows HDR or Auto HDR.",
-            cfg.hdr_to_sdr_tonemap,
-            cx.listener(|this, checked: &bool, _, cx| {
-                this.settings.draft.video.hdr_to_sdr_tonemap = *checked;
-                this.settings.refresh_validation();
-                cx.notify();
-            }),
         ));
 
     let mut out = div()
@@ -579,27 +568,6 @@ fn render_video_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl 
         .child(card);
 
     if adv {
-        let scale_chips = [
-            (ScaleFilter::Bilinear, "Bilinear, fast"),
-            (ScaleFilter::Bicubic, "Bicubic, balanced"),
-            (ScaleFilter::Lanczos, "Lanczos, sharp"),
-        ]
-        .into_iter()
-        .enumerate()
-        .map(|(idx, (filter, label))| {
-            option(
-                ("vid-scale-chip", idx),
-                label,
-                cfg.scale_filter == filter,
-                cx.listener(move |this, _, _, cx| {
-                    this.settings.draft.video.scale_filter = filter;
-                    this.settings.refresh_validation();
-                    cx.notify();
-                }),
-            )
-        })
-        .collect::<Vec<_>>();
-
         let adv_card = section("Advanced")
             .child(input_field_box(
                 "Custom width",
@@ -612,12 +580,6 @@ fn render_video_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl 
                 &app.settings_output_height_input,
                 app.settings.field_error("video.output_height"),
                 160.0,
-            ))
-            .child(field_row(
-                "Scaling filter",
-                None,
-                None,
-                option_group(scale_chips),
             ))
             .child(setting_switch_row(
                 "vid-capture-cursor",
@@ -2033,17 +1995,6 @@ fn render_notifications_section(
                     None,
                     app.settings.field_error("notifications.chime_volume"),
                     option_group(vol_chips),
-                ))
-                .child(setting_switch_row(
-                    "notif-toast-fallback",
-                    "Windows notification in fullscreen",
-                    "Used when a game runs in exclusive fullscreen.",
-                    notif.windows_toast_fallback,
-                    cx.listener(|this, checked: &bool, _, cx| {
-                        this.settings.draft.notifications.windows_toast_fallback = *checked;
-                        this.settings.refresh_validation();
-                        cx.notify();
-                    }),
                 )),
         );
     }
