@@ -19,6 +19,7 @@ use retrace_ui::player::{
     copy_file_to_clipboard, decoded_frame_to_render_image, delete_clip_from_store,
     load_gallery_snapshot, reveal_in_file_manager, trim_and_register_clip,
 };
+use retrace_ui::settings::{HardwareInventory, SettingsEditorState};
 use retrace_ui::state::{
     AppTab, ConnectionStatus, UiAppState, default_data_dir, format_bytes, format_duration_ms,
     load_recent_clips_from_store,
@@ -27,6 +28,7 @@ use retrace_ui::theme;
 
 use crate::views::clips::render_clips;
 use crate::views::dashboard::render_dashboard;
+use crate::views::settings::render_settings;
 
 /// Interval used to drain incoming IPC messages onto the GPUI loop.
 const IPC_POLL_INTERVAL: Duration = Duration::from_millis(30);
@@ -76,6 +78,26 @@ pub struct RetraceApp {
     clips_synced_once: bool,
     /// When set, the next gallery reload automatically selects and loads this clip ID.
     pending_select_clip_id: Option<i64>,
+
+    // OBS-grade Settings Editor state and text inputs
+    pub(crate) settings: SettingsEditorState,
+    pub(crate) settings_inputs_need_sync: bool,
+    pub(crate) settings_clear_app_input_pending: bool,
+    pub(crate) settings_output_dir_input: Entity<InputState>,
+    pub(crate) settings_filename_template_input: Entity<InputState>,
+    pub(crate) settings_duration_input: Entity<InputState>,
+    pub(crate) settings_max_memory_input: Entity<InputState>,
+    pub(crate) settings_output_width_input: Entity<InputState>,
+    pub(crate) settings_output_height_input: Entity<InputState>,
+    pub(crate) settings_cqp_input: Entity<InputState>,
+    pub(crate) settings_bitrate_input: Entity<InputState>,
+    pub(crate) settings_max_bitrate_input: Entity<InputState>,
+    pub(crate) settings_hotkey_save_input: Entity<InputState>,
+    pub(crate) settings_hotkey_toggle_buf_input: Entity<InputState>,
+    pub(crate) settings_hotkey_mic_mute_input: Entity<InputState>,
+    pub(crate) settings_notif_duration_input: Entity<InputState>,
+    pub(crate) settings_app_include_input: Entity<InputState>,
+    pub(crate) settings_desktop_exclude_input: Entity<InputState>,
 }
 
 impl RetraceApp {
@@ -156,6 +178,102 @@ impl RetraceApp {
             cx.notify();
         });
 
+        let settings = SettingsEditorState::new(state.config.clone(), false);
+        let settings_output_dir_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("C:\\Users\\...\\Videos\\Retrace"));
+        let settings_filename_template_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("{date}_{time}_{app}"));
+        let settings_duration_input = cx.new(|cx| InputState::new(window, cx).placeholder("60"));
+        let settings_max_memory_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("1024"));
+        let settings_output_width_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Doğal"));
+        let settings_output_height_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Doğal"));
+        let settings_cqp_input = cx.new(|cx| InputState::new(window, cx).placeholder("20"));
+        let settings_bitrate_input = cx.new(|cx| InputState::new(window, cx).placeholder("20000"));
+        let settings_max_bitrate_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Varsayılan"));
+        let settings_hotkey_save_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Alt+F10"));
+        let settings_hotkey_toggle_buf_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("İsteğe bağlı"));
+        let settings_hotkey_mic_mute_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("İsteğe bağlı"));
+        let settings_notif_duration_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("2500"));
+        let settings_app_include_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("ör. Discord.exe"));
+        let settings_desktop_exclude_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("ör. Spotify.exe"));
+
+        let mut subscriptions = vec![search_sub, scrub_sub, vol_sub];
+        subscriptions.push(subscribe_setting_change(
+            cx,
+            &settings_output_dir_input,
+            |s, val| s.draft.replay.output_dir = PathBuf::from(val),
+        ));
+        subscriptions.push(subscribe_setting_change(
+            cx,
+            &settings_filename_template_input,
+            |s, val| s.draft.replay.filename_template = val,
+        ));
+        subscriptions.push(subscribe_setting_change(
+            cx,
+            &settings_duration_input,
+            |s, val| s.draft.replay.duration_secs = val.trim().parse::<u32>().unwrap_or(0),
+        ));
+        subscriptions.push(subscribe_setting_change(
+            cx,
+            &settings_max_memory_input,
+            |s, val| s.draft.replay.max_memory_mb = val.trim().parse::<u32>().unwrap_or(0),
+        ));
+        subscriptions.push(subscribe_setting_change(
+            cx,
+            &settings_output_width_input,
+            |s, val| s.draft.video.output_width = parse_optional_u32(&val),
+        ));
+        subscriptions.push(subscribe_setting_change(
+            cx,
+            &settings_output_height_input,
+            |s, val| s.draft.video.output_height = parse_optional_u32(&val),
+        ));
+        subscriptions.push(subscribe_setting_change(
+            cx,
+            &settings_cqp_input,
+            |s, val| s.draft.encoder.cqp = val.trim().parse::<u8>().unwrap_or(0),
+        ));
+        subscriptions.push(subscribe_setting_change(
+            cx,
+            &settings_bitrate_input,
+            |s, val| s.draft.encoder.bitrate_kbps = val.trim().parse::<u32>().unwrap_or(0),
+        ));
+        subscriptions.push(subscribe_setting_change(
+            cx,
+            &settings_max_bitrate_input,
+            |s, val| s.draft.encoder.max_bitrate_kbps = parse_optional_u32(&val),
+        ));
+        subscriptions.push(subscribe_setting_change(
+            cx,
+            &settings_hotkey_save_input,
+            |s, val| s.draft.hotkeys.save_replay = val,
+        ));
+        subscriptions.push(subscribe_setting_change(
+            cx,
+            &settings_hotkey_toggle_buf_input,
+            |s, val| s.draft.hotkeys.toggle_buffer = parse_optional_text(val),
+        ));
+        subscriptions.push(subscribe_setting_change(
+            cx,
+            &settings_hotkey_mic_mute_input,
+            |s, val| s.draft.hotkeys.toggle_mic_mute = parse_optional_text(val),
+        ));
+        subscriptions.push(subscribe_setting_change(
+            cx,
+            &settings_notif_duration_input,
+            |s, val| s.draft.notifications.duration_ms = val.trim().parse::<u32>().unwrap_or(0),
+        ));
+
         let player = ClipPlayerController::new();
         let player_snapshot = player.snapshot();
 
@@ -169,7 +287,7 @@ impl RetraceApp {
             _clips_query_task: None,
             _trim_task: None,
             _delete_task: None,
-            _subscriptions: vec![search_sub, scrub_sub, vol_sub],
+            _subscriptions: subscriptions,
             clips_filter: ClipsFilterState::default(),
             clips_list: Vec::new(),
             clips_app_names: Vec::new(),
@@ -192,6 +310,24 @@ impl RetraceApp {
             last_slider_pos_ms: None,
             clips_synced_once: false,
             pending_select_clip_id: None,
+            settings,
+            settings_inputs_need_sync: true,
+            settings_clear_app_input_pending: false,
+            settings_output_dir_input,
+            settings_filename_template_input,
+            settings_duration_input,
+            settings_max_memory_input,
+            settings_output_width_input,
+            settings_output_height_input,
+            settings_cqp_input,
+            settings_bitrate_input,
+            settings_max_bitrate_input,
+            settings_hotkey_save_input,
+            settings_hotkey_toggle_buf_input,
+            settings_hotkey_mic_mute_input,
+            settings_notif_duration_input,
+            settings_app_include_input,
+            settings_desktop_exclude_input,
         };
 
         app.refresh_recent_clips(cx);
@@ -348,9 +484,15 @@ impl RetraceApp {
             IpcIncoming::Status(status) => {
                 let became_connected =
                     !self.state.connection_status.is_connected() && status.is_connected();
+                let disconnected = !status.is_connected();
                 self.state.set_connection_status(status);
                 if became_connected {
                     self.state.last_error_banner = None;
+                    if let Some(ipc) = &self.ipc {
+                        ipc.send_request(IpcRequest::ListHardware);
+                    }
+                } else if disconnected {
+                    self.settings.save_in_flight = false;
                 }
             }
             IpcIncoming::Event(event) => {
@@ -365,6 +507,10 @@ impl RetraceApp {
                     IpcRequest::StartBuffer | IpcRequest::StopBuffer => {
                         self.state.finish_buffer_toggle();
                     }
+                    IpcRequest::UpdateConfig(_) => {
+                        self.settings
+                            .mark_save_failed(format!("Kaydetme başarısız: {error}"));
+                    }
                     _ => {}
                 }
                 self.state.last_error_banner = Some(error);
@@ -376,7 +522,15 @@ impl RetraceApp {
         match response {
             IpcResponse::Ok => match request {
                 IpcRequest::UpdateConfig(cfg) => {
-                    self.state.apply_config(cfg);
+                    self.state.apply_config(cfg.clone());
+                    if self.settings.save_in_flight {
+                        self.settings.mark_saved(cfg);
+                    } else {
+                        self.settings.hydrate_from_engine(cfg);
+                    }
+                    if !self.settings.dirty {
+                        self.settings_inputs_need_sync = true;
+                    }
                     self.state.last_error_banner = None;
                 }
                 IpcRequest::StartBuffer | IpcRequest::StopBuffer => {
@@ -390,18 +544,41 @@ impl RetraceApp {
                     .apply_event(retrace_ipc::EngineEvent::TelemetryTick(tel));
             }
             IpcResponse::Config(cfg) => {
-                self.state.apply_config(cfg);
+                self.state.apply_config(cfg.clone());
+                let was_dirty = self.settings.dirty;
+                self.settings.hydrate_from_engine(cfg);
+                if !was_dirty {
+                    self.settings_inputs_need_sync = true;
+                }
             }
             IpcResponse::ReplaySaved { .. } => {
                 self.state.save_in_flight = false;
                 self.state.last_error_banner = None;
             }
-            IpcResponse::Hardware { .. } => {}
+            IpcResponse::Hardware {
+                adapters,
+                encoders,
+                monitors,
+                audio_devices,
+                process_loopback_supported,
+            } => {
+                self.settings.apply_hardware(HardwareInventory::from_ipc(
+                    adapters,
+                    encoders,
+                    monitors,
+                    audio_devices,
+                    process_loopback_supported,
+                ));
+            }
             IpcResponse::Error { code, message } => {
                 match request {
                     IpcRequest::SaveReplay { .. } => self.state.save_in_flight = false,
                     IpcRequest::StartBuffer | IpcRequest::StopBuffer => {
                         self.state.finish_buffer_toggle();
+                    }
+                    IpcRequest::UpdateConfig(_) => {
+                        self.settings
+                            .mark_save_failed(format!("Kaydetme reddedildi: {message} ({code})"));
                     }
                     _ => {}
                 }
@@ -792,6 +969,140 @@ impl RetraceApp {
         cx.notify();
     }
 
+    pub(crate) fn request_hardware_inventory(&mut self, cx: &mut Context<Self>) {
+        if let Some(ipc) = &self.ipc {
+            ipc.send_request(IpcRequest::ListHardware);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn open_settings_tab(&mut self, cx: &mut Context<Self>) {
+        if self.state.active_tab == AppTab::Clips {
+            self.player.pause();
+        }
+        self.state.set_active_tab(AppTab::Settings);
+        self.settings_inputs_need_sync = true;
+        if let Some(ipc) = &self.ipc
+            && self.state.connection_status.is_connected()
+        {
+            ipc.send_request(IpcRequest::ListHardware);
+            if !self.state.config_loaded {
+                ipc.send_request(IpcRequest::GetConfig);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn revert_settings(&mut self, cx: &mut Context<Self>) {
+        self.settings.reset_draft();
+        self.settings_inputs_need_sync = true;
+        cx.notify();
+    }
+
+    pub(crate) fn apply_settings(&mut self, cx: &mut Context<Self>) {
+        let connected = self.state.connection_status.is_connected();
+        let config_loaded = self.state.config_loaded;
+        if !self.settings.can_save_to_engine(connected, config_loaded) {
+            return;
+        }
+        let cfg = match self.settings.validate_before_apply() {
+            Ok(valid) => valid.clone(),
+            Err(errs) => {
+                self.settings.status_notice = Some((
+                    true,
+                    format!(
+                        "{} doğrulama hatası var — kaydetmeden önce düzeltin.",
+                        errs.len()
+                    ),
+                ));
+                cx.notify();
+                return;
+            }
+        };
+
+        if let Some(ipc) = &self.ipc
+            && ipc.send_request(IpcRequest::UpdateConfig(cfg))
+        {
+            self.settings.save_in_flight = true;
+            self.settings.status_notice = None;
+        } else {
+            self.settings
+                .mark_save_failed("Motor bağlantısı kullanılamıyor.");
+        }
+        cx.notify();
+    }
+
+    fn sync_settings_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings_clear_app_input_pending {
+            self.settings_clear_app_input_pending = false;
+            self.settings_app_include_input.update(cx, |input, cx| {
+                input.set_value("", window, cx);
+            });
+        }
+        if !self.settings_inputs_need_sync {
+            return;
+        }
+        self.settings_inputs_need_sync = false;
+
+        let d = &self.settings.draft;
+        let out_dir = d.replay.output_dir.to_string_lossy().to_string();
+        let template = d.replay.filename_template.clone();
+        let duration = d.replay.duration_secs.to_string();
+        let max_mem = d.replay.max_memory_mb.to_string();
+        let width = d
+            .video
+            .output_width
+            .map_or_else(String::new, |v| v.to_string());
+        let height = d
+            .video
+            .output_height
+            .map_or_else(String::new, |v| v.to_string());
+        let cqp = d.encoder.cqp.to_string();
+        let bitrate = d.encoder.bitrate_kbps.to_string();
+        let max_bitrate = d
+            .encoder
+            .max_bitrate_kbps
+            .map_or_else(String::new, |v| v.to_string());
+        let hk_save = d.hotkeys.save_replay.clone();
+        let hk_toggle = d.hotkeys.toggle_buffer.clone().unwrap_or_default();
+        let hk_mic = d.hotkeys.toggle_mic_mute.clone().unwrap_or_default();
+        let notif_dur = d.notifications.duration_ms.to_string();
+        let exclude_proc = self
+            .settings
+            .desktop_exclude_process()
+            .unwrap_or("")
+            .to_string();
+
+        self.settings_output_dir_input
+            .update(cx, |i, cx| i.set_value(out_dir, window, cx));
+        self.settings_filename_template_input
+            .update(cx, |i, cx| i.set_value(template, window, cx));
+        self.settings_duration_input
+            .update(cx, |i, cx| i.set_value(duration, window, cx));
+        self.settings_max_memory_input
+            .update(cx, |i, cx| i.set_value(max_mem, window, cx));
+        self.settings_output_width_input
+            .update(cx, |i, cx| i.set_value(width, window, cx));
+        self.settings_output_height_input
+            .update(cx, |i, cx| i.set_value(height, window, cx));
+        self.settings_cqp_input
+            .update(cx, |i, cx| i.set_value(cqp, window, cx));
+        self.settings_bitrate_input
+            .update(cx, |i, cx| i.set_value(bitrate, window, cx));
+        self.settings_max_bitrate_input
+            .update(cx, |i, cx| i.set_value(max_bitrate, window, cx));
+        self.settings_hotkey_save_input
+            .update(cx, |i, cx| i.set_value(hk_save, window, cx));
+        self.settings_hotkey_toggle_buf_input
+            .update(cx, |i, cx| i.set_value(hk_toggle, window, cx));
+        self.settings_hotkey_mic_mute_input
+            .update(cx, |i, cx| i.set_value(hk_mic, window, cx));
+        self.settings_notif_duration_input
+            .update(cx, |i, cx| i.set_value(notif_dur, window, cx));
+        self.settings_desktop_exclude_input
+            .update(cx, |i, cx| i.set_value(exclude_proc, window, cx));
+    }
+
     fn render_top_nav(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let conn_color = match self.state.connection_status {
             ConnectionStatus::Connected => theme::hex(theme::STATUS_ACTIVE),
@@ -842,10 +1153,14 @@ impl RetraceApp {
                                 .text_color(theme::hex(theme::TEXT_PRIMARY))
                         }
                     })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if tab == AppTab::Clips {
+                    .on_click(cx.listener(move |this, _, _, cx| match tab {
+                        AppTab::Clips => {
                             this.open_clips_tab(this.state.selected_clip_id, cx);
-                        } else {
+                        }
+                        AppTab::Settings => {
+                            this.open_settings_tab(cx);
+                        }
+                        AppTab::Dashboard => {
                             if this.state.active_tab == AppTab::Clips {
                                 this.player.pause();
                             }
@@ -927,42 +1242,6 @@ impl RetraceApp {
                     ),
             )
     }
-
-    fn render_placeholder_tab(&self, title: &'static str, detail: String) -> impl IntoElement {
-        div()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .flex_1()
-            .gap(px(theme::SPACE_SM))
-            .p(px(theme::SPACE_XL))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(px(theme::SPACE_SM))
-                    .p(px(theme::SPACE_XL))
-                    .rounded(px(theme::RADIUS_LG))
-                    .bg(theme::hex(theme::BG_CARD))
-                    .border_1()
-                    .border_color(theme::hex(theme::BORDER_SUBTLE))
-                    .child(
-                        div()
-                            .text_lg()
-                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                            .text_color(theme::hex(theme::TEXT_PRIMARY))
-                            .child(title),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(theme::hex(theme::TEXT_SECONDARY))
-                            .child(detail),
-                    ),
-            )
-    }
 }
 
 impl Render for RetraceApp {
@@ -970,20 +1249,16 @@ impl Render for RetraceApp {
         for stale in self.pending_drop_images.drain(..) {
             let _ = window.drop_image(stale);
         }
-        if self.state.active_tab == AppTab::Clips {
-            self.sync_scrub_slider(window, cx);
+        match self.state.active_tab {
+            AppTab::Clips => self.sync_scrub_slider(window, cx),
+            AppTab::Settings => self.sync_settings_inputs(window, cx),
+            AppTab::Dashboard => {}
         }
 
         let content = match self.state.active_tab {
             AppTab::Dashboard => render_dashboard(self, cx).into_any_element(),
             AppTab::Clips => render_clips(self, cx).into_any_element(),
-            AppTab::Settings => self
-                .render_placeholder_tab(
-                    "Ayarlar (Yakında)",
-                    "Basit ve Gelişmiş (OBS) video, kodlayıcı, ses ve kısayol ayarları yakında burada olacak."
-                        .to_string(),
-                )
-                .into_any_element(),
+            AppTab::Settings => render_settings(self, cx).into_any_element(),
         };
 
         div()
@@ -1002,5 +1277,39 @@ impl Render for RetraceApp {
                     .overflow_hidden()
                     .child(content),
             )
+    }
+}
+
+fn subscribe_setting_change(
+    cx: &mut Context<RetraceApp>,
+    entity: &Entity<InputState>,
+    apply: impl Fn(&mut SettingsEditorState, String) + 'static,
+) -> Subscription {
+    cx.subscribe(entity, move |this, input, event: &InputEvent, cx| {
+        if matches!(event, InputEvent::Change) {
+            let val = input.read(cx).value().to_string();
+            apply(&mut this.settings, val);
+            this.settings.refresh_validation();
+            cx.notify();
+        }
+    })
+}
+
+fn parse_optional_u32(raw: &str) -> Option<u32> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        // Invalid non-empty input maps to `Some(0)` so `validate_config` flags it clearly.
+        Some(trimmed.parse::<u32>().unwrap_or(0))
+    }
+}
+
+fn parse_optional_text(raw: String) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
     }
 }

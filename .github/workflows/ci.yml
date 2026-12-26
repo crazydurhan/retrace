@@ -1,0 +1,136 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "feat/**"]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    name: Linux (fmt, clippy, test, doc)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install FFmpeg, Clang, X11, Wayland, and Vulkan dev libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            pkg-config \
+            libclang-dev \
+            libavcodec-dev \
+            libavformat-dev \
+            libavutil-dev \
+            libswscale-dev \
+            libswresample-dev \
+            libasound2-dev \
+            libfontconfig1-dev \
+            libfreetype-dev \
+            libvulkan-dev \
+            libwayland-dev \
+            libx11-dev \
+            libxcb1-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace tests
+        run: cargo test --workspace
+
+      - name: Build workspace docs
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --no-deps --workspace
+
+  windows:
+    name: Windows MSVC (build, headless tests, Inno Setup)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup LLVM (libclang for bindgen) and Inno Setup 6
+        run: |
+          if (-not (Test-Path "C:\Program Files\LLVM\bin\libclang.dll")) {
+            choco install llvm --no-progress -y
+          }
+          choco install innosetup --no-progress -y
+          "LIBCLANG_PATH=C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Download LGPL-only FFmpeg 7.1 shared build (BtbN win64-lgpl-shared)
+        run: |
+          $url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n7.1-latest-win64-lgpl-shared-7.1.zip"
+          $zipPath = Join-Path $env:RUNNER_TEMP "ffmpeg-lgpl-shared.zip"
+          $extractDir = Join-Path $env:RUNNER_TEMP "ffmpeg-lgpl"
+          Invoke-WebRequest -Uri $url -OutFile $zipPath -UseBasicParsing
+          Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+          $ffmpegRoot = Get-ChildItem -Path $extractDir -Directory | Select-Object -First 1
+          if (-not $ffmpegRoot) {
+            throw "Failed to locate extracted FFmpeg directory under $extractDir"
+          }
+          $ffmpegBin = Join-Path $ffmpegRoot.FullName "bin"
+          "FFMPEG_DIR=$($ffmpegRoot.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "FFMPEG_BIN_DIR=$ffmpegBin" | Out-File -FilePath $env:GITHUB_ENV -Append
+          $ffmpegBin | Out-File -FilePath $env:GITHUB_PATH -Append
+
+      - name: Verify LGPL FFmpeg license file exists
+        run: |
+          $lic = "installer/LICENSES/FFMPEG-LGPL-2.1.txt"
+          if (-not (Test-Path -LiteralPath $lic -PathType Leaf)) {
+            throw "Missing LGPL license file: $lic"
+          }
+
+      - name: Build release workspace (MSVC)
+        run: cargo build --release --workspace
+
+      - name: Run workspace unit/integration tests
+        run: cargo test --workspace --no-fail-fast
+
+      - name: Audit LGPL FFmpeg DLLs and package Inno Setup installer
+        run: |
+          pwsh -NoProfile -ExecutionPolicy Bypass -File installer/bundle-windows.ps1 `
+            -FfmpegBinDir "$env:FFMPEG_BIN_DIR" `
+            -SkipBuild
+
+      - name: Upload Windows setup installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Retrace-Setup-0.1.0-x64
+          path: installer/Output/Retrace-Setup-0.1.0-x64.exe
+          if-no-files-found: error
