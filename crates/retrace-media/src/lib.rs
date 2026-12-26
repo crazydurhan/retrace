@@ -785,7 +785,15 @@ pub(crate) mod ff {
                     )));
                 }
                 let dst_fmt = ffi::AVPixelFormat::AV_PIX_FMT_RGBA;
-                self.ensure_ctx(w, h, fmt, w, h, dst_fmt, ffi::SWS_BILINEAR)?;
+                self.ensure_ctx(
+                    w,
+                    h,
+                    fmt,
+                    w,
+                    h,
+                    dst_fmt,
+                    ffmpeg_next::software::scaling::Flags::BILINEAR.bits(),
+                )?;
 
                 let stride = (w as usize) * 4;
                 let mut rgba = vec![0u8; stride * (h as usize)];
@@ -840,7 +848,7 @@ pub(crate) mod ff {
                 dst_w as i32,
                 dst_h as i32,
                 ffi::AVPixelFormat::AV_PIX_FMT_RGB24,
-                ffi::SWS_BICUBIC,
+                ffmpeg_next::software::scaling::Flags::BICUBIC.bits(),
             )?;
 
             let dst_stride = (dst_w as usize) * 3;
