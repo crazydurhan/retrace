@@ -49,7 +49,7 @@ jobs:
           FILE_NAME="$(basename "$EXE_FILE")"
 
           cat > release-notes.md <<EOF
-          Windows 10/11 için hızlı, düşük performans kayıplı **Instant Replay (\`Alt+F10\`)** uygulaması.
+          Windows 10/11 için hızlı, sade ve kesintisiz **Instant Replay** uygulaması.
 
           ### İndirme
           Aşağıdaki **\`${FILE_NAME}\`** kurulum dosyasını indirip çalıştırın (yönetici izni / UAC istemez).
@@ -57,11 +57,14 @@ jobs:
           - **Boyut:** ${SIZE}
           - **SHA-256:** \`${SHA}\`
 
-          ### Öne Çıkanlar
+          ### Yenilikler ve Öne Çıkanlar (${{ inputs.tag }})
+          - **Ayarlar → Görünüm:** Canlı tema (\`Obsidyen\`, \`Gece OLED\`, \`Arduvaz\`), 6 vurgu rengi, yoğunluk, köşe yuvarlaklığı ve Kontrol Merkezi görünürlük ayarları
+          - **Etkileşimli kısayol yakalama:** Düz yazı yazmak yerine kutuya tıklayıp istediğiniz tuşa basarak atama; varsayılan kısayol \`Ctrl+Alt+R\`
+          - **Güvenli çakışma testi:** Anti-cheat ve antivirüs riski oluşturmadan \`RegisterHotKey\` uygunluk kontrolü
           - Oyun dışında da kapanmayan kesintisiz RAM tamponu (boşta SSD aşınması yok)
-          - NVIDIA NVENC (H.264 / HEVC / AV1) ve evrensel MF HMFT (NVIDIA / AMD / Intel) donanım kodlama
+          - NVIDIA NVENC (\`H.264 / HEVC / AV1\`) ve evrensel MF HMFT (NVIDIA / AMD / Intel) donanım kodlama
           - Otomatik HDR → SDR dönüşümü ve Hybrid / Optimus laptop desteği
-          - Tek kanal veya 6 kanallı (OBS tarzı) ses kaydı + uygulama bazlı ses seçimi (Win 11 / Win 10 20348+)
+          - Tek kanal veya 6 kanallı (Retrace çoklu kanal) ses kaydı + uygulama bazlı ses seçimi (Win 11 / Win 10 20348+)
           - Dahili klip galerisi, donanım hızlandırmalı oynatıcı ve kayıpsız kırpıcı
           - Sistem tepsisinde arayüz kapalıyken %0 UI GPU kullanımı
           EOF
