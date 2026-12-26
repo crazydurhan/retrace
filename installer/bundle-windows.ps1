@@ -10,6 +10,10 @@
 
 .PARAMETER SkipBuild
     Skip `cargo build --release --workspace` when binaries are already built in TargetDir.
+
+.PARAMETER RequireImportScan
+    Fail with a non-zero exit code if neither dumpbin.exe, llvm-objdump, nor objdump is available
+    to perform the PE import table audit (Layer 2). Enable this in CI.
 #>
 [CmdletBinding()]
 param(
@@ -17,7 +21,8 @@ param(
     [string]$TargetDir = "",
     [string]$StagingDir = "",
     [string]$IsccPath = "",
-    [switch]$SkipBuild
+    [switch]$SkipBuild,
+    [switch]$RequireImportScan
 )
 
 Set-StrictMode -Version Latest
@@ -118,8 +123,8 @@ foreach ($pattern in $RequiredDllPatterns) {
 
 Write-Host "==> Running LGPL-2.1+ compliance audit..." -ForegroundColor Cyan
 
-# 1. Reject any GPL / nonfree companion DLLs in staging (and warn/fail if present alongside copied DLLs)
-$ForbiddenDllRegex = '^(lib)?(x264|x265|xvid|postproc|faac|fdk-aac)'
+# 1. Reject any GPL / nonfree companion DLLs in staging and source bin dir
+$ForbiddenDllRegex = '^(lib)?(x264|x265|xvid|postproc|faac|fdk[-_]aac)'
 $AllStagedDlls = @(Get-ChildItem -LiteralPath $StagingDir -Filter "*.dll" -File)
 foreach ($dll in $AllStagedDlls) {
     if ($dll.Name -imatch $ForbiddenDllRegex) {
@@ -136,23 +141,34 @@ if ($SourceForbiddenDlls.Count -gt 0) {
     throw "LGPL COMPLIANCE FAILURE: FFmpeg bin dir contains GPL/nonfree DLLs ($names). Use an LGPL-only build (e.g. BtbN win64-lgpl-shared)."
 }
 
-# 2. Check PE import tables using dumpbin/llvm-objdump/objdump when available
+# 2. Check PE import tables using dumpbin/llvm-objdump/objdump
 $DumpbinCmd = Get-Command "dumpbin.exe" -ErrorAction SilentlyContinue
 $ObjdumpCmd = Get-Command "llvm-objdump" -ErrorAction SilentlyContinue
 if (-not $ObjdumpCmd) {
     $ObjdumpCmd = Get-Command "objdump" -ErrorAction SilentlyContinue
 }
 
-$ForbiddenImportRegex = '(?i)\b(lib)?(x264|x265|xvid|postproc|fdk[-_]aac|faac)\b'
-foreach ($dll in $CopiedDlls) {
-    $importText = ""
-    if ($DumpbinCmd) {
-        $importText = (& $DumpbinCmd.Source /IMPORTS $dll.FullName 2>&1) -join "`n"
-    } elseif ($ObjdumpCmd) {
-        $importText = (& $ObjdumpCmd.Source -p $dll.FullName 2>&1) -join "`n"
+if (-not $DumpbinCmd -and -not $ObjdumpCmd) {
+    $msg = "Neither dumpbin.exe, llvm-objdump, nor objdump was found on PATH; cannot perform PE import table audit (Layer 2)."
+    if ($RequireImportScan) {
+        throw "LGPL COMPLIANCE FAILURE: $msg"
     }
-    if ($importText -and $importText -match $ForbiddenImportRegex) {
-        throw "LGPL COMPLIANCE FAILURE: $($dll.Name) imports forbidden GPL/nonfree library marker matching '$($Matches[0])'."
+    Write-Warning "$msg Install LLVM or pass -RequireImportScan in CI."
+} else {
+    $ForbiddenImportRegex = '(?i)(?<![a-z0-9])(?:lib)?(?:x264|x265|xvid|postproc|fdk[-_]aac|faac)(?:[._\-0-9a-z]*\.dll|(?![a-z]))'
+    foreach ($dll in $CopiedDlls) {
+        $importText = ""
+        if ($DumpbinCmd) {
+            $importText = (& $DumpbinCmd.Source /IMPORTS $dll.FullName 2>&1) -join "`n"
+        } else {
+            $importText = (& $ObjdumpCmd.Source -p $dll.FullName 2>&1) -join "`n"
+        }
+        if ($LASTEXITCODE -ne 0) {
+            throw "LGPL COMPLIANCE FAILURE: PE import inspection failed on $($dll.Name) (exit code $LASTEXITCODE)."
+        }
+        if ($importText -and $importText -match $ForbiddenImportRegex) {
+            throw "LGPL COMPLIANCE FAILURE: $($dll.Name) imports forbidden GPL/nonfree library marker matching '$($Matches[0])'."
+        }
     }
 }
 
@@ -162,8 +178,9 @@ $ForbiddenBytePatterns = @(
     '--enable-gpl',
     '--enable-nonfree',
     '(?<!L)GPL version [23]',
-    '\bx264_encoder_open\b',
-    '\bx265_encoder_open\b',
+    '\bx264_encoder_open(?:_\d+)?\b',
+    '\bx265_encoder_open(?:_\d+)?\b',
+    '\bx265_api_get(?:_\d+)?\b',
     '\blibx264\b',
     '\blibx265\b',
     '\blibxvid\b',

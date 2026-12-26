@@ -1,4 +1,4 @@
-; Retrace — Per-User Inno Setup 6 Installer Script (Windows x64)
+﻿; Retrace — Per-User Inno Setup 6 Installer Script (Windows x64)
 ; Produces: installer\Output\Retrace-Setup-0.1.0-x64.exe
 ; Zero UAC prompt (PrivilegesRequired=lowest), installs to %LocalAppData%\Programs\Retrace.
 ; Bundles only dynamically linked LGPL-2.1+ FFmpeg DLLs (no GPL x264/x265/postproc).
@@ -84,16 +84,17 @@ procedure StopProcessByImage(const ImageName: string);
 var
   ResultCode: Integer;
 begin
-  { Polite termination request first so retrace-engine can flush IPC/tray state cleanly. }
-  Exec(
+  { Send a polite close request first. Note: retrace-engine currently flushes cleanly via
+    tray Quit / IpcRequest::ShutdownEngine / Ctrl-C (IPC/WM_CLOSE graceful exit is a future
+    improvement), so taskkill /F /IM follows below if the process is still running. }
+  if Exec(
     ExpandConstant('{sys}\taskkill.exe'),
     '/IM "' + ImageName + '" /T',
     '',
     SW_HIDE,
     ewWaitUntilTerminated,
     ResultCode
-  );
-  if ResultCode = 0 then
+  ) and (ResultCode = 0) then
   begin
     Sleep(400);
   end;
@@ -115,10 +116,10 @@ begin
   Sleep(250);
 end;
 
-function InitializeSetup(): Boolean;
+function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   StopRunningRetraceProcesses();
-  Result := True;
+  Result := '';
 end;
 
 function InitializeUninstall(): Boolean;

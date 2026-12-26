@@ -92,6 +92,7 @@ jobs:
           }
           choco install innosetup --no-progress -y
           "LIBCLANG_PATH=C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
 
       - name: Download LGPL-only FFmpeg 7.1 shared build (BtbN win64-lgpl-shared)
         run: |
@@ -126,7 +127,8 @@ jobs:
         run: |
           pwsh -NoProfile -ExecutionPolicy Bypass -File installer/bundle-windows.ps1 `
             -FfmpegBinDir "$env:FFMPEG_BIN_DIR" `
-            -SkipBuild
+            -SkipBuild `
+            -RequireImportScan
 
       - name: Upload Windows setup installer artifact
         uses: actions/upload-artifact@v4
