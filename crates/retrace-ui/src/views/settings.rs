@@ -1,17 +1,14 @@
-//! Settings view with 8 sections (including `Appearance` GUI customization),
-//! `Simple | Advanced` toggle, hardware-populated selectors, 6-track audio matrix,
-//! OS-gated Process Loopback controls, interactive press-a-key hotkey recorder,
-//! live validation badges, and sticky apply/revert bar.
+//! Settings: a section list, Simple and Advanced modes, and one row per setting with its
+//! description on the left and its control on the right.
 
 use gpui_kit::component::Disableable;
-use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::{
-    AnyElement, Context, Entity, InteractiveElement, IntoElement, ParentElement, Rgba,
+    AnyElement, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
     StatefulInteractiveElement, Styled, div, px,
 };
 use retrace_config::{
@@ -24,16 +21,21 @@ use retrace_core::{
 };
 use retrace_ui::settings::{
     HotkeyAvailabilityState, HotkeyCaptureSlot, PROCESS_LOOPBACK_MIN_OS_TOOLTIP,
-    SettingsEditorState, SettingsSection, V1_1_AMD_AMF_LABEL, V1_1_INTEL_ONEVPL_LABEL,
+    SettingsEditorState, SettingsSection,
 };
+use retrace_ui::state::format_span;
 use retrace_ui::theme;
 
 use crate::app::RetraceApp;
+use crate::views::widgets::{
+    KeyExt, NoticeKind, group_title, heading, key, main_key, note, notice, option, option_group,
+    text_key, unavailable_option,
+};
 
-const RAIL_WIDTH_PX: f32 = 216.0;
+const RAIL_WIDTH_PX: f32 = 200.0;
+const LABEL_WIDTH_PX: f32 = 232.0;
 
-/// Renders the full Settings panel with left rail, header toggle, scrollable form,
-/// and sticky save/revert bar sized to fit cleanly down to `920×620`.
+/// Renders the settings page. It fits cleanly down to `920×620`.
 pub fn render_settings(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoElement {
     div()
         .flex()
@@ -75,15 +77,6 @@ fn render_section_rail(
         .map(|sec| {
             let active = editor.section == sec;
             let err_count = editor.section_error_count(sec);
-            let (bg, border, fg) = if active {
-                (
-                    theme::accent_brand_bg(),
-                    theme::accent_brand_border(),
-                    theme::text_primary(),
-                )
-            } else {
-                (theme::bg_nav(), theme::bg_nav(), theme::text_secondary())
-            };
 
             let mut row = div()
                 .id(("settings-rail-item", sec as usize))
@@ -91,25 +84,31 @@ fn render_section_rail(
                 .items_center()
                 .justify_between()
                 .w_full()
-                .px(px(theme::space_md()))
-                .py(px(8.0))
-                .rounded(px(theme::radius_sm()))
-                .bg(bg)
-                .border_1()
-                .border_color(border)
+                .px(px(12.0))
+                .h(px(if theme::space_lg() < 18.0 { 32.0 } else { 38.0 }))
+                .rounded(px(theme::radius()))
                 .text_sm()
                 .font_weight(if active {
-                    gpui_kit::FontWeight::SEMIBOLD
+                    FontWeight::SEMIBOLD
                 } else {
-                    gpui_kit::FontWeight::MEDIUM
+                    FontWeight::NORMAL
                 })
-                .text_color(fg)
+                .text_color(if active {
+                    theme::text_primary()
+                } else {
+                    theme::text_secondary()
+                })
+                .bg(if active {
+                    theme::bg_window()
+                } else {
+                    theme::bg_panel()
+                })
                 .cursor_pointer()
                 .hover(|s| {
                     if active {
                         s
                     } else {
-                        s.bg(theme::bg_elevated()).text_color(theme::text_primary())
+                        s.text_color(theme::text_primary())
                     }
                 })
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -121,15 +120,8 @@ fn render_section_rail(
             if err_count > 0 {
                 row = row.child(
                     div()
-                        .px(px(6.0))
-                        .py(px(1.0))
-                        .rounded(px(theme::RADIUS_PILL))
-                        .bg(theme::hexa(theme::STATUS_ERROR_BG))
-                        .border_1()
-                        .border_color(theme::hexa(theme::STATUS_ERROR_BORDER))
-                        .text_xs()
-                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                        .text_color(theme::hex(theme::STATUS_ERROR))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::hex(theme::ERROR_TEXT))
                         .child(err_count.to_string()),
                 );
             }
@@ -138,30 +130,18 @@ fn render_section_rail(
         })
         .collect::<Vec<_>>();
 
-    let hw_summary = if editor.hardware.loaded {
+    let hardware = if editor.hardware.loaded {
+        let count = |n: usize, one: &str| match n {
+            1 => format!("1 {one}"),
+            n => format!("{n} {one}s"),
+        };
         format!(
-            "GPUs: {} • Monitors: {}",
-            editor.hardware.adapters.len(),
-            editor.hardware.monitors.len()
+            "{} and {} found",
+            count(editor.hardware.adapters.len(), "graphics card"),
+            count(editor.hardware.monitors.len(), "monitor")
         )
     } else {
         "Waiting for hardware information".to_string()
-    };
-
-    let os_badge = if editor.process_loopback_supported {
-        badge_pill(
-            "Process Loopback: Ready",
-            theme::hex(theme::STATUS_ACTIVE),
-            theme::hexa(theme::STATUS_ACTIVE_BG),
-            theme::hexa(theme::STATUS_ACTIVE_BORDER),
-        )
-    } else {
-        badge_pill(
-            "Process Loopback: Build 20348+",
-            theme::hex(theme::STATUS_RECOVERING),
-            theme::hexa(theme::STATUS_RECOVERING_BG),
-            theme::hexa(theme::STATUS_RECOVERING_BORDER),
-        )
     };
 
     div()
@@ -173,79 +153,57 @@ fn render_section_rail(
         .h_full()
         .min_h_0()
         .p(px(theme::space_md()))
-        .bg(theme::bg_nav())
-        .border_r_1()
-        .border_color(theme::border_subtle())
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(4.0))
-                .child(
-                    div()
-                        .px(px(theme::space_md()))
-                        .pb(px(theme::space_sm()))
-                        .text_xs()
-                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                        .text_color(theme::text_muted())
-                        .child("SETTINGS"),
-                )
-                .children(items),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(6.0))
-                .pt(px(theme::space_md()))
-                .border_t_1()
-                .border_color(theme::border_subtle())
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme::text_muted())
-                        .child(hw_summary),
-                )
-                .child(os_badge),
-        )
+        .bg(theme::bg_panel())
+        .child(div().flex().flex_col().children(items))
+        .child(note(hardware).px(px(12.0)))
 }
 
 fn render_settings_header(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoElement {
     let sec = app.settings.section;
     let is_adv = app.settings.is_advanced();
     let connected = app.state.connection_status.is_connected();
+    let mode = |id: &'static str, label: &'static str, mode: SettingsMode, selected: bool| {
+        option(
+            id,
+            label,
+            selected,
+            cx.listener(move |this, _, _, cx| {
+                this.settings.set_settings_mode(mode);
+                cx.notify();
+            }),
+        )
+    };
+    let modes = option_group([
+        mode(
+            "settings-mode-simple",
+            "Simple",
+            SettingsMode::Simple,
+            !is_adv,
+        ),
+        mode(
+            "settings-mode-advanced",
+            "Advanced",
+            SettingsMode::Advanced,
+            is_adv,
+        ),
+    ]);
 
     div()
         .flex()
         .items_center()
         .justify_between()
-        .flex_wrap()
         .gap(px(theme::space_md()))
         .flex_shrink_0()
         .px(px(theme::space_xl()))
-        .py(px(theme::space_lg()))
-        .bg(theme::bg_card())
-        .border_b_1()
-        .border_color(theme::border_subtle())
+        .pt(px(theme::space_xl()))
+        .pb(px(theme::space_md()))
         .child(
             div()
                 .flex()
                 .flex_col()
-                .gap(px(2.0))
                 .min_w_0()
-                .child(
-                    div()
-                        .text_base()
-                        .font_weight(gpui_kit::FontWeight::BOLD)
-                        .text_color(theme::text_primary())
-                        .child(sec.label()),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme::text_secondary())
-                        .child(sec.description()),
-                ),
+                .child(heading(sec.label()))
+                .child(note(sec.description())),
         )
         .child(
             div()
@@ -254,92 +212,14 @@ fn render_settings_header(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> imp
                 .gap(px(theme::space_sm()))
                 .flex_shrink_0()
                 .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(4.0))
-                        .p(px(3.0))
-                        .rounded(px(theme::radius_sm()))
-                        .bg(theme::bg_window())
-                        .border_1()
-                        .border_color(theme::border_subtle())
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme::text_muted())
-                                .pl(px(6.0))
-                                .pr(px(4.0))
-                                .child("Mode:"),
-                        )
-                        .child(mode_segment_chip(
-                            "settings-mode-simple",
-                            "Simple",
-                            !is_adv,
-                            SettingsMode::Simple,
-                            cx,
-                        ))
-                        .child(mode_segment_chip(
-                            "settings-mode-advanced",
-                            "Advanced",
-                            is_adv,
-                            SettingsMode::Advanced,
-                            cx,
-                        )),
-                )
-                .child(
-                    Button::new("settings-refresh-hw-btn")
-                        .outline()
-                        .label("Refresh Hardware")
+                    text_key("settings-refresh-hw-btn", "Refresh hardware")
                         .disabled(!connected)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.request_hardware_inventory(cx);
                         })),
-                ),
+                )
+                .child(modes),
         )
-}
-
-fn mode_segment_chip(
-    id: &'static str,
-    label: &'static str,
-    selected: bool,
-    mode: SettingsMode,
-    cx: &mut Context<RetraceApp>,
-) -> impl IntoElement {
-    let (bg, border, fg) = if selected {
-        (
-            theme::accent_brand_bg(),
-            theme::accent_brand_border(),
-            theme::text_primary(),
-        )
-    } else {
-        (
-            theme::bg_window(),
-            theme::bg_window(),
-            theme::text_secondary(),
-        )
-    };
-
-    div()
-        .id(id)
-        .px(px(theme::space_md()))
-        .py(px(5.0))
-        .rounded(px(theme::radius_sm()))
-        .bg(bg)
-        .border_1()
-        .border_color(border)
-        .text_xs()
-        .font_weight(if selected {
-            gpui_kit::FontWeight::SEMIBOLD
-        } else {
-            gpui_kit::FontWeight::MEDIUM
-        })
-        .text_color(fg)
-        .cursor_pointer()
-        .on_click(cx.listener(move |this, _, _, cx| {
-            this.settings.set_settings_mode(mode);
-            cx.notify();
-        }))
-        .child(label)
 }
 
 fn render_section_scroll_body(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoElement {
@@ -363,70 +243,13 @@ fn render_section_scroll_body(app: &RetraceApp, cx: &mut Context<RetraceApp>) ->
         .min_h_0()
         .w_full()
         .overflow_y_scrollbar()
-        .p(px(theme::space_xl()))
-        .gap(px(theme::space_lg()))
+        .px(px(theme::space_xl()))
+        .pb(px(theme::space_xl()))
         .child(body)
 }
 
 fn render_appearance_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoElement {
     let ui = &app.settings.draft.ui;
-
-    let preview_card = section_card("Live Preview").child(
-        div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
-            .gap(px(theme::space_md()))
-            .p(px(theme::space_lg()))
-            .rounded(px(theme::radius_md()))
-            .bg(theme::bg_window())
-            .border_1()
-            .border_color(theme::border_subtle())
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(theme::space_sm()))
-                    .child(
-                        div()
-                            .px(px(theme::space_md()))
-                            .py(px(4.0))
-                            .rounded(px(theme::RADIUS_PILL))
-                            .bg(theme::hexa(theme::STATUS_ACTIVE_BG))
-                            .border_1()
-                            .border_color(theme::hexa(theme::STATUS_ACTIVE_BORDER))
-                            .text_xs()
-                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                            .text_color(theme::hex(theme::STATUS_ACTIVE))
-                            .child("● BUFFER ACTIVE"),
-                    )
-                    .child(
-                        div()
-                            .px(px(theme::space_md()))
-                            .py(px(4.0))
-                            .rounded(px(theme::radius_sm()))
-                            .bg(theme::accent_brand_bg())
-                            .border_1()
-                            .border_color(theme::accent_brand_border())
-                            .text_xs()
-                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                            .text_color(theme::text_primary())
-                            .child(format!("{} · {}", ui.theme_preset, ui.accent_color)),
-                    ),
-            )
-            .child(
-                div()
-                    .px(px(theme::space_lg()))
-                    .py(px(6.0))
-                    .rounded(px(theme::radius_sm()))
-                    .bg(theme::accent_brand())
-                    .text_xs()
-                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                    .text_color(theme::text_primary())
-                    .child("Sample Primary Button"),
-            ),
-    );
 
     let theme_chips = [
         ThemePreset::Obsidian,
@@ -436,13 +259,12 @@ fn render_appearance_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> 
     .into_iter()
     .enumerate()
     .map(|(idx, preset)| {
-        option_chip(
+        option(
             ("ui-theme-preset", idx),
             preset.to_string(),
             ui.theme_preset == preset,
             cx.listener(move |this, _, _, cx| {
                 this.settings.draft.ui.theme_preset = preset;
-                theme::apply_ui_config(&this.settings.draft.ui);
                 this.settings.refresh_validation();
                 cx.notify();
             }),
@@ -450,11 +272,10 @@ fn render_appearance_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> 
     })
     .collect::<Vec<_>>();
 
-    let accent_swatches = [
-        AccentColor::Indigo,
+    let signal_options = [
+        AccentColor::Signal,
         AccentColor::Emerald,
         AccentColor::Sky,
-        AccentColor::Violet,
         AccentColor::Coral,
         AccentColor::Rose,
     ]
@@ -462,58 +283,35 @@ fn render_appearance_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> 
     .enumerate()
     .map(|(idx, accent)| {
         let selected = ui.accent_color == accent;
-        let (rgb_hex, _) = theme::accent_colors(accent);
         div()
-            .id(("ui-accent-swatch", idx))
+            .id(("ui-signal-color", idx))
             .flex()
-            .items_center()
-            .gap(px(theme::space_xs() + 2.0))
-            .px(px(theme::space_md()))
-            .py(px(6.0))
-            .rounded(px(theme::radius_sm()))
-            .bg(if selected {
-                theme::accent_brand_bg()
-            } else {
-                theme::bg_elevated()
-            })
-            .border_1()
-            .border_color(if selected {
-                theme::accent_brand_border()
-            } else {
-                theme::border_subtle()
-            })
+            .flex_col()
+            .gap(px(6.0))
             .cursor_pointer()
-            .hover(|s| s.border_color(theme::border_strong()))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.settings.draft.ui.accent_color = accent;
-                theme::apply_ui_config(&this.settings.draft.ui);
                 this.settings.refresh_validation();
                 cx.notify();
             }))
             .child(
                 div()
-                    .w(px(12.0))
-                    .h(px(12.0))
-                    .rounded(px(theme::RADIUS_PILL))
-                    .bg(theme::hex(rgb_hex))
-                    .border_1()
-                    .border_color(theme::hexa(0xffffff55)),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .font_weight(if selected {
-                        gpui_kit::FontWeight::SEMIBOLD
-                    } else {
-                        gpui_kit::FontWeight::MEDIUM
-                    })
-                    .text_color(if selected {
+                    .w(px(58.0))
+                    .h(px(28.0))
+                    .rounded(px(theme::radius()))
+                    .bg(theme::hex(theme::signal_color(accent)))
+                    .border_2()
+                    .border_color(if selected {
                         theme::text_primary()
                     } else {
-                        theme::text_secondary()
-                    })
-                    .child(accent.to_string()),
+                        theme::hex(theme::signal_color(accent))
+                    }),
             )
+            .child(note(accent.to_string()).text_color(if selected {
+                theme::text_primary()
+            } else {
+                theme::text_secondary()
+            }))
     })
     .collect::<Vec<_>>();
 
@@ -521,13 +319,12 @@ fn render_appearance_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> 
         .into_iter()
         .enumerate()
         .map(|(idx, density)| {
-            option_chip(
+            option(
                 ("ui-density-chip", idx),
                 density.to_string(),
                 ui.density == density,
                 cx.listener(move |this, _, _, cx| {
                     this.settings.draft.ui.density = density;
-                    theme::apply_ui_config(&this.settings.draft.ui);
                     this.settings.refresh_validation();
                     cx.notify();
                 }),
@@ -543,13 +340,12 @@ fn render_appearance_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> 
     .into_iter()
     .enumerate()
     .map(|(idx, style)| {
-        option_chip(
+        option(
             ("ui-radius-chip", idx),
             style.to_string(),
             ui.corner_radius == style,
             cx.listener(move |this, _, _, cx| {
                 this.settings.draft.ui.corner_radius = style;
-                theme::apply_ui_config(&this.settings.draft.ui);
                 this.settings.refresh_validation();
                 cx.notify();
             }),
@@ -557,54 +353,43 @@ fn render_appearance_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> 
     })
     .collect::<Vec<_>>();
 
-    let theme_card = section_card("Theme and Colors")
+    let theme_card = section("Look")
         .child(field_row(
-            "Surface Theme",
-            Some("Applies to all tabs immediately."),
+            "Surface",
+            Some("Changes right away. Save to keep it."),
             None,
-            chip_row(theme_chips),
+            option_group(theme_chips),
         ))
         .child(field_row(
-            "Accent Color",
-            Some("Used for active tabs, buttons, and selection rings."),
+            "Signal color",
+            Some("Marks recording held in memory."),
             None,
             div()
                 .flex()
                 .flex_wrap()
-                .gap(px(theme::space_sm()))
-                .children(accent_swatches),
+                .gap(px(theme::space_md()))
+                .children(signal_options),
         ))
         .child(field_row(
-            "Interface Density",
-            Some("Compact mode fits more information on screen."),
+            "Density",
+            Some("Compact fits more on screen."),
             None,
-            chip_row(density_chips),
+            option_group(density_chips),
         ))
-        .child(field_row(
-            "Corner Radius",
-            None,
-            None,
-            chip_row(radius_chips),
-        ))
-        .child(
-            div().flex().justify_end().pt(px(theme::space_xs())).child(
-                Button::new("ui-reset-defaults")
-                    .label("Reset Appearance")
-                    .ghost()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.settings.draft.ui = UiConfig::default();
-                        theme::apply_ui_config(&this.settings.draft.ui);
-                        this.settings.refresh_validation();
-                        cx.notify();
-                    })),
-            ),
-        );
+        .child(field_row("Corners", None, None, option_group(radius_chips)))
+        .child(div().flex().py(px(theme::space_md())).child(
+            key("ui-reset-defaults", "Reset appearance").on_click(cx.listener(|this, _, _, cx| {
+                this.settings.draft.ui = UiConfig::default();
+                this.settings.refresh_validation();
+                cx.notify();
+            })),
+        ));
 
-    let layout_card = section_card("Dashboard Items")
+    let layout_card = section("Dashboard")
         .child(setting_switch_row(
             "ui-show-badges",
-            "Show Hardware Badges",
-            "Shows the HDR→SDR and Hybrid GPU badges on the main card.",
+            "Show HDR and hybrid GPU status",
+            "Adds both to the details under the memory strip.",
             ui.show_telemetry_badges,
             cx.listener(|this, checked: &bool, _, cx| {
                 this.settings.draft.ui.show_telemetry_badges = *checked;
@@ -614,8 +399,8 @@ fn render_appearance_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> 
         ))
         .child(setting_switch_row(
             "ui-show-recent",
-            "Show Recent Clips",
-            "Lists the last 4 saved clips at the bottom of the dashboard.",
+            "Show recent clips",
+            "Shows the last four clips below the memory strip.",
             ui.show_recent_clips,
             cx.listener(|this, checked: &bool, _, cx| {
                 this.settings.draft.ui.show_recent_clips = *checked;
@@ -628,7 +413,6 @@ fn render_appearance_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> 
         .flex()
         .flex_col()
         .gap(px(theme::space_lg()))
-        .child(preview_card)
         .child(theme_card)
         .child(layout_card)
 }
@@ -636,11 +420,11 @@ fn render_appearance_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> 
 fn render_general_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoElement {
     let cfg = &app.settings.draft.general;
 
-    let card = section_card("Startup and System Tray")
+    let card = section("Startup")
         .child(setting_switch_row(
             "gen-start-with-windows",
             "Start in the background when Windows starts",
-            "Starts automatically through HKCU\\...\\Run without administrator rights.",
+            "Does not need administrator rights.",
             cfg.start_with_windows,
             cx.listener(|this, checked: &bool, _, cx| {
                 this.settings.draft.general.start_with_windows = *checked;
@@ -650,8 +434,8 @@ fn render_general_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> imp
         ))
         .child(setting_switch_row(
             "gen-auto-start-buffer",
-            "Start the buffer when the engine starts",
-            "Starts buffering in RAM right away, on the desktop as well as in games.",
+            "Start recording when the engine starts",
+            "Recording to memory begins right away, on the desktop and in games.",
             cfg.auto_start_buffer,
             cx.listener(|this, checked: &bool, _, cx| {
                 this.settings.draft.general.auto_start_buffer = *checked;
@@ -662,7 +446,7 @@ fn render_general_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> imp
         .child(setting_switch_row(
             "gen-start-minimized",
             "Start hidden in the system tray",
-            "The interface process exits when the window is closed (0% UI GPU usage).",
+            "Recording continues from the tray when this window is closed.",
             cfg.start_minimized,
             cx.listener(|this, checked: &bool, _, cx| {
                 this.settings.draft.general.start_minimized = *checked;
@@ -683,9 +467,9 @@ fn render_video_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl 
     let adv = app.settings.is_advanced();
     let hw = &app.settings.hardware;
 
-    let mut monitor_chips = vec![option_chip(
+    let mut monitor_chips = vec![option(
         ("vid-mon-primary", 0usize),
-        "Primary Monitor (Automatic)",
+        "Primary monitor",
         matches!(cfg.capture_target, CaptureTarget::PrimaryMonitor),
         cx.listener(|this, _, _, cx| {
             this.settings.draft.video.capture_target = CaptureTarget::PrimaryMonitor;
@@ -698,12 +482,12 @@ fn render_video_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl 
         let id = mon.id.clone();
         let selected =
             matches!(&cfg.capture_target, CaptureTarget::MonitorId(cur) if cur == &mon.id);
-        let hdr_tag = if mon.is_hdr { " • HDR" } else { "" };
+        let hdr_tag = if mon.is_hdr { ", HDR" } else { "" };
         let label = format!(
             "{} ({}×{} {}Hz{hdr_tag})",
             mon.name, mon.width, mon.height, mon.refresh_hz
         );
-        monitor_chips.push(option_chip(
+        monitor_chips.push(option(
             ("vid-mon-item", idx + 1),
             label,
             selected,
@@ -718,9 +502,9 @@ fn render_video_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl 
     let fps_chips = [30u32, 60, 120, 144, 240]
         .into_iter()
         .map(|fps| {
-            option_chip(
+            option(
                 ("vid-fps-chip", fps as usize),
-                format!("{fps} FPS"),
+                format!("{fps} fps"),
                 cfg.fps == fps,
                 cx.listener(move |this, _, _, cx| {
                     this.settings.draft.video.fps = fps;
@@ -732,17 +516,17 @@ fn render_video_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl 
         .collect::<Vec<_>>();
 
     let res_presets: &[(Option<(u32, u32)>, &str)] = &[
-        (None, "Native Resolution"),
-        (Some((1280, 720)), "720p (1280×720)"),
-        (Some((1920, 1080)), "1080p (1920×1080)"),
-        (Some((2560, 1440)), "1440p (2560×1440)"),
+        (None, "Native"),
+        (Some((1280, 720)), "720p"),
+        (Some((1920, 1080)), "1080p"),
+        (Some((2560, 1440)), "1440p"),
     ];
     let current_res = cfg.output_width.zip(cfg.output_height);
     let res_chips = res_presets
         .iter()
         .enumerate()
         .map(|(idx, &(dims, label))| {
-            option_chip(
+            option(
                 ("vid-res-chip", idx),
                 label,
                 current_res == dims,
@@ -757,29 +541,29 @@ fn render_video_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl 
         })
         .collect::<Vec<_>>();
 
-    let card = section_card("Monitor Capture and Video")
+    let card = section("Capture")
         .child(field_row(
-            "Target Monitor",
-            Some("V1 records one monitor and buffers games and the desktop continuously."),
+            "Monitor",
+            Some("One monitor is recorded at a time."),
             app.settings.field_error("video.capture_target"),
-            chip_row(monitor_chips),
+            option_group(monitor_chips),
         ))
         .child(field_row(
-            "Frame Rate (FPS)",
-            Some("Supports 15–240 FPS."),
+            "Frame rate",
+            Some("15 to 240 frames per second."),
             app.settings.field_error("video.fps"),
-            chip_row(fps_chips),
+            option_group(fps_chips),
         ))
         .child(field_row(
-            "Output Resolution",
-            Some("Scaled on the GPU with zero-copy when it differs from the monitor resolution."),
+            "Resolution",
+            Some("Scaled on the GPU when it differs from the monitor."),
             None,
-            chip_row(res_chips),
+            option_group(res_chips),
         ))
         .child(setting_switch_row(
             "vid-hdr-tonemap",
-            "Automatic HDR → SDR Tone Mapping",
-            "Prevents washed-out colors on monitors using Windows HDR/Auto HDR (HLSL FP16→NV12).",
+            "Convert HDR to SDR",
+            "Keeps colors natural when a monitor uses Windows HDR or Auto HDR.",
             cfg.hdr_to_sdr_tonemap,
             cx.listener(|this, checked: &bool, _, cx| {
                 this.settings.draft.video.hdr_to_sdr_tonemap = *checked;
@@ -796,14 +580,14 @@ fn render_video_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl 
 
     if adv {
         let scale_chips = [
-            (ScaleFilter::Bilinear, "Bilinear (Fast)"),
-            (ScaleFilter::Bicubic, "Bicubic (Balanced)"),
-            (ScaleFilter::Lanczos, "Lanczos (Sharp)"),
+            (ScaleFilter::Bilinear, "Bilinear, fast"),
+            (ScaleFilter::Bicubic, "Bicubic, balanced"),
+            (ScaleFilter::Lanczos, "Lanczos, sharp"),
         ]
         .into_iter()
         .enumerate()
         .map(|(idx, (filter, label))| {
-            option_chip(
+            option(
                 ("vid-scale-chip", idx),
                 label,
                 cfg.scale_filter == filter,
@@ -816,30 +600,24 @@ fn render_video_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl 
         })
         .collect::<Vec<_>>();
 
-        let adv_card = section_card("Advanced Video Options")
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap(px(theme::space_lg()))
-                    .child(input_field_box(
-                        "Custom Width (px)",
-                        &app.settings_output_width_input,
-                        app.settings.field_error("video.output_width"),
-                        160.0,
-                    ))
-                    .child(input_field_box(
-                        "Custom Height (px)",
-                        &app.settings_output_height_input,
-                        app.settings.field_error("video.output_height"),
-                        160.0,
-                    )),
-            )
+        let adv_card = section("Advanced")
+            .child(input_field_box(
+                "Custom width",
+                &app.settings_output_width_input,
+                app.settings.field_error("video.output_width"),
+                160.0,
+            ))
+            .child(input_field_box(
+                "Custom height",
+                &app.settings_output_height_input,
+                app.settings.field_error("video.output_height"),
+                160.0,
+            ))
             .child(field_row(
-                "Scaling Filter",
+                "Scaling filter",
                 None,
                 None,
-                chip_row(scale_chips),
+                option_group(scale_chips),
             ))
             .child(setting_switch_row(
                 "vid-capture-cursor",
@@ -865,9 +643,9 @@ fn render_encoder_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> imp
     let hw = &app.settings.hardware;
 
     // GPU adapter chips
-    let mut gpu_chips = vec![option_chip(
+    let mut gpu_chips = vec![option(
         ("enc-gpu-auto", 0usize),
-        "Automatic (Best Hardware)",
+        "Automatic",
         cfg.preferred_adapter_luid.is_none(),
         cx.listener(|this, _, _, cx| {
             this.settings.draft.encoder.preferred_adapter_luid = None;
@@ -878,10 +656,10 @@ fn render_encoder_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> imp
     for (idx, adapter) in hw.adapters.iter().enumerate() {
         let luid = adapter.luid;
         let label = format!(
-            "{} ({} • {} MB)",
+            "{} ({}, {} MB)",
             adapter.name, adapter.vendor, adapter.dedicated_vram_mb
         );
-        gpu_chips.push(option_chip(
+        gpu_chips.push(option(
             ("enc-gpu-item", idx + 1),
             label,
             cfg.preferred_adapter_luid == Some(luid),
@@ -899,7 +677,7 @@ fn render_encoder_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> imp
         .into_iter()
         .enumerate()
         .map(|(idx, codec)| {
-            option_chip(
+            option(
                 ("enc-codec-chip", idx),
                 codec.to_string(),
                 cfg.codec == codec,
@@ -912,34 +690,32 @@ fn render_encoder_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> imp
         })
         .collect::<Vec<_>>();
 
-    let mut base_card = section_card("Hardware Encoder and Codec")
+    let mut base_card = section("Encoder")
         .child(field_row(
-            "GPU Adapter",
-            Some(
-                "On hybrid graphics laptops, capture and encoding adapters are matched automatically.",
-            ),
+            "Graphics card",
+            Some("Capture and encoding are matched on hybrid laptops."),
             None,
-            chip_row(gpu_chips),
+            option_group(gpu_chips),
         ))
         .child(field_row(
-            "Video Codec",
-            Some("AV1 and HEVC offer high quality at smaller file sizes on supported graphics cards."),
+            "Video codec",
+            Some("HEVC and AV1 make smaller files."),
             None,
-            chip_row(codec_chips),
+            option_group(codec_chips),
         ));
 
     if !adv {
         let presets: &[(u8, u32, &str)] = &[
-            (18, 35_000, "High Quality (CQP 18)"),
-            (20, 20_000, "Balanced (CQP 20)"),
-            (24, 12_000, "Small File (CQP 24)"),
+            (18, 35_000, "High quality"),
+            (20, 20_000, "Balanced"),
+            (24, 12_000, "Small file"),
         ];
         let preset_chips = presets
             .iter()
             .enumerate()
             .map(|(idx, &(cqp, bitrate, label))| {
                 let selected = cfg.rate_control == RateControl::Cqp && cfg.cqp == cqp;
-                option_chip(
+                option(
                     ("enc-simple-preset", idx),
                     label,
                     selected,
@@ -956,10 +732,10 @@ fn render_encoder_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> imp
             .collect::<Vec<_>>();
 
         base_card = base_card.child(field_row(
-            "Quality Preset",
-            Some("Switch to Advanced mode for CBR/VBR, NVENC P1–P7, AQ, and Lookahead."),
+            "Quality",
+            Some("Advanced mode has bitrate and preset options."),
             app.settings.field_error("encoder.cqp"),
-            chip_row(preset_chips),
+            option_group(preset_chips),
         ));
     }
 
@@ -970,49 +746,18 @@ fn render_encoder_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> imp
         .child(base_card);
 
     // Surface AMD / Intel V1.1 roadmap banner clearly whenever AMD/Intel GPU is present.
-    let mut roadmap_notes = Vec::new();
-    if hw.has_vendor(GpuVendor::Amd) {
-        roadmap_notes.push(V1_1_AMD_AMF_LABEL);
-    }
-    if hw.has_vendor(GpuVendor::Intel) {
-        roadmap_notes.push(V1_1_INTEL_ONEVPL_LABEL);
-    }
-    if !roadmap_notes.is_empty() {
-        let note_rows = roadmap_notes
-            .into_iter()
-            .map(|text| {
-                div()
-                    .text_xs()
-                    .text_color(theme::hex(theme::STATUS_RECOVERING))
-                    .child(format!("• {text}"))
-            })
-            .collect::<Vec<_>>();
-        out = out.child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(4.0))
-                .px(px(theme::space_lg()))
-                .py(px(theme::space_md()))
-                .rounded(px(theme::radius_md()))
-                .bg(theme::hexa(theme::STATUS_RECOVERING_BG))
-                .border_1()
-                .border_color(theme::hexa(theme::STATUS_RECOVERING_BORDER))
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                        .text_color(theme::hex(theme::STATUS_RECOVERING))
-                        .child("V1.1 Native Encoder Roadmap"),
-                )
-                .children(note_rows),
-        );
+    for (vendor, name) in [(GpuVendor::Amd, "AMD"), (GpuVendor::Intel, "Intel")] {
+        if hw.has_vendor(vendor) {
+            out = out.child(note(format!(
+                "{name} cards encode through Media Foundation. Direct support is planned for V1.1."
+            )));
+        }
     }
 
     if adv {
-        let mut backend_chips = vec![option_chip(
+        let mut backend_chips = vec![option(
             ("enc-backend-auto", 0usize),
-            "Automatic (Recommended)",
+            "Automatic",
             cfg.backend.is_none(),
             cx.listener(|this, _, _, cx| {
                 this.settings.draft.encoder.backend = None;
@@ -1028,7 +773,7 @@ fn render_encoder_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> imp
         {
             let label = SettingsEditorState::encoder_backend_label(backend, vendor);
             if SettingsEditorState::is_backend_selectable_v1(backend) {
-                backend_chips.push(option_chip(
+                backend_chips.push(option(
                     ("enc-backend-item", idx + 1),
                     label,
                     cfg.backend == Some(backend),
@@ -1040,37 +785,22 @@ fn render_encoder_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> imp
                 ));
             } else {
                 backend_chips.push(
-                    div()
-                        .id(("enc-backend-roadmap", idx + 1))
-                        .px(px(theme::space_md()))
-                        .py(px(6.0))
-                        .rounded(px(theme::radius_sm()))
-                        .bg(theme::bg_window())
-                        .border_1()
-                        .border_color(theme::hexa(theme::STATUS_RECOVERING_BORDER))
-                        .text_xs()
-                        .text_color(theme::text_muted())
-                        .tooltip(|win, cx| {
-                            Tooltip::new(
-                                "In V1, this hardware works through the universal Media Foundation HMFT backend.",
-                            )
-                            .build(win, cx)
-                        })
-                        .child(label)
+                    unavailable_option(("enc-backend-roadmap", idx + 1), label, false)
+                        .tooltip("Planned for V1.1")
                         .into_any_element(),
                 );
             }
         }
 
         let rc_chips = [
-            (RateControl::Cqp, "CQP (Constant Quality)"),
-            (RateControl::Cbr, "CBR (Constant Bitrate)"),
-            (RateControl::Vbr, "VBR (Variable)"),
+            (RateControl::Cqp, "CQP"),
+            (RateControl::Cbr, "CBR"),
+            (RateControl::Vbr, "VBR"),
         ]
         .into_iter()
         .enumerate()
         .map(|(idx, (rc, label))| {
-            option_chip(
+            option(
                 ("enc-rc-chip", idx),
                 label,
                 cfg.rate_control == rc,
@@ -1086,7 +816,7 @@ fn render_encoder_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> imp
         let kf_chips = [1u32, 2, 3, 4, 5, 10]
             .into_iter()
             .map(|secs| {
-                option_chip(
+                option(
                     ("enc-kf-chip", secs as usize),
                     format!("{secs} s"),
                     cfg.keyframe_interval_secs == secs,
@@ -1099,48 +829,42 @@ fn render_encoder_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> imp
             })
             .collect::<Vec<_>>();
 
-        let mut adv_card = section_card("Rate Control and Advanced Encoder")
+        let mut adv_card = section("Rate control")
             .child(field_row(
-                "Encoder Backend",
-                Some("If native NVENC is unavailable, the engine falls back to Media Foundation HMFT."),
+                "Backend",
+                Some("Falls back to Media Foundation if NVENC is unavailable."),
                 None,
-                chip_row(backend_chips),
+                option_group(backend_chips),
             ))
             .child(field_row(
-                "Rate Control",
+                "Mode",
+                Some("Constant quality, constant bitrate, or variable bitrate."),
                 None,
-                None,
-                chip_row(rc_chips),
+                option_group(rc_chips),
             ))
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap(px(theme::space_lg()))
-                    .child(input_field_box(
-                        "CQP Value (1–51)",
-                        &app.settings_cqp_input,
-                        app.settings.field_error("encoder.cqp"),
-                        160.0,
-                    ))
-                    .child(input_field_box(
-                        "Bitrate (kbps)",
-                        &app.settings_bitrate_input,
-                        app.settings.field_error("encoder.bitrate_kbps"),
-                        180.0,
-                    ))
-                    .child(input_field_box(
-                        "Max Bitrate (kbps)",
-                        &app.settings_max_bitrate_input,
-                        app.settings.field_error("encoder.max_bitrate_kbps"),
-                        180.0,
-                    )),
-            )
+            .child(input_field_box(
+                "CQP value (1 to 51)",
+                &app.settings_cqp_input,
+                app.settings.field_error("encoder.cqp"),
+                160.0,
+            ))
+            .child(input_field_box(
+                "Bitrate (kbps)",
+                &app.settings_bitrate_input,
+                app.settings.field_error("encoder.bitrate_kbps"),
+                180.0,
+            ))
+            .child(input_field_box(
+                "Maximum bitrate (kbps)",
+                &app.settings_max_bitrate_input,
+                app.settings.field_error("encoder.max_bitrate_kbps"),
+                180.0,
+            ))
             .child(field_row(
-                "Keyframe (IDR) Interval",
-                Some("Lossless trimming and buffer eviction align to these boundaries."),
+                "Keyframe interval",
+                Some("Lossless trims start on a keyframe."),
                 app.settings.field_error("encoder.keyframe_interval_secs"),
-                chip_row(kf_chips),
+                option_group(kf_chips),
             ));
 
         // Vendor-specific panels
@@ -1177,7 +901,7 @@ fn render_nvenc_subpanel(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl
     .into_iter()
     .enumerate()
     .map(|(idx, preset)| {
-        option_chip(
+        option(
             ("nvenc-preset-chip", idx),
             preset.to_string(),
             nv.preset == preset,
@@ -1191,14 +915,14 @@ fn render_nvenc_subpanel(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl
     .collect::<Vec<_>>();
 
     let tuning_chips = [
-        (NvencTuning::HighQuality, "High Quality"),
-        (NvencTuning::LowLatency, "Low Latency"),
-        (NvencTuning::UltraLowLatency, "Ultra Low Latency"),
+        (NvencTuning::HighQuality, "High quality"),
+        (NvencTuning::LowLatency, "Low latency"),
+        (NvencTuning::UltraLowLatency, "Ultra low latency"),
     ]
     .into_iter()
     .enumerate()
     .map(|(idx, (tuning, label))| {
-        option_chip(
+        option(
             ("nvenc-tuning-chip", idx),
             label,
             nv.tuning == tuning,
@@ -1213,13 +937,13 @@ fn render_nvenc_subpanel(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl
 
     let mp_chips = [
         (NvencMultipass::Disabled, "Off"),
-        (NvencMultipass::QuarterResolution, "Quarter Resolution"),
-        (NvencMultipass::FullResolution, "Full Resolution"),
+        (NvencMultipass::QuarterResolution, "Quarter resolution"),
+        (NvencMultipass::FullResolution, "Full resolution"),
     ]
     .into_iter()
     .enumerate()
     .map(|(idx, (mp, label))| {
-        option_chip(
+        option(
             ("nvenc-mp-chip", idx),
             label,
             nv.multipass == mp,
@@ -1234,7 +958,7 @@ fn render_nvenc_subpanel(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl
 
     let bframe_chips = (0u8..=4)
         .map(|bf| {
-            option_chip(
+            option(
                 ("nvenc-bf-chip", bf as usize),
                 bf.to_string(),
                 nv.b_frames == bf,
@@ -1247,20 +971,20 @@ fn render_nvenc_subpanel(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl
         })
         .collect::<Vec<_>>();
 
-    subpanel_box("NVIDIA NVENC (Native)")
+    section("NVIDIA NVENC")
         .child(field_row(
-            "Preset (P1 Fastest — P7 Highest Quality)",
+            "Preset",
+            Some("P1 is fastest, P7 has the highest quality."),
             None,
-            None,
-            chip_row(preset_chips),
+            option_group(preset_chips),
         ))
-        .child(field_row("Tuning", None, None, chip_row(tuning_chips)))
-        .child(field_row("Multipass", None, None, chip_row(mp_chips)))
+        .child(field_row("Tuning", None, None, option_group(tuning_chips)))
+        .child(field_row("Multipass", None, None, option_group(mp_chips)))
         .child(field_row(
-            "B-Frames",
+            "B-frames",
             None,
             app.settings.field_error("encoder.nvenc.b_frames"),
-            chip_row(bframe_chips),
+            option_group(bframe_chips),
         ))
         .child(setting_switch_row(
             "nvenc-lookahead",
@@ -1275,7 +999,7 @@ fn render_nvenc_subpanel(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl
         ))
         .child(setting_switch_row(
             "nvenc-aq",
-            "Psycho-Visual Tuning (Spatial/Temporal AQ)",
+            "Adaptive quantization",
             "Improves dark scenes and detail at low bitrates.",
             nv.psycho_visual_aq,
             cx.listener(|this, checked: &bool, _, cx| {
@@ -1292,7 +1016,7 @@ fn render_hmft_subpanel(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl 
     let qvs_chips = [0u8, 25, 50, 75, 100]
         .into_iter()
         .map(|val| {
-            option_chip(
+            option(
                 ("hmft-qvs-chip", val as usize),
                 val.to_string(),
                 hmft.quality_vs_speed == val,
@@ -1314,7 +1038,7 @@ fn render_hmft_subpanel(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl 
     .into_iter()
     .enumerate()
     .map(|(idx, (profile, label))| {
-        option_chip(
+        option(
             ("hmft-profile-chip", idx),
             label,
             hmft.profile == profile,
@@ -1329,7 +1053,7 @@ fn render_hmft_subpanel(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl 
 
     let bframe_chips = (0u8..=4)
         .map(|bf| {
-            option_chip(
+            option(
                 ("hmft-bf-chip", bf as usize),
                 bf.to_string(),
                 hmft.b_frames == bf,
@@ -1342,24 +1066,29 @@ fn render_hmft_subpanel(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl 
         })
         .collect::<Vec<_>>();
 
-    subpanel_box("Media Foundation HMFT (Universal GPU Backend)")
+    section("Media Foundation")
         .child(field_row(
-            "Quality / Speed Balance (0–100)",
-            None,
+            "Quality",
+            Some("0 is fastest, 100 has the highest quality."),
             app.settings.field_error("encoder.hmft.quality_vs_speed"),
-            chip_row(qvs_chips),
+            option_group(qvs_chips),
         ))
-        .child(field_row("Profile", None, None, chip_row(profile_chips)))
         .child(field_row(
-            "B-Frames",
+            "Profile",
+            None,
+            None,
+            option_group(profile_chips),
+        ))
+        .child(field_row(
+            "B-frames",
             None,
             app.settings.field_error("encoder.hmft.b_frames"),
-            chip_row(bframe_chips),
+            option_group(bframe_chips),
         ))
         .child(setting_switch_row(
             "hmft-low-latency",
-            "Low Latency Mode",
-            "Enables CODECAPI_AVLowLatencyMode.",
+            "Low latency mode",
+            "Shortens encoder delay at some cost in quality.",
             hmft.low_latency,
             cx.listener(|this, checked: &bool, _, cx| {
                 this.settings.draft.encoder.hmft.low_latency = *checked;
@@ -1376,18 +1105,18 @@ fn render_audio_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl 
     let loopback_ok = app.settings.can_add_process_loopback();
 
     let mode_chips = vec![
-        option_chip(
+        option(
             ("aud-mode-single", 0usize),
-            "Single Track (Default)",
+            "Single track",
             audio.mode == AudioMode::SingleMix,
             cx.listener(|this, _, _, cx| {
                 this.settings.set_audio_mode(AudioMode::SingleMix);
                 cx.notify();
             }),
         ),
-        option_chip(
+        option(
             ("aud-mode-multi", 1usize),
-            "Multi-Track (6 Tracks)",
+            "Six tracks",
             audio.mode == AudioMode::MultiTrack,
             cx.listener(|this, _, _, cx| {
                 this.settings.set_audio_mode(AudioMode::MultiTrack);
@@ -1396,17 +1125,20 @@ fn render_audio_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl 
         ),
     ];
 
-    let mut out = div().flex().flex_col().gap(px(theme::space_lg())).child(
-        section_card("Audio Track Mode").child(field_row(
-            "Recording Mode",
-            Some("Single Track mixes system audio and microphone into one stereo track. Multi-Track routes sources across 6 tracks."),
-            app.settings.field_error("audio.sources"),
-            chip_row(mode_chips),
-        )),
-    );
+    let mut out =
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(theme::space_lg()))
+            .child(section("Tracks").child(field_row(
+                "Recording mode",
+                Some("Mix everything into one track, or route sources to six."),
+                app.settings.field_error("audio.sources"),
+                option_group(mode_chips),
+            )));
 
     // Sources card
-    let mut sources_card = section_card("Audio Sources");
+    let mut sources_card = div().flex().flex_col();
     for (idx, source) in audio.sources.iter().enumerate() {
         sources_card = sources_card.child(render_audio_source_row(app, idx, source, adv, cx));
     }
@@ -1424,9 +1156,9 @@ fn render_audio_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl 
 
     if adv {
         let codec_chips = vec![
-            option_chip(
+            option(
                 ("aud-codec-chip", 0usize),
-                "AAC (Default)",
+                "AAC",
                 audio.codec == AudioCodec::Aac,
                 cx.listener(|this, _, _, cx| {
                     this.settings.draft.audio.codec = AudioCodec::Aac;
@@ -1434,18 +1166,19 @@ fn render_audio_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl 
                     cx.notify();
                 }),
             ),
-            disabled_option_chip(
+            unavailable_option(
                 ("aud-codec-chip", 1usize),
-                "Opus (V1.1)",
+                "Opus, planned",
                 audio.codec == AudioCodec::Opus,
-            ),
+            )
+            .into_any_element(),
         ];
 
         let sr_chips = [(44_100u32, "44.1 kHz"), (48_000, "48 kHz")]
             .into_iter()
             .enumerate()
             .map(|(idx, (sr, label))| {
-                option_chip(
+                option(
                     ("aud-sr-chip", idx),
                     label,
                     audio.sample_rate == sr,
@@ -1461,7 +1194,7 @@ fn render_audio_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl 
         let br_chips = [128u32, 160, 192, 256, 320]
             .into_iter()
             .map(|br| {
-                option_chip(
+                option(
                     ("aud-br-chip", br as usize),
                     format!("{br} kbps"),
                     audio.bitrate_kbps == br,
@@ -1475,24 +1208,24 @@ fn render_audio_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl 
             .collect::<Vec<_>>();
 
         out = out.child(
-            section_card("Audio Encoding Settings")
+            section("Audio encoding")
                 .child(field_row(
                     "Codec",
                     None,
                     app.settings.field_error("audio.codec"),
-                    chip_row(codec_chips),
+                    option_group(codec_chips),
                 ))
                 .child(field_row(
-                    "Sample Rate",
+                    "Sample rate",
                     None,
                     app.settings.field_error("audio.sample_rate"),
-                    chip_row(sr_chips),
+                    option_group(sr_chips),
                 ))
                 .child(field_row(
-                    "Track Bitrate",
+                    "Bitrate per track",
                     None,
                     app.settings.field_error("audio.bitrate_kbps"),
-                    chip_row(br_chips),
+                    option_group(br_chips),
                 )),
         );
     }
@@ -1524,7 +1257,7 @@ fn render_audio_source_row(
             } else {
                 format!("{val:.0} dB")
             };
-            option_chip(
+            option(
                 ("aud-gain-chip", idx * 10 + g_idx),
                 txt,
                 (gain_db - val).abs() < 0.1,
@@ -1541,18 +1274,23 @@ fn render_audio_source_row(
         .items_center()
         .justify_between()
         .gap(px(theme::space_sm()))
-        .child(
-            div()
-                .text_sm()
-                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                .text_color(theme::text_primary())
-                .child(label),
-        )
+        .pt(px(theme::space_lg()))
+        .child(group_title(label))
         .child(
             div()
                 .flex()
                 .items_center()
                 .gap(px(theme::space_sm()))
+                .children(is_removable.then(|| {
+                    text_key(("aud-src-remove", idx), "Remove").on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            if let Err(err) = this.settings.remove_app_process_include(idx) {
+                                this.settings.status_notice = Some((true, err.to_string()));
+                            }
+                            cx.notify();
+                        },
+                    ))
+                }))
                 .child(
                     Switch::new(("aud-src-mute", idx))
                         .label(if muted { "Muted" } else { "On" })
@@ -1561,37 +1299,19 @@ fn render_audio_source_row(
                             this.settings.set_source_muted(idx, !*active);
                             cx.notify();
                         })),
-                )
-                .children(is_removable.then(|| {
-                    Button::new(("aud-src-remove", idx))
-                        .ghost()
-                        .label("×")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Err(err) = this.settings.remove_app_process_include(idx) {
-                                this.settings.status_notice = Some((true, err.to_string()));
-                            }
-                            cx.notify();
-                        }))
-                })),
+                ),
         );
 
-    // Optional device picker for DesktopLoopback / Microphone
     let mut box_el = div()
         .flex()
         .flex_col()
-        .gap(px(theme::space_sm()))
-        .p(px(theme::space_md()))
-        .rounded(px(theme::radius_md()))
-        .bg(theme::bg_window())
-        .border_1()
-        .border_color(theme::border_subtle())
-        .child(header);
+        .child(header.pb(px(theme::space_md())));
 
     match source {
         AudioSourceConfig::DesktopLoopback { device_id, .. } => {
-            let mut dev_chips = vec![option_chip(
+            let mut dev_chips = vec![option(
                 ("aud-out-default", idx),
-                "System Default",
+                "System default",
                 device_id.is_none(),
                 cx.listener(move |this, _, _, cx| {
                     this.settings.set_source_device_id(idx, None);
@@ -1601,7 +1321,7 @@ fn render_audio_source_row(
             for (d_idx, dev) in app.settings.hardware.output_devices().enumerate() {
                 let id_str = dev.id.clone();
                 let selected = device_id.as_deref() == Some(dev.id.as_str());
-                dev_chips.push(option_chip(
+                dev_chips.push(option(
                     ("aud-out-dev", idx * 100 + d_idx + 1),
                     dev.name.clone(),
                     selected,
@@ -1612,16 +1332,21 @@ fn render_audio_source_row(
                     }),
                 ));
             }
-            box_el = box_el.child(field_row("Output Device", None, None, chip_row(dev_chips)));
+            box_el = box_el.child(field_row(
+                "Output device",
+                None,
+                None,
+                option_group(dev_chips),
+            ));
         }
         AudioSourceConfig::Microphone {
             device_id,
             noise_gate_db,
             ..
         } => {
-            let mut dev_chips = vec![option_chip(
+            let mut dev_chips = vec![option(
                 ("aud-in-default", idx),
-                "System Default",
+                "System default",
                 device_id.is_none(),
                 cx.listener(move |this, _, _, cx| {
                     this.settings.set_source_device_id(idx, None);
@@ -1631,7 +1356,7 @@ fn render_audio_source_row(
             for (d_idx, dev) in app.settings.hardware.input_devices().enumerate() {
                 let id_str = dev.id.clone();
                 let selected = device_id.as_deref() == Some(dev.id.as_str());
-                dev_chips.push(option_chip(
+                dev_chips.push(option(
                     ("aud-in-dev", idx * 100 + d_idx + 1),
                     dev.name.clone(),
                     selected,
@@ -1642,7 +1367,12 @@ fn render_audio_source_row(
                     }),
                 ));
             }
-            box_el = box_el.child(field_row("Input Device", None, None, chip_row(dev_chips)));
+            box_el = box_el.child(field_row(
+                "Input device",
+                None,
+                None,
+                option_group(dev_chips),
+            ));
 
             if adv {
                 let gate_opts: &[(Option<f32>, &str)] = &[
@@ -1661,7 +1391,7 @@ fn render_audio_source_row(
                             (Some(a), Some(b)) => (a - b).abs() < 0.1,
                             _ => false,
                         };
-                        option_chip(
+                        option(
                             ("aud-gate-chip", idx * 10 + g_idx),
                             txt,
                             selected,
@@ -1673,18 +1403,18 @@ fn render_audio_source_row(
                     })
                     .collect::<Vec<_>>();
                 box_el = box_el.child(field_row(
-                    "Noise Gate",
+                    "Noise gate",
                     None,
                     app.settings
                         .field_error(&format!("audio.sources[{idx}].noise_gate_db")),
-                    chip_row(gate_chips),
+                    option_group(gate_chips),
                 ));
             }
         }
         AudioSourceConfig::AppProcessInclude { .. } => {}
     }
 
-    box_el.child(field_row("Gain", None, gain_err, chip_row(gain_chips)))
+    box_el.child(field_row("Gain", None, gain_err, option_group(gain_chips)))
 }
 
 fn render_six_track_matrix(
@@ -1696,9 +1426,9 @@ fn render_six_track_matrix(
         div()
             .flex_1()
             .min_w(px(140.0))
-            .text_xs()
-            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-            .text_color(theme::text_muted())
+            .text_size(px(13.0))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(theme::text_secondary())
             .child("Source")
             .into_any_element(),
     ];
@@ -1710,14 +1440,14 @@ fn render_six_track_matrix(
                 .flex()
                 .flex_col()
                 .items_center()
-                .text_xs()
-                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                .text_size(px(13.0))
+                .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme::text_secondary())
                 .tooltip({
                     let title = name.clone();
                     move |win, cx| Tooltip::new(title.clone()).build(win, cx)
                 })
-                .child(format!("[{}]", t_idx + 1))
+                .child((t_idx + 1).to_string())
                 .into_any_element(),
         );
     }
@@ -1730,7 +1460,7 @@ fn render_six_track_matrix(
                 div()
                     .flex_1()
                     .min_w(px(140.0))
-                    .text_xs()
+                    .text_size(px(13.0))
                     .text_color(theme::text_primary())
                     .truncate()
                     .child(SettingsEditorState::audio_source_label(src))
@@ -1760,18 +1490,13 @@ fn render_six_track_matrix(
                 .gap(px(4.0))
                 .py(px(6.0))
                 .border_t_1()
-                .border_color(theme::border_subtle())
+                .border_color(theme::line())
                 .children(cells)
         })
         .collect::<Vec<_>>();
 
-    section_card("6-Track Audio Routing Matrix")
-        .child(
-            div()
-                .text_xs()
-                .text_color(theme::text_secondary())
-                .child("Route each source to independent audio tracks 1–6."),
-        )
+    section("Track routing")
+        .child(note("Pick the tracks each source is recorded to."))
         .child(
             div()
                 .flex()
@@ -1788,35 +1513,24 @@ fn render_process_loopback_card(
     supported: bool,
     cx: &mut Context<RetraceApp>,
 ) -> impl IntoElement {
-    let mut card = section_card("Per-App Audio (WASAPI Process Loopback)");
+    let mut card = section("Per-app audio");
 
     if !supported {
-        card = card.child(
-            div()
-                .id("process-loopback-os-warning")
-                .px(px(theme::space_md()))
-                .py(px(theme::space_sm()))
-                .rounded(px(theme::radius_sm()))
-                .bg(theme::hexa(theme::STATUS_RECOVERING_BG))
-                .border_1()
-                .border_color(theme::hexa(theme::STATUS_RECOVERING_BORDER))
-                .text_xs()
-                .text_color(theme::hex(theme::STATUS_RECOVERING))
-                .tooltip(|win, cx| Tooltip::new(PROCESS_LOOPBACK_MIN_OS_TOOLTIP).build(win, cx))
-                .child(format!("⚠ {PROCESS_LOOPBACK_MIN_OS_TOOLTIP}")),
-        );
+        card = card.child(notice(
+            "process-loopback-os-warning",
+            NoticeKind::Warning,
+            PROCESS_LOOPBACK_MIN_OS_TOOLTIP.to_string(),
+        ));
     }
 
     let exclude_current = app
         .settings
         .desktop_exclude_process()
-        .map(|s| format!("Excluded: {s}"))
+        .map(|s| format!("{s} is left out."))
         .unwrap_or_else(|| "No app is excluded.".to_string());
 
-    let mut exclude_btn = Button::new("apply-desktop-exclude-btn")
-        .outline()
-        .label("Exclude")
-        .disabled(!supported)
+    let mut exclude_btn = key("apply-desktop-exclude-btn", "Exclude")
+        .off_when(!supported)
         .on_click(cx.listener(|this, _, _, cx| {
             let name = this
                 .settings_desktop_exclude_input
@@ -1832,10 +1546,8 @@ fn render_process_loopback_card(
         exclude_btn = exclude_btn.tooltip(PROCESS_LOOPBACK_MIN_OS_TOOLTIP);
     }
 
-    let mut add_btn = Button::new("add-app-loopback-btn")
-        .primary()
-        .label("+ Add App")
-        .disabled(!supported)
+    let mut add_btn = key("add-app-loopback-btn", "Add app")
+        .off_when(!supported)
         .on_click(cx.listener(|this, _, _, cx| {
             let name = this.settings_app_include_input.read(cx).value().to_string();
             match this.settings.add_app_process_include(name) {
@@ -1852,91 +1564,56 @@ fn render_process_loopback_card(
         add_btn = add_btn.tooltip(PROCESS_LOOPBACK_MIN_OS_TOOLTIP);
     }
 
-    card.child(
+    // Tooltips on disabled inputs need a wrapper that still receives the pointer.
+    let app_input = |id: &'static str, input: &Entity<InputState>| {
+        div()
+            .id(id)
+            .flex_1()
+            .min_w(px(180.0))
+            .max_w(px(300.0))
+            .when_tooltip_if(!supported, PROCESS_LOOPBACK_MIN_OS_TOOLTIP)
+            .child(Input::new(input).disabled(!supported).cleanable(supported))
+    };
+    let control_row = || div().flex().items_center().gap(px(theme::space_sm()));
+
+    card.child(field_row(
+        "Leave out one app",
+        Some("Its sound is removed from system audio."),
+        None,
         div()
             .flex()
             .flex_col()
             .gap(px(theme::space_xs()))
             .child(
-                div()
-                    .text_xs()
-                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                    .text_color(theme::text_primary())
-                    .child("Exclude from Desktop Audio (1 App Maximum)"),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(theme::text_muted())
-                    .child(exclude_current),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(theme::space_sm()))
-                    .child(
-                        div()
-                            .id("desktop-exclude-input-wrap")
-                            .flex_1()
-                            .min_w(px(180.0))
-                            .max_w(px(300.0))
-                            .when_tooltip_if(!supported, PROCESS_LOOPBACK_MIN_OS_TOOLTIP)
-                            .child(
-                                Input::new(&app.settings_desktop_exclude_input)
-                                    .disabled(!supported)
-                                    .cleanable(supported),
-                            ),
-                    )
+                control_row()
+                    .child(app_input(
+                        "desktop-exclude-input-wrap",
+                        &app.settings_desktop_exclude_input,
+                    ))
                     .child(exclude_btn)
                     .children(app.settings.desktop_exclude_process().is_some().then(|| {
-                        Button::new("clear-desktop-exclude-btn")
-                            .ghost()
-                            .label("Clear")
-                            .on_click(cx.listener(|this, _, _, cx| {
+                        text_key("clear-desktop-exclude-btn", "Clear").on_click(cx.listener(
+                            |this, _, _, cx| {
                                 let _ = this.settings.set_desktop_exclude_process(None);
                                 this.settings_inputs_need_sync = true;
                                 cx.notify();
-                            }))
+                            },
+                        ))
                     })),
-            ),
-    )
-    .child(
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(theme::space_xs()))
-            .pt(px(theme::space_sm()))
-            .border_t_1()
-            .border_color(theme::border_subtle())
-            .child(
-                div()
-                    .text_xs()
-                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                    .text_color(theme::text_primary())
-                    .child("Add a Separate App Source (e.g. Game.exe, Chat.exe)"),
             )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(theme::space_sm()))
-                    .child(
-                        div()
-                            .id("app-include-input-wrap")
-                            .flex_1()
-                            .min_w(px(180.0))
-                            .max_w(px(300.0))
-                            .when_tooltip_if(!supported, PROCESS_LOOPBACK_MIN_OS_TOOLTIP)
-                            .child(
-                                Input::new(&app.settings_app_include_input)
-                                    .disabled(!supported)
-                                    .cleanable(supported),
-                            ),
-                    )
-                    .child(add_btn),
-            ),
-    )
+            .child(note(exclude_current)),
+    ))
+    .child(field_row(
+        "Add an app",
+        Some("Records it as its own source."),
+        None,
+        control_row()
+            .child(app_input(
+                "app-include-input-wrap",
+                &app.settings_app_include_input,
+            ))
+            .child(add_btn),
+    ))
 }
 
 fn render_replay_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoElement {
@@ -1946,14 +1623,9 @@ fn render_replay_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl
     let dur_chips = [30u32, 60, 120, 300, 600]
         .into_iter()
         .map(|secs| {
-            let label = if secs >= 60 {
-                format!("{} min", secs / 60)
-            } else {
-                format!("{secs} s")
-            };
-            option_chip(
+            option(
                 ("rep-dur-chip", secs as usize),
-                label,
+                format_span(secs),
                 replay.duration_secs == secs,
                 cx.listener(move |this, _, _, cx| {
                     this.settings.draft.replay.duration_secs = secs;
@@ -1966,13 +1638,13 @@ fn render_replay_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl
         .collect::<Vec<_>>();
 
     let container_chips = [
-        (ContainerFormat::Fmp4, "fMP4 (Crash-Safe)"),
-        (ContainerFormat::Mkv, "MKV (Matroska)"),
+        (ContainerFormat::Fmp4, "MP4, crash-safe"),
+        (ContainerFormat::Mkv, "MKV"),
     ]
     .into_iter()
     .enumerate()
     .map(|(idx, (fmt, label))| {
-        option_chip(
+        option(
             ("rep-container-chip", idx),
             label,
             replay.container == fmt,
@@ -1986,17 +1658,17 @@ fn render_replay_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl
     .collect::<Vec<_>>();
 
     let mut out = div().flex().flex_col().gap(px(theme::space_lg())).child(
-        section_card("RAM Ring Buffer and Output")
+        section("Replay")
             .child(field_row(
-                "Replay Length (15–600 s)",
-                Some("Recordings are written to disk only when you save a clip."),
+                "Replay length",
+                Some("15 to 600 seconds. Written to disk only when you save a clip."),
                 app.settings.field_error("replay.duration_secs"),
                 div()
                     .flex()
                     .flex_wrap()
                     .items_center()
                     .gap(px(theme::space_sm()))
-                    .children(dur_chips)
+                    .child(option_group(dur_chips))
                     .child(
                         div()
                             .w(px(100.0))
@@ -2004,13 +1676,13 @@ fn render_replay_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl
                     ),
             ))
             .child(field_row(
-                "Clip File Format",
+                "File format",
                 None,
                 None,
-                chip_row(container_chips),
+                option_group(container_chips),
             ))
             .child(input_field_box(
-                "Output Folder",
+                "Clips folder",
                 &app.settings_output_dir_input,
                 app.settings.field_error("replay.output_dir"),
                 460.0,
@@ -2021,7 +1693,7 @@ fn render_replay_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl
         let mem_chips = [256u32, 512, 1024, 2048, 4096]
             .into_iter()
             .map(|mb| {
-                option_chip(
+                option(
                     ("rep-mem-chip", mb as usize),
                     format!("{mb} MB"),
                     replay.max_memory_mb == mb,
@@ -2036,17 +1708,17 @@ fn render_replay_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl
             .collect::<Vec<_>>();
 
         out = out.child(
-            section_card("Advanced Buffer Settings")
+            section("Advanced")
                 .child(field_row(
-                    "Maximum RAM Limit (128–8192 MB)",
-                    Some("The oldest complete GOP is removed when the limit is exceeded."),
+                    "Memory limit",
+                    Some("128 to 8192 MB. The oldest recording is dropped at the limit."),
                     app.settings.field_error("replay.max_memory_mb"),
                     div()
                         .flex()
                         .flex_wrap()
                         .items_center()
                         .gap(px(theme::space_sm()))
-                        .children(mem_chips)
+                        .child(option_group(mem_chips))
                         .child(
                             div()
                                 .w(px(110.0))
@@ -2054,15 +1726,15 @@ fn render_replay_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl
                         ),
                 ))
                 .child(input_field_box(
-                    "File Name Template ({date}, {time}, {app})",
+                    "File name ({date}, {time}, {app})",
                     &app.settings_filename_template_input,
                     app.settings.field_error("replay.filename_template"),
                     360.0,
                 ))
                 .child(
                     div()
-                        .text_xs()
-                        .text_color(theme::text_muted())
+                        .text_size(px(13.0))
+                        .text_color(theme::text_secondary())
                         .child(format!("Preview: {}", app.settings.filename_preview())),
                 ),
         );
@@ -2096,35 +1768,20 @@ fn hotkey_recorder_row(
     };
 
     let display_text = if listening {
-        "Press a key combination… (Esc to cancel)".to_string()
+        "Press the keys, or Esc to cancel".to_string()
     } else if let Some(val) = current_value.filter(|v| !v.trim().is_empty()) {
         val.to_string()
     } else {
-        "Not set — click and press a key".to_string()
+        "Not set".to_string()
     };
 
-    let (btn_bg, btn_border, btn_fg) = if listening {
-        (
-            theme::accent_brand_bg(),
-            theme::accent_brand(),
-            theme::text_primary(),
-        )
-    } else if capture_err.is_some() || validation_err.is_some() {
-        (
-            theme::hexa(theme::STATUS_ERROR_BG),
-            theme::hexa(theme::STATUS_ERROR_BORDER),
-            theme::hex(theme::STATUS_ERROR),
-        )
+    let has_error = capture_err.is_some() || validation_err.is_some();
+    let border = if listening {
+        theme::text_primary()
+    } else if has_error {
+        theme::hex(theme::ERROR_TEXT)
     } else {
-        (
-            theme::bg_window(),
-            theme::border_strong(),
-            if current_value.is_some() {
-                theme::text_primary()
-            } else {
-                theme::text_muted()
-            },
-        )
+        theme::bg_well()
     };
 
     let mut controls = div()
@@ -2138,19 +1795,23 @@ fn hotkey_recorder_row(
                 .min_w(px(230.0))
                 .px(px(theme::space_md()))
                 .py(px(8.0))
-                .rounded(px(theme::radius_sm()))
-                .bg(btn_bg)
+                .rounded(px(theme::radius()))
+                .bg(theme::bg_well())
                 .border_1()
-                .border_color(btn_border)
+                .border_color(border)
                 .text_sm()
                 .font_weight(if current_value.is_some() || listening {
-                    gpui_kit::FontWeight::SEMIBOLD
+                    FontWeight::SEMIBOLD
                 } else {
-                    gpui_kit::FontWeight::NORMAL
+                    FontWeight::NORMAL
                 })
-                .text_color(btn_fg)
+                .text_color(if current_value.is_some() || listening {
+                    theme::text_primary()
+                } else {
+                    theme::text_secondary()
+                })
                 .cursor_pointer()
-                .hover(|s| s.border_color(theme::accent_brand()))
+                .hover(|s| s.border_color(theme::text_secondary()))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     if this.active_hotkey_capture == Some(slot) {
                         this.cancel_hotkey_capture(cx);
@@ -2163,58 +1824,29 @@ fn hotkey_recorder_row(
 
     if listening {
         controls = controls.child(
-            Button::new(("hotkey-cancel", slot as usize))
-                .label("Cancel")
-                .ghost()
-                .on_click(cx.listener(|this, _, _, cx| {
+            text_key(("hotkey-cancel", slot as usize), "Cancel").on_click(cx.listener(
+                |this, _, _, cx| {
                     this.cancel_hotkey_capture(cx);
-                })),
+                },
+            )),
         );
     } else if slot.is_optional() && current_value.is_some() {
-        controls = controls.child(
-            Button::new(("hotkey-clear", slot as usize))
-                .label("Clear")
-                .ghost()
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.apply_hotkey_chord(slot, None, cx);
-                })),
-        );
+        controls = controls.child(text_key(("hotkey-clear", slot as usize), "Clear").on_click(
+            cx.listener(move |this, _, _, cx| {
+                this.apply_hotkey_chord(slot, None, cx);
+            }),
+        ));
     }
 
     if let Some(state) = avail_badge {
-        let (fg, bg, border, text) = match state {
-            HotkeyAvailabilityState::Checking => (
-                theme::text_secondary(),
-                theme::bg_elevated(),
-                theme::border_subtle(),
-                "Checking…".to_string(),
-            ),
-            HotkeyAvailabilityState::Available => (
-                theme::hex(theme::STATUS_ACTIVE),
-                theme::hexa(theme::STATUS_ACTIVE_BG),
-                theme::hexa(theme::STATUS_ACTIVE_BORDER),
-                "✓ Available".to_string(),
-            ),
-            HotkeyAvailabilityState::Conflict(reason) => (
-                theme::hex(theme::STATUS_RECOVERING),
-                theme::hexa(theme::STATUS_RECOVERING_BG),
-                theme::hexa(theme::STATUS_RECOVERING_BORDER),
-                format!("⚠ {reason}"),
-            ),
+        let (color, text) = match state {
+            HotkeyAvailabilityState::Checking => (theme::text_secondary(), "Checking".to_string()),
+            HotkeyAvailabilityState::Available => (theme::text_primary(), "Available".to_string()),
+            HotkeyAvailabilityState::Conflict(reason) => {
+                (NoticeKind::Warning.color(), reason.clone())
+            }
         };
-        controls = controls.child(
-            div()
-                .px(px(theme::space_sm() + 2.0))
-                .py(px(4.0))
-                .rounded(px(theme::RADIUS_PILL))
-                .bg(bg)
-                .border_1()
-                .border_color(border)
-                .text_xs()
-                .font_weight(gpui_kit::FontWeight::MEDIUM)
-                .text_color(fg)
-                .child(text),
-        );
+        controls = controls.child(note(text).text_color(color));
     }
 
     field_row(
@@ -2233,7 +1865,7 @@ fn render_hotkeys_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> imp
         .into_iter()
         .enumerate()
         .map(|(idx, preset)| {
-            option_chip(
+            option(
                 ("hk-preset-chip", idx),
                 preset,
                 hk.save_replay.eq_ignore_ascii_case(preset),
@@ -2248,37 +1880,28 @@ fn render_hotkeys_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> imp
         })
         .collect::<Vec<_>>();
 
-    let mut card = section_card("Global Hotkeys")
+    let mut card = section("Hotkeys")
         .child(hotkey_recorder_row(
             app,
             HotkeyCaptureSlot::SaveReplay,
-            "Save Clip",
-            "Click the box and press the key combination you want.",
+            "Save clip",
+            "Click the box, then press the keys.",
             Some(hk.save_replay.as_str()),
             cx,
         ))
         .child(field_row(
-            "Suggestions with Low Conflict Risk",
-            Some("When you select one, the background engine checks whether it is available."),
+            "Suggestions",
+            Some("Rarely used by other apps."),
             None,
-            chip_row(recommended_chips),
+            option_group(recommended_chips),
         ));
 
     if let Some(conflict) = app.state.hotkey_conflict_banner() {
-        card = card.child(
-            div()
-                .px(px(theme::space_md()))
-                .py(px(theme::space_sm()))
-                .rounded(px(theme::radius_sm()))
-                .bg(theme::hexa(theme::STATUS_RECOVERING_BG))
-                .border_1()
-                .border_color(theme::hexa(theme::STATUS_RECOVERING_BORDER))
-                .text_xs()
-                .text_color(theme::hex(theme::STATUS_RECOVERING))
-                .child(format!(
-                    "⚠ Hotkey Conflict: {conflict} — Set a different key combination above."
-                )),
-        );
+        card = card.child(notice(
+            "hotkey-section-conflict",
+            NoticeKind::Warning,
+            format!("Another app uses this hotkey. {conflict} Choose a different one above."),
+        ));
     }
 
     let mut out = div()
@@ -2289,27 +1912,27 @@ fn render_hotkeys_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> imp
 
     if adv {
         out = out.child(
-            section_card("Additional Hotkeys and Fallback Detection")
+            section("More hotkeys")
                 .child(hotkey_recorder_row(
                     app,
                     HotkeyCaptureSlot::ToggleBuffer,
-                    "Toggle Buffer (Optional)",
-                    "Click and press a key. Use Backspace, Delete, or Clear to remove it.",
+                    "Start or stop recording",
+                    "Optional. Backspace removes it.",
                     hk.toggle_buffer.as_deref(),
                     cx,
                 ))
                 .child(hotkey_recorder_row(
                     app,
                     HotkeyCaptureSlot::ToggleMicMute,
-                    "Mute/Unmute Microphone (Optional)",
-                    "Click and press a key. Use Backspace, Delete, or Clear to remove it.",
+                    "Mute microphone",
+                    "Optional. Backspace removes it.",
                     hk.toggle_mic_mute.as_deref(),
                     cx,
                 ))
                 .child(setting_switch_row(
                     "hk-raw-input",
-                    "WM_INPUT Raw Input Fallback",
-                    "Listens for raw keyboard events if a hotkey conflicts (Anti-Cheat safe).",
+                    "Raw input fallback",
+                    "Detects the hotkey even when another app has claimed it.",
                     hk.use_raw_input_fallback,
                     cx.listener(|this, checked: &bool, _, cx| {
                         this.settings.draft.hotkeys.use_raw_input_fallback = *checked;
@@ -2331,15 +1954,15 @@ fn render_notifications_section(
     let adv = app.settings.is_advanced();
 
     let corner_chips = [
-        (NotificationCorner::TopLeft, "Top Left"),
-        (NotificationCorner::TopRight, "Top Right"),
-        (NotificationCorner::BottomLeft, "Bottom Left"),
-        (NotificationCorner::BottomRight, "Bottom Right"),
+        (NotificationCorner::TopLeft, "Top left"),
+        (NotificationCorner::TopRight, "Top right"),
+        (NotificationCorner::BottomLeft, "Bottom left"),
+        (NotificationCorner::BottomRight, "Bottom right"),
     ]
     .into_iter()
     .enumerate()
     .map(|(idx, (corner, label))| {
-        option_chip(
+        option(
             ("notif-corner-chip", idx),
             label,
             notif.corner == corner,
@@ -2353,11 +1976,11 @@ fn render_notifications_section(
     .collect::<Vec<_>>();
 
     let mut out = div().flex().flex_col().gap(px(theme::space_lg())).child(
-        section_card("Visual and Sound Feedback")
+        section("When a clip is saved")
             .child(setting_switch_row(
                 "notif-overlay",
-                "Transparent Corner Notification",
-                "Click-through notification that does not take focus (WS_EX_NOACTIVATE).",
+                "Show a corner notification",
+                "Clicks pass through it, and it never takes focus.",
                 notif.overlay_enabled,
                 cx.listener(|this, checked: &bool, _, cx| {
                     this.settings.draft.notifications.overlay_enabled = *checked;
@@ -2365,16 +1988,11 @@ fn render_notifications_section(
                     cx.notify();
                 }),
             ))
-            .child(field_row(
-                "Screen Corner",
-                None,
-                None,
-                chip_row(corner_chips),
-            ))
+            .child(field_row("Corner", None, None, option_group(corner_chips)))
             .child(setting_switch_row(
                 "notif-chime",
-                "Save Sound",
-                "Plays a short, soft tone when a clip is saved.",
+                "Play a sound",
+                "A short, soft tone.",
                 notif.chime_enabled,
                 cx.listener(|this, checked: &bool, _, cx| {
                     this.settings.draft.notifications.chime_enabled = *checked;
@@ -2389,7 +2007,7 @@ fn render_notifications_section(
             .into_iter()
             .enumerate()
             .map(|(idx, vol)| {
-                option_chip(
+                option(
                     ("notif-vol-chip", idx),
                     format!("{}%", (vol * 100.0).round() as u32),
                     (notif.chime_volume - vol).abs() < 0.05,
@@ -2403,23 +2021,23 @@ fn render_notifications_section(
             .collect::<Vec<_>>();
 
         out = out.child(
-            section_card("Advanced Notification Settings")
+            section("Advanced")
                 .child(input_field_box(
-                    "Display Duration (500–10000 ms)",
+                    "Duration (500 to 10000 ms)",
                     &app.settings_notif_duration_input,
                     app.settings.field_error("notifications.duration_ms"),
                     200.0,
                 ))
                 .child(field_row(
-                    "Save Sound Volume",
+                    "Sound volume",
                     None,
                     app.settings.field_error("notifications.chime_volume"),
-                    chip_row(vol_chips),
+                    option_group(vol_chips),
                 ))
                 .child(setting_switch_row(
                     "notif-toast-fallback",
-                    "Windows Toast Fallback",
-                    "Sends an additional system notification in exclusive fullscreen games.",
+                    "Windows notification in fullscreen",
+                    "Used when a game runs in exclusive fullscreen.",
                     notif.windows_toast_fallback,
                     cx.listener(|this, checked: &bool, _, cx| {
                         this.settings.draft.notifications.windows_toast_fallback = *checked;
@@ -2440,51 +2058,42 @@ fn render_sticky_bottom_bar(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> i
     let can_revert = app.settings.dirty && !app.settings.save_in_flight;
     let err_count = app.settings.validation_errors.len();
 
-    let status_el = if !connected {
-        div()
-            .text_xs()
-            .text_color(theme::hex(theme::STATUS_RECOVERING))
-            .child("⚠ Engine not connected — changes cannot be saved.")
+    let (status_color, status_text) = if !connected {
+        (
+            NoticeKind::Warning.color(),
+            "The engine is not connected, so changes cannot be saved.".to_string(),
+        )
     } else if !config_loaded {
-        div()
-            .text_xs()
-            .text_color(theme::hex(theme::STATUS_RECOVERING))
-            .child("Loading settings from the engine…")
+        (
+            theme::text_secondary(),
+            "Loading settings from the engine".to_string(),
+        )
     } else if err_count > 0 {
-        div()
-            .text_xs()
-            .font_weight(gpui_kit::FontWeight::MEDIUM)
-            .text_color(theme::hex(theme::STATUS_ERROR))
-            .child(format!(
-                "⚠ Validation errors: {err_count}. Fix them before saving."
-            ))
+        let text = match err_count {
+            1 => "Fix 1 setting before saving.".to_string(),
+            n => format!("Fix {n} settings before saving."),
+        };
+        (NoticeKind::Error.color(), text)
     } else if let Some((is_err, ref msg)) = app.settings.status_notice {
-        div()
-            .text_xs()
-            .font_weight(gpui_kit::FontWeight::MEDIUM)
-            .text_color(if is_err {
-                theme::hex(theme::STATUS_ERROR)
-            } else {
-                theme::hex(theme::STATUS_ACTIVE)
-            })
-            .child(msg.clone())
+        let kind = if is_err {
+            NoticeKind::Error
+        } else {
+            NoticeKind::Info
+        };
+        (kind.color(), msg.clone())
     } else if app.settings.dirty {
-        div()
-            .text_xs()
-            .font_weight(gpui_kit::FontWeight::MEDIUM)
-            .text_color(theme::hex(theme::STATUS_RECOVERING))
-            .child("● You have unsaved changes")
+        (
+            theme::text_primary(),
+            "You have unsaved changes.".to_string(),
+        )
     } else {
-        div()
-            .text_xs()
-            .text_color(theme::text_muted())
-            .child("All settings are up to date.")
+        (theme::text_secondary(), "All changes saved.".to_string())
     };
 
     let apply_label = if app.settings.save_in_flight {
-        "Saving…"
+        "Saving"
     } else {
-        "Save & Apply"
+        "Save changes"
     };
 
     div()
@@ -2496,10 +2105,15 @@ fn render_sticky_bottom_bar(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> i
         .w_full()
         .px(px(theme::space_xl()))
         .py(px(theme::space_md()))
-        .bg(theme::bg_nav())
-        .border_t_1()
-        .border_color(theme::border_subtle())
-        .child(div().flex_1().min_w_0().child(status_el))
+        .bg(theme::bg_panel())
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_sm()
+                .text_color(status_color)
+                .child(status_text),
+        )
         .child(
             div()
                 .flex()
@@ -2507,19 +2121,15 @@ fn render_sticky_bottom_bar(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> i
                 .gap(px(theme::space_sm()))
                 .flex_shrink_0()
                 .child(
-                    Button::new("settings-revert-btn")
-                        .outline()
-                        .label("Revert Changes")
+                    text_key("settings-revert-btn", "Revert")
                         .disabled(!can_revert)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.revert_settings(cx);
                         })),
                 )
                 .child(
-                    Button::new("settings-apply-btn")
-                        .primary()
-                        .label(apply_label)
-                        .disabled(!can_apply)
+                    main_key("settings-apply-btn", apply_label)
+                        .off_when(!can_apply)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.apply_settings(cx);
                         })),
@@ -2527,71 +2137,46 @@ fn render_sticky_bottom_bar(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> i
         )
 }
 
-fn section_card(title: &'static str) -> gpui_kit::Div {
+/// A titled group of settings rows.
+fn section(title: &'static str) -> gpui_kit::Div {
     div()
         .flex()
         .flex_col()
-        .gap(px(theme::space_md()))
         .w_full()
-        .p(px(theme::space_lg()))
-        .rounded(px(theme::radius_lg()))
-        .bg(theme::bg_card())
-        .border_1()
-        .border_color(theme::border_subtle())
-        .child(
-            div()
-                .text_sm()
-                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                .text_color(theme::text_primary())
-                .child(title),
-        )
+        .pt(px(theme::space_lg()))
+        .child(group_title(title).pb(px(theme::space_md())))
 }
 
-fn subpanel_box(title: &'static str) -> gpui_kit::Div {
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(theme::space_md()))
-        .w_full()
-        .p(px(theme::space_md()))
-        .rounded(px(theme::radius_md()))
-        .bg(theme::bg_window())
-        .border_1()
-        .border_color(theme::border_subtle())
-        .child(
-            div()
-                .text_xs()
-                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                .text_color(theme::text_secondary())
-                .child(title),
-        )
-}
-
+/// Label, description, and error on the left, control on the right.
 fn field_row(
     label: &'static str,
     hint: Option<&'static str>,
     error: Option<&str>,
     control: impl IntoElement,
-) -> impl IntoElement {
+) -> gpui_kit::Div {
     div()
         .flex()
-        .flex_col()
-        .gap(px(6.0))
+        .items_start()
+        .gap(px(theme::space_xl()))
+        .w_full()
+        .py(px(theme::space_md()))
+        .border_t_1()
+        .border_color(theme::line())
         .child(
             div()
-                .text_xs()
-                .font_weight(gpui_kit::FontWeight::MEDIUM)
-                .text_color(theme::text_primary())
-                .child(label),
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .w(px(LABEL_WIDTH_PX))
+                .flex_shrink_0()
+                .pt(px(7.0))
+                .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(label))
+                .children(hint.map(note))
+                .children(
+                    error.map(|e| note(e.to_string()).text_color(theme::hex(theme::ERROR_TEXT))),
+                ),
         )
-        .child(control)
-        .children(hint.map(|h| div().text_xs().text_color(theme::text_muted()).child(h)))
-        .children(error.map(|e| {
-            div()
-                .text_xs()
-                .text_color(theme::hex(theme::STATUS_ERROR))
-                .child(format!("⚠ {e}"))
-        }))
+        .child(div().flex_1().min_w_0().child(control))
 }
 
 fn input_field_box(
@@ -2600,26 +2185,15 @@ fn input_field_box(
     error: Option<&str>,
     max_width_px: f32,
 ) -> impl IntoElement {
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(4.0))
-        .w_full()
-        .max_w(px(max_width_px))
-        .child(
-            div()
-                .text_xs()
-                .font_weight(gpui_kit::FontWeight::MEDIUM)
-                .text_color(theme::text_primary())
-                .child(label),
-        )
-        .child(Input::new(input))
-        .children(error.map(|e| {
-            div()
-                .text_xs()
-                .text_color(theme::hex(theme::STATUS_ERROR))
-                .child(format!("⚠ {e}"))
-        }))
+    field_row(
+        label,
+        None,
+        error,
+        div()
+            .w_full()
+            .max_w(px(max_width_px))
+            .child(Input::new(input)),
+    )
 }
 
 fn setting_switch_row(
@@ -2633,8 +2207,10 @@ fn setting_switch_row(
         .flex()
         .items_center()
         .justify_between()
-        .gap(px(theme::space_md()))
-        .py(px(4.0))
+        .gap(px(theme::space_xl()))
+        .py(px(theme::space_md()))
+        .border_t_1()
+        .border_color(theme::line())
         .child(
             div()
                 .flex()
@@ -2642,106 +2218,10 @@ fn setting_switch_row(
                 .gap(px(2.0))
                 .flex_1()
                 .min_w_0()
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                        .text_color(theme::text_primary())
-                        .child(title),
-                )
-                .child(div().text_xs().text_color(theme::text_muted()).child(desc)),
+                .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(title))
+                .child(note(desc)),
         )
         .child(Switch::new(id).checked(checked).on_click(on_click))
-}
-
-fn option_chip(
-    id: impl Into<gpui_kit::ElementId>,
-    label: impl Into<gpui_kit::SharedString>,
-    selected: bool,
-    on_click: impl Fn(&gpui_kit::ClickEvent, &mut gpui_kit::Window, &mut gpui_kit::App) + 'static,
-) -> AnyElement {
-    let (bg, border, fg) = if selected {
-        (
-            theme::accent_brand_bg(),
-            theme::accent_brand_border(),
-            theme::text_primary(),
-        )
-    } else {
-        (
-            theme::bg_elevated(),
-            theme::border_subtle(),
-            theme::text_secondary(),
-        )
-    };
-
-    div()
-        .id(id)
-        .px(px(theme::space_md()))
-        .py(px(6.0))
-        .rounded(px(theme::radius_sm()))
-        .bg(bg)
-        .border_1()
-        .border_color(border)
-        .text_xs()
-        .font_weight(if selected {
-            gpui_kit::FontWeight::SEMIBOLD
-        } else {
-            gpui_kit::FontWeight::MEDIUM
-        })
-        .text_color(fg)
-        .cursor_pointer()
-        .hover(|s| s.border_color(theme::border_strong()))
-        .on_click(on_click)
-        .child(label.into())
-        .into_any_element()
-}
-
-fn disabled_option_chip(
-    id: impl Into<gpui_kit::ElementId>,
-    label: impl Into<gpui_kit::SharedString>,
-    selected: bool,
-) -> AnyElement {
-    let border = if selected {
-        theme::accent_brand_border()
-    } else {
-        theme::border_subtle()
-    };
-
-    div()
-        .id(id)
-        .px(px(theme::space_md()))
-        .py(px(6.0))
-        .rounded(px(theme::radius_sm()))
-        .bg(theme::bg_elevated())
-        .border_1()
-        .border_color(border)
-        .text_xs()
-        .font_weight(gpui_kit::FontWeight::MEDIUM)
-        .text_color(theme::text_muted())
-        .child(label.into())
-        .into_any_element()
-}
-
-fn chip_row(chips: Vec<impl IntoElement>) -> impl IntoElement {
-    div()
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .gap(px(theme::space_sm()))
-        .children(chips)
-}
-
-fn badge_pill(label: &'static str, fg: Rgba, bg: Rgba, border: Rgba) -> impl IntoElement {
-    div()
-        .px(px(theme::space_sm()))
-        .py(px(3.0))
-        .rounded(px(theme::RADIUS_PILL))
-        .bg(bg)
-        .border_1()
-        .border_color(border)
-        .text_xs()
-        .text_color(fg)
-        .child(label)
 }
 
 trait OptionalTooltipExt: StatefulInteractiveElement + Sized {

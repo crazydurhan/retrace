@@ -1,6 +1,7 @@
 //! Background replay orchestrator, global hotkey service, anti-cheat-safe toast pill overlay,
 //! WASAPI chime player, and system tray daemon for Retrace.
 
+mod brand;
 pub mod chime;
 pub mod filename;
 pub mod hotkey;

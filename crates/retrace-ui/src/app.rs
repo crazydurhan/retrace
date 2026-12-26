@@ -1,17 +1,19 @@
 //! Root GPUI application view (`RetraceApp`), top navigation bar, gallery/player orchestration,
 //! and IPC polling loop.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::{
-    AppContext, Context, Entity, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent,
-    ParentElement, Render, RenderImage, StatefulInteractiveElement, Styled, Subscription, Task,
-    Window, div, px,
+    AppContext, Bounds, Context, Entity, FocusHandle, InteractiveElement, IntoElement,
+    KeyDownEvent, ParentElement, Pixels, Render, RenderImage, StatefulInteractiveElement, Styled,
+    Subscription, Task, Window, div, px,
 };
 use retrace_gallery::ClipRecord;
 use retrace_ipc::{IpcRequest, IpcResponse};
@@ -34,6 +36,7 @@ use retrace_ui::theme;
 use crate::views::clips::render_clips;
 use crate::views::dashboard::render_dashboard;
 use crate::views::settings::render_settings;
+use crate::views::widgets::mark;
 
 /// Interval used to drain incoming IPC messages onto the GPUI loop.
 const IPC_POLL_INTERVAL: Duration = Duration::from_millis(30);
@@ -43,6 +46,17 @@ const PLAYER_POLL_ACTIVE: Duration = Duration::from_millis(16);
 
 /// Relaxed idle poll cadence when paused or on another tab to keep CPU usage near zero.
 const PLAYER_POLL_IDLE: Duration = Duration::from_millis(120);
+
+/// Part of the clip timeline being dragged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TimelineDrag {
+    /// Left edge of the kept range.
+    Start,
+    /// Right edge of the kept range.
+    End,
+    /// Playback position.
+    Playhead,
+}
 
 /// Root GPUI view hosting the navigation chrome, background IPC bridge, clip gallery/player,
 /// and active tab view.
@@ -74,12 +88,11 @@ pub struct RetraceApp {
     pub(crate) trim_in_flight: bool,
     pub(crate) delete_confirm_id: Option<i64>,
     pub(crate) clips_search_input: Entity<InputState>,
-    pub(crate) scrub_slider: Entity<SliderState>,
     pub(crate) volume_slider: Entity<SliderState>,
     pub(crate) scrub_preview_ms: Option<u64>,
-    scrub_dragging: bool,
-    last_slider_duration_ms: Option<u64>,
-    last_slider_pos_ms: Option<u64>,
+    pub(crate) timeline_drag: Option<TimelineDrag>,
+    /// Window bounds of the clip timeline, recorded on every layout for hit testing.
+    pub(crate) timeline_bounds: Rc<Cell<Bounds<Pixels>>>,
     clips_synced_once: bool,
     /// When set, the next gallery reload automatically selects and loads this clip ID.
     pending_select_clip_id: Option<i64>,
@@ -123,14 +136,7 @@ impl RetraceApp {
         };
 
         let clips_search_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Search clips or games..."));
-        let scrub_slider = cx.new(|_| {
-            SliderState::new()
-                .min(0.0)
-                .max(1.0)
-                .step(100.0)
-                .default_value(0.0)
-        });
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search clips"));
         let volume_slider = cx.new(|_| {
             SliderState::new()
                 .min(0.0)
@@ -148,27 +154,6 @@ impl RetraceApp {
                         this.clips_filter.set_search_query(query);
                         this.refresh_gallery(false, cx);
                     }
-                }
-            },
-        );
-
-        let scrub_sub = cx.subscribe_in(
-            &scrub_slider,
-            window,
-            |this, _, event: &SliderEvent, _, cx| match event {
-                SliderEvent::Change(val) => {
-                    this.scrub_dragging = true;
-                    this.scrub_preview_ms = Some(val.end().max(0.0).round() as u64);
-                    cx.notify();
-                }
-                SliderEvent::Release(val) => {
-                    let target_ms = val.end().max(0.0).round() as u64;
-                    this.scrub_dragging = false;
-                    this.scrub_preview_ms = None;
-                    this.last_slider_pos_ms = Some(target_ms);
-                    this.player.seek_ms(target_ms);
-                    this.player_snapshot = this.player.snapshot();
-                    cx.notify();
                 }
             },
         );
@@ -208,7 +193,7 @@ impl RetraceApp {
             cx.new(|cx| InputState::new(window, cx).placeholder("e.g. Music.exe"));
         let hotkey_focus_handle = cx.focus_handle();
 
-        let mut subscriptions = vec![search_sub, scrub_sub, vol_sub];
+        let mut subscriptions = vec![search_sub, vol_sub];
         subscriptions.push(subscribe_setting_change(
             cx,
             &settings_output_dir_input,
@@ -288,12 +273,10 @@ impl RetraceApp {
             trim_in_flight: false,
             delete_confirm_id: None,
             clips_search_input,
-            scrub_slider,
             volume_slider,
             scrub_preview_ms: None,
-            scrub_dragging: false,
-            last_slider_duration_ms: None,
-            last_slider_pos_ms: None,
+            timeline_drag: None,
+            timeline_bounds: Rc::default(),
             clips_synced_once: false,
             pending_select_clip_id: None,
             settings,
@@ -455,27 +438,67 @@ impl RetraceApp {
         self._player_poller = Some(task);
     }
 
-    fn sync_scrub_slider(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let duration_ms = self
-            .player_snapshot
+    /// Length of the selected clip, preferring what the decoder reports.
+    pub(crate) fn clip_duration_ms(&self) -> u64 {
+        self.player_snapshot
             .duration_ms
-            .max(self.selected_clip.as_ref().map_or(0, |c| c.duration_ms));
-        if self.last_slider_duration_ms != Some(duration_ms) {
-            self.last_slider_duration_ms = Some(duration_ms);
-            let max_val = duration_ms.max(1) as f32;
-            self.scrub_slider.update(cx, |s, cx| {
-                s.set_max(max_val, window, cx);
-            });
+            .max(self.selected_clip.as_ref().map_or(0, |c| c.duration_ms))
+    }
+
+    /// Starts dragging the trim edge under the pointer, or the playhead elsewhere.
+    pub(crate) fn begin_timeline_drag(&mut self, x: Pixels, cx: &mut Context<Self>) {
+        const GRAB_PX: f32 = 18.0;
+        let bounds = self.timeline_bounds.get();
+        let width = f32::from(bounds.size.width);
+        let duration_ms = self.clip_duration_ms();
+        let Some(trim) = self
+            .trim_state
+            .as_ref()
+            .filter(|_| width > 0.0 && duration_ms > 0)
+        else {
+            return;
+        };
+        let offset = f32::from(x - bounds.origin.x);
+        // Handles sit inside the kept range, so each is grabbed from its inner side.
+        let from_start = offset - trim.start_ratio() * width;
+        let from_end = trim.end_ratio() * width - offset;
+        self.timeline_drag = Some(if (-4.0..=GRAB_PX).contains(&from_start) {
+            TimelineDrag::Start
+        } else if (-4.0..=GRAB_PX).contains(&from_end) {
+            TimelineDrag::End
+        } else {
+            TimelineDrag::Playhead
+        });
+        self.update_timeline_drag(x, cx);
+    }
+
+    /// Moves whatever [`Self::begin_timeline_drag`] picked up to the pointer.
+    pub(crate) fn update_timeline_drag(&mut self, x: Pixels, cx: &mut Context<Self>) {
+        let Some(drag) = self.timeline_drag else {
+            return;
+        };
+        let bounds = self.timeline_bounds.get();
+        let ratio = f32::from(x - bounds.origin.x) / f32::from(bounds.size.width).max(1.0);
+        let ms = (f64::from(ratio.clamp(0.0, 1.0)) * self.clip_duration_ms() as f64).round() as u64;
+        match (drag, self.trim_state.as_mut()) {
+            (TimelineDrag::Start, Some(trim)) => trim.set_start_ms(ms),
+            (TimelineDrag::End, Some(trim)) => trim.set_end_ms(ms),
+            // Seeking decodes, so only preview the position until the pointer is released.
+            _ => self.scrub_preview_ms = Some(ms),
         }
-        if !self.scrub_dragging {
-            let pos_ms = self.player_snapshot.position_ms.min(duration_ms);
-            if self.last_slider_pos_ms != Some(pos_ms) {
-                self.last_slider_pos_ms = Some(pos_ms);
-                self.scrub_slider.update(cx, |s, cx| {
-                    s.set_value(pos_ms as f32, window, cx);
-                });
-            }
+        cx.notify();
+    }
+
+    /// Finishes a timeline drag, seeking if the playhead was moved.
+    pub(crate) fn end_timeline_drag(&mut self, cx: &mut Context<Self>) {
+        if self.timeline_drag.take().is_none() {
+            return;
         }
+        if let Some(target_ms) = self.scrub_preview_ms.take() {
+            self.player.seek_ms(target_ms);
+            self.player_snapshot = self.player.snapshot();
+        }
+        cx.notify();
     }
 
     fn handle_ipc_incoming(&mut self, msg: IpcIncoming) {
@@ -714,7 +737,7 @@ impl RetraceApp {
     pub(crate) fn select_gallery_clip(&mut self, clip: ClipRecord, cx: &mut Context<Self>) {
         self.state.selected_clip_id = Some(clip.id);
         self.delete_confirm_id = None;
-        self.scrub_dragging = false;
+        self.timeline_drag = None;
         self.scrub_preview_ms = None;
         let same_path = self
             .selected_clip
@@ -734,8 +757,6 @@ impl RetraceApp {
             {
                 self.pending_drop_images.push(old);
             }
-            self.last_slider_duration_ms = None;
-            self.last_slider_pos_ms = None;
             self.player.load(path);
             self.player_snapshot = self.player.snapshot();
         }
@@ -827,7 +848,7 @@ impl RetraceApp {
                         app.clips_status_banner = Some((
                             false,
                             format!(
-                                "✓ Trimmed: {} • {} • {}",
+                                "Trimmed clip saved: {}, {}, {}",
                                 new_record.file_name,
                                 format_duration_ms(trim_result.duration_ms),
                                 format_bytes(trim_result.size_bytes)
@@ -855,10 +876,7 @@ impl RetraceApp {
             Ok(()) => {
                 self.clips_status_banner = Some((
                     false,
-                    format!(
-                        "✓ Copied '{}' to the clipboard (press Ctrl+V to share it).",
-                        clip.file_name
-                    ),
+                    format!("Copied {}. Paste it anywhere with Ctrl+V.", clip.file_name),
                 ));
             }
             Err(err) => {
@@ -891,10 +909,8 @@ impl RetraceApp {
         {
             self.pending_drop_images.push(old);
         }
-        self.scrub_dragging = false;
+        self.timeline_drag = None;
         self.scrub_preview_ms = None;
-        self.last_slider_duration_ms = None;
-        self.last_slider_pos_ms = None;
         self.selected_clip = None;
         self.trim_state = None;
 
@@ -921,8 +937,7 @@ impl RetraceApp {
                 app.player_snapshot = app.player.snapshot();
                 match res {
                     Ok(()) => {
-                        app.clips_status_banner =
-                            Some((false, format!("✓ Deleted '{clip_name}'.")));
+                        app.clips_status_banner = Some((false, format!("Deleted {clip_name}.")));
                         app.refresh_gallery(false, cx);
                         app.refresh_recent_clips(cx);
                     }
@@ -1021,7 +1036,7 @@ impl RetraceApp {
         self.hotkey_capture_error = None;
         self.hotkey_availability.clear();
         self.settings_inputs_need_sync = true;
-        theme::apply_ui_config(&self.settings.draft.ui);
+        theme::apply_ui_config(&self.settings.draft.ui, cx);
         cx.notify();
     }
 
@@ -1241,48 +1256,38 @@ impl RetraceApp {
     }
 
     fn render_top_nav(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let conn_color = match self.state.connection_status {
-            ConnectionStatus::Connected => theme::hex(theme::STATUS_ACTIVE),
-            ConnectionStatus::Connecting => theme::hex(theme::STATUS_RECOVERING),
-            ConnectionStatus::Disconnected => theme::hex(theme::STATUS_STOPPED),
-            ConnectionStatus::Error(_) => theme::hex(theme::STATUS_ERROR),
-        };
-
         let tabs = [AppTab::Dashboard, AppTab::Clips, AppTab::Settings]
             .into_iter()
             .map(|tab| {
                 let active = self.state.active_tab == tab;
-                let (bg, border, fg) = if active {
-                    (
-                        theme::accent_brand_bg(),
-                        theme::accent_brand_border(),
-                        theme::text_primary(),
-                    )
-                } else {
-                    (theme::bg_nav(), theme::bg_nav(), theme::text_secondary())
-                };
-
                 div()
                     .id(("nav-tab", tab as usize))
-                    .px(px(theme::space_lg()))
-                    .py(px(7.0))
-                    .rounded(px(theme::radius_sm()))
-                    .bg(bg)
-                    .border_1()
-                    .border_color(border)
+                    .flex()
+                    .items_center()
+                    .h_full()
+                    .px(px(16.0))
                     .text_sm()
                     .font_weight(if active {
                         gpui_kit::FontWeight::SEMIBOLD
                     } else {
-                        gpui_kit::FontWeight::MEDIUM
+                        gpui_kit::FontWeight::NORMAL
                     })
-                    .text_color(fg)
+                    .text_color(if active {
+                        theme::text_primary()
+                    } else {
+                        theme::text_secondary()
+                    })
+                    .bg(if active {
+                        theme::bg_window()
+                    } else {
+                        theme::bg_panel()
+                    })
                     .cursor_pointer()
                     .hover(|s| {
                         if active {
                             s
                         } else {
-                            s.bg(theme::bg_elevated()).text_color(theme::text_primary())
+                            s.text_color(theme::text_primary())
                         }
                     })
                     .on_click(cx.listener(move |this, _, _, cx| match tab {
@@ -1306,89 +1311,56 @@ impl RetraceApp {
             })
             .collect::<Vec<_>>();
 
+        let status = &self.state.connection_status;
+        let status_color = if matches!(status, ConnectionStatus::Error(_)) {
+            theme::hex(theme::ERROR_TEXT)
+        } else {
+            theme::text_secondary()
+        };
+
         div()
             .flex()
+            .flex_shrink_0()
             .items_center()
-            .justify_between()
             .w_full()
-            .h(px(56.0))
+            .h(px(52.0))
             .px(px(theme::space_xl()))
-            .bg(theme::bg_nav())
-            .border_b_1()
-            .border_color(theme::border_subtle())
+            .bg(theme::bg_panel())
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(theme::space_sm() + 2.0))
+                    .gap(px(10.0))
+                    .mr(px(28.0))
+                    .child(mark(24.0))
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .w(px(28.0))
-                            .h(px(28.0))
-                            .rounded(px(theme::radius_sm()))
-                            .bg(theme::accent_brand())
-                            .text_sm()
-                            .font_weight(gpui_kit::FontWeight::BOLD)
-                            .text_color(theme::text_primary())
-                            .child("R"),
-                    )
-                    .child(
-                        div()
+                            .font_family(theme::FONT_HEADING)
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                             .text_base()
-                            .font_weight(gpui_kit::FontWeight::BOLD)
-                            .text_color(theme::text_primary())
                             .child("Retrace"),
                     ),
             )
+            .children(tabs)
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap(px(theme::space_sm()))
-                    .children(tabs),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .px(px(theme::space_md()))
-                    .py(px(5.0))
-                    .rounded(px(theme::RADIUS_PILL))
-                    .bg(theme::bg_card())
-                    .border_1()
-                    .border_color(theme::border_subtle())
-                    .child(
-                        div()
-                            .w(px(8.0))
-                            .h(px(8.0))
-                            .rounded(px(theme::RADIUS_PILL))
-                            .bg(conn_color),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme::text_secondary())
-                            .child(self.state.connection_status.label().to_string()),
-                    ),
+                    .ml_auto()
+                    .text_size(px(13.0))
+                    .text_color(status_color)
+                    .child(status.label().to_string()),
             )
     }
 }
 
 impl Render for RetraceApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        theme::apply_ui_config(&self.settings.draft.ui);
+        theme::apply_ui_config(&self.settings.draft.ui, cx);
 
         for stale in self.pending_drop_images.drain(..) {
             let _ = window.drop_image(stale);
         }
-        match self.state.active_tab {
-            AppTab::Clips => self.sync_scrub_slider(window, cx),
-            AppTab::Settings => self.sync_settings_inputs(window, cx),
-            AppTab::Dashboard => {}
+        if self.state.active_tab == AppTab::Settings {
+            self.sync_settings_inputs(window, cx);
         }
 
         let content = match self.state.active_tab {
@@ -1407,6 +1379,8 @@ impl Render for RetraceApp {
             .flex_col()
             .size_full()
             .bg(theme::bg_window())
+            .font_family(theme::FONT_BODY)
+            .font_features(theme::tabular_digits())
             .text_color(theme::text_primary())
             .child(self.render_top_nav(cx))
             .child(

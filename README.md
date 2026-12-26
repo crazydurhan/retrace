@@ -1,61 +1,54 @@
 <p align="center">
-  <img src="docs/assets/banner.jpg" alt="Retrace" width="100%" />
+  <img src="docs/assets/banner.png" alt="Retrace, instant replay for Windows" width="100%" />
 </p>
-
-<h3 align="center">
-  Fast, lightweight instant replay for Windows 10 and 11.
-</h3>
 
 <p align="center">
-  <a href="https://github.com/crazydurhan/retrace/releases/latest"><img src="https://img.shields.io/badge/Download-Windows%20x64-5865f2?style=for-the-badge" alt="Download the latest release" /></a>
-  <a href="https://github.com/crazydurhan/retrace/releases/latest"><img src="https://img.shields.io/github/v/release/crazydurhan/retrace?style=for-the-badge&label=Release&color=23a55a" alt="Latest release" /></a>
-  <a href="https://github.com/crazydurhan/retrace/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/crazydurhan/retrace/ci.yml?branch=main&style=for-the-badge&label=CI" alt="CI status" /></a>
+  <a href="https://github.com/crazydurhan/retrace/releases/latest"><img src="https://img.shields.io/github/v/release/crazydurhan/retrace?style=flat-square&label=download&labelColor=1f2625&color=f2c230" alt="Download the latest release" /></a>
+  <a href="https://github.com/crazydurhan/retrace/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/crazydurhan/retrace/ci.yml?branch=main&style=flat-square&label=build&labelColor=1f2625" alt="Build status" /></a>
 </p>
-
----
 
 **Retrace** keeps the last moments of your screen and audio in memory and saves them as a clip when you press a hotkey. It is written in **Rust**, with a GPU-accelerated interface built on **GPUI**.
 
+<p align="center">
+  <img src="docs/assets/dashboard.png" alt="Dashboard with the memory strip, the save button, and recent clips" width="100%" />
+</p>
+
+The yellow strip is the recording held in memory, with the present at the right edge. Choose how far back it reaches, then save it with one key.
+
 ## Features
 
-- **Records everywhere:** Captures your chosen monitor continuously, whether you are in a game, a browser, or on the desktop.
-- **No idle disk writes:** Video and audio stay in a RAM buffer. Nothing is recorded to disk until you save a clip.
-- **Hardware encoding on all major graphics cards:** H.264, HEVC, and AV1, depending on what your graphics card supports.
-- **Hybrid graphics support:** Works on laptops that combine integrated and dedicated graphics.
-- **Automatic HDR to SDR conversion:** Clips recorded from an HDR display keep natural colors.
-- **Flexible audio:** Record system audio and microphone on a single track, or use up to six tracks with per-app routing and exclusion.
-- **Built-in gallery, player, and trimmer:** Browse clips, toggle audio tracks, trim without re-encoding the video, and copy clips to the clipboard.
-- **Lightweight in the background:** Closing the window exits the interface completely while a separate engine keeps recording from the system tray.
-- **No game injection:** Uses Windows capture APIs and does not inject code into games or hook their memory.
-- **Customizable:** Set your own hotkeys with conflict detection, and adjust the theme, accent color, density, and layout.
+**Recording**
 
-## Preview
+- Captures the monitor you choose, in a game, a browser, or on the desktop.
+- Keeps video and audio in memory. Nothing is written to disk until you save a clip.
+- Encodes on the graphics card in H.264, HEVC, or AV1, depending on what the card supports.
+- Works on laptops that combine integrated and dedicated graphics.
+- Converts HDR to SDR, so clips from an HDR monitor keep natural colors.
+- Records system audio and microphone to one track, or up to six tracks with per-app routing.
 
-<sub>*Illustrative previews. Details may differ from the current release. Releases up to v0.1.1 have a Turkish interface; later releases are in English.*</sub>
+**Clips**
 
-### Dashboard
+- Search, play, and trim clips in the app. Trimming does not re-encode the video.
+- Choose which audio tracks to export, combined or separate.
+- Copy a clip and paste it into a chat.
 
-Check the buffer status, change the replay length, and open recent clips.
+**Background use**
 
-<p align="center">
-  <img src="docs/assets/dashboard.jpg" alt="Retrace dashboard" width="100%" />
-</p>
+- Closing the window ends the interface. A separate engine keeps recording from the system tray.
+- Uses Windows capture APIs. It does not inject code into games or hook their memory.
+- Checks your hotkeys for conflicts with other apps.
 
-### Clips and trimmer
-
-Search and play your clips, then trim them with audio tracks combined for sharing or kept separate.
+## Screenshots
 
 <p align="center">
-  <img src="docs/assets/clips.jpg" alt="Retrace clip gallery and trimmer" width="100%" />
+  <img src="docs/assets/clips.png" alt="Clips page with a trimmed range on the timeline" width="100%" />
 </p>
-
-### Settings
-
-Use **Simple** mode for everyday recording or **Advanced** mode for full control over encoding, audio, and buffering.
 
 <p align="center">
-  <img src="docs/assets/settings.jpg" alt="Retrace encoder settings" width="100%" />
+  <img src="docs/assets/settings.png" alt="Encoder settings in Simple mode" width="100%" />
 </p>
+
+<sub>Screenshots show the development version with sample data and generated test clips. Released versions may look different.</sub>
 
 ## Installation
 
@@ -91,7 +84,8 @@ To build the installer, install Inno Setup 6 and run `installer/bundle-windows.p
 
 - [Architecture](docs/ARCHITECTURE.md)
 - [Roadmap](docs/ROADMAP.md)
+- [Design](docs/DESIGN.md)
 
 ## License
 
-Retrace is licensed under MIT or Apache-2.0, at your option. It dynamically links to FFmpeg libraries licensed under [LGPL-2.1 or later](installer/LICENSES/FFMPEG-LGPL-2.1.txt).
+Retrace is licensed under MIT or Apache-2.0, at your option. It dynamically links to FFmpeg libraries licensed under [LGPL-2.1 or later](installer/LICENSES/FFMPEG-LGPL-2.1.txt). The interface uses the Archivo typeface under the [SIL Open Font License](crates/retrace-ui/assets/fonts/OFL.txt).

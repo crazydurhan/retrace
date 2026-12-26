@@ -7,36 +7,37 @@
 
 use retrace_config::NotificationCorner;
 
-/// Visual accent palette for the corner toast pill status dot.
+use crate::brand;
+
+/// Status color shown at the end of the mark on the corner notification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PillAccent {
-    /// Emerald green dot used for successful clip saves.
+    /// Signal yellow, used for saved clips.
     Success,
-    /// Amber dot used for hotkey conflicts or encoder fallbacks.
+    /// Orange, used for hotkey conflicts or encoder fallbacks.
     Warning,
-    /// Crimson red dot used for save/runtime errors.
+    /// Red, used for save/runtime errors.
     Error,
 }
 
 impl PillAccent {
-    /// Returns the RGB color tuple for this accent dot.
+    /// Returns the RGB color tuple for this accent.
     #[inline]
     pub const fn rgb(self) -> (u8, u8, u8) {
         match self {
-            Self::Success => (34, 197, 94),
-            Self::Warning => (245, 158, 11),
-            Self::Error => (239, 68, 68),
+            Self::Success => brand::SIGNAL_RGB,
+            Self::Warning => brand::WARNING_RGB,
+            Self::Error => brand::ERROR_RGB,
         }
     }
 }
 
-/// Formats the standard save confirmation toast pill copy, e.g.
-/// `"✓ Retrace • Saved last 60 s (38.4 MB)"`.
+/// Formats the save confirmation, e.g. `"Saved the last 60 s, 38.4 MB"`.
 pub fn format_saved_toast_text(duration_ms: u64, size_bytes: u64) -> String {
     let secs = duration_ms.saturating_add(500) / 1_000;
     let display_secs = secs.max(1);
     let size_mb = (size_bytes as f64) / (1024.0 * 1024.0);
-    format!("✓ Retrace • Saved last {display_secs} s ({size_mb:.1} MB)")
+    format!("Saved the last {display_secs} s, {size_mb:.1} MB")
 }
 
 /// Computes the `(x, y)` screen-space top-left origin for a pill of size `(pill_w, pill_h)`
@@ -57,7 +58,7 @@ pub fn compute_pill_origin(
     }
 }
 
-/// Renders an anti-aliased dark rounded pill with a glowing accent status dot into a top-down
+/// Renders a dark plate with the Retrace mark, ending in the accent color, into a top-down
 /// premultiplied 32-bit BGRA byte buffer (`width * height * 4` bytes) ready for Win32
 /// `UpdateLayeredWindow(..., ULW_ALPHA)`.
 pub fn render_pill_bgra_premultiplied(
@@ -78,77 +79,31 @@ pub fn render_pill_bgra_premultiplied(
         return buf;
     }
 
-    let fw = width as f32;
-    let fh = height as f32;
-    let radius = (fh * 0.5).max(1.0);
-    let half_w = fw * 0.5;
-    let half_h = fh * 0.5;
-    let inner_x = (half_w - radius).max(0.0);
-    let inner_y = (half_h - radius).max(0.0);
-
-    let dot_cx = radius.max(18.0);
-    let dot_cy = half_h;
-    let dot_r = 5.0f32;
-    let glow_r = 10.0f32;
+    const PLATE_RADIUS: f32 = 4.0;
+    const PLATE_ALPHA: f32 = 0.96;
+    const MARK_SIZE: f32 = 20.0;
+    const MARK_LEFT: f32 = 14.0;
+    let (fw, fh) = (width as f32, height as f32);
+    let mark_top = ((fh - MARK_SIZE) * 0.5).round();
 
     for y in 0..h {
-        let py = y as f32 + 0.5;
-        let dy = (py - half_h).abs() - inner_y;
-
         for x in 0..w {
-            let px = x as f32 + 0.5;
-            let dx = (px - half_w).abs() - inner_x;
-
-            // Signed distance to the rounded capsule boundary.
-            let qx = dx.max(0.0);
-            let qy = dy.max(0.0);
-            let outside = (qx * qx + qy * qy).sqrt();
-            let inside = dx.max(dy).min(0.0);
-            let sdf = outside + inside - radius;
-
-            let coverage = (0.5 - sdf).clamp(0.0, 1.0);
+            let (fx, fy) = (x as f32, y as f32);
+            let coverage = brand::plate_coverage(fx + 0.5, fy + 0.5, fw, fh, PLATE_RADIUS);
             if coverage <= 0.0 {
                 continue;
             }
+            let mark = brand::mark_coverage(fx - MARK_LEFT, fy - mark_top, MARK_SIZE);
+            let color = brand::blend(brand::channels(brand::PLATE_RGB), brand::BAR_RGB, mark.bars);
+            let [r, g, b] = brand::blend(color, accent_rgb, mark.end);
 
-            // Base dark pill (#14161C at ~92% alpha) with crisp 1px subtle inner border.
-            let mut r = 20.0f32;
-            let mut g = 22.0f32;
-            let mut b = 28.0f32;
-            let mut a = 0.92f32 * coverage;
-
-            if sdf > -1.35 && sdf <= 0.5 {
-                let border_t = (1.0 - ((sdf + 0.5).abs() / 0.9)).clamp(0.0, 1.0) * 0.22;
-                r = r + (255.0 - r) * border_t;
-                g = g + (255.0 - g) * border_t;
-                b = b + (255.0 - b) * border_t;
-            }
-
-            // Left status dot + soft radial glow.
-            let ddx = px - dot_cx;
-            let ddy = py - dot_cy;
-            let dist = (ddx * ddx + ddy * ddy).sqrt();
-            if dist < glow_r {
-                let glow_t = ((1.0 - dist / glow_r).powi(2) * 0.35).clamp(0.0, 1.0);
-                r = r + (f32::from(accent_rgb.0) - r) * glow_t;
-                g = g + (f32::from(accent_rgb.1) - g) * glow_t;
-                b = b + (f32::from(accent_rgb.2) - b) * glow_t;
-            }
-            let dot_cov = (dot_r + 0.5 - dist).clamp(0.0, 1.0);
-            if dot_cov > 0.0 {
-                r = r + (f32::from(accent_rgb.0) - r) * dot_cov;
-                g = g + (f32::from(accent_rgb.1) - g) * dot_cov;
-                b = b + (f32::from(accent_rgb.2) - b) * dot_cov;
-                a = a.max(coverage * dot_cov);
-            }
-
-            let final_a = (a * scale).clamp(0.0, 1.0);
-            let idx = (y * w + x) * 4;
             // Premultiplied BGRA layout required by Win32 UpdateLayeredWindow (AC_SRC_ALPHA).
-            buf[idx] = (b * final_a).round().clamp(0.0, 255.0) as u8;
-            buf[idx + 1] = (g * final_a).round().clamp(0.0, 255.0) as u8;
-            buf[idx + 2] = (r * final_a).round().clamp(0.0, 255.0) as u8;
-            buf[idx + 3] = (final_a * 255.0).round().clamp(0.0, 255.0) as u8;
+            let alpha = coverage * PLATE_ALPHA * scale;
+            let idx = (y * w + x) * 4;
+            buf[idx] = (b * alpha).round() as u8;
+            buf[idx + 1] = (g * alpha).round() as u8;
+            buf[idx + 2] = (r * alpha).round() as u8;
+            buf[idx + 3] = (alpha * 255.0).round() as u8;
         }
     }
 
@@ -394,7 +349,7 @@ mod win_impl {
 
                 let mut text_wide: Vec<u16> = OsStr::new(&payload.text).encode_wide().collect();
                 let mut rect = RECT {
-                    left: 38,
+                    left: 46,
                     top: 0,
                     right: PILL_WIDTH - 16,
                     bottom: PILL_HEIGHT,
@@ -594,7 +549,7 @@ mod win_impl {
             corner: NotificationCorner,
             duration_ms: u32,
         ) {
-            let text = format!("Retrace • {title}: {message}");
+            let text = format!("{title}: {message}");
             self.show_text(text, accent, corner, duration_ms);
         }
 

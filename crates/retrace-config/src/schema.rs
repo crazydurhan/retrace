@@ -104,34 +104,37 @@ impl Default for GeneralConfig {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ThemePreset {
-    /// Deep charcoal obsidian surfaces (default).
+    /// Green-grey equipment panels (default). Shown as "Studio"; the serialized name is
+    /// kept so existing config files keep loading.
     #[default]
     Obsidian,
     /// Near-black surfaces tuned for OLED displays.
     MidnightOled,
-    /// Slightly lifted cool slate-dark surfaces.
+    /// Lifted, lighter grey surfaces.
     SlateDark,
 }
 
 impl fmt::Display for ThemePreset {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Obsidian => write!(f, "Obsidian"),
-            Self::MidnightOled => write!(f, "Midnight (OLED)"),
+            Self::Obsidian => write!(f, "Studio"),
+            Self::MidnightOled => write!(f, "Black"),
             Self::SlateDark => write!(f, "Slate"),
         }
     }
 }
 
-/// Primary accent color preset applied across active tabs, buttons, toggles, and focus rings.
+/// Signal color marking recording held in memory. Controls never use it.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AccentColor {
+    /// Signal yellow (default). Configs that stored the retired indigo or violet accents
+    /// load as this color.
     #[default]
-    Indigo,
+    #[serde(alias = "indigo", alias = "violet")]
+    Signal,
     Emerald,
     Sky,
-    Violet,
     Coral,
     Rose,
 }
@@ -139,12 +142,11 @@ pub enum AccentColor {
 impl fmt::Display for AccentColor {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Indigo => write!(f, "Indigo"),
-            Self::Emerald => write!(f, "Emerald"),
-            Self::Sky => write!(f, "Sky Blue"),
-            Self::Violet => write!(f, "Violet"),
-            Self::Coral => write!(f, "Coral"),
-            Self::Rose => write!(f, "Rose"),
+            Self::Signal => write!(f, "Yellow"),
+            Self::Emerald => write!(f, "Green"),
+            Self::Sky => write!(f, "Blue"),
+            Self::Coral => write!(f, "Orange"),
+            Self::Rose => write!(f, "Pink"),
         }
     }
 }
@@ -193,13 +195,13 @@ impl fmt::Display for CornerRadiusStyle {
 pub struct UiConfig {
     /// Background and surface theme preset.
     pub theme_preset: ThemePreset,
-    /// Primary brand accent color.
+    /// Signal color marking recording held in memory.
     pub accent_color: AccentColor,
     /// Spacing density across views.
     pub density: UiDensity,
     /// Card and control corner roundness.
     pub corner_radius: CornerRadiusStyle,
-    /// Show `HDR→SDR` and `Optimus` telemetry badges on the dashboard hero card.
+    /// Show HDR conversion and hybrid GPU status on the dashboard.
     pub show_telemetry_badges: bool,
     /// Show the recent clips strip on the dashboard.
     pub show_recent_clips: bool,
@@ -209,7 +211,7 @@ impl Default for UiConfig {
     fn default() -> Self {
         Self {
             theme_preset: ThemePreset::Obsidian,
-            accent_color: AccentColor::Indigo,
+            accent_color: AccentColor::Signal,
             density: UiDensity::Comfortable,
             corner_radius: CornerRadiusStyle::Standard,
             show_telemetry_badges: true,

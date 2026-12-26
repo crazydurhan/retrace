@@ -726,7 +726,7 @@ fn ui_config_roundtrips_and_defaults_on_legacy_toml() {
 
     let mut cfg = RetraceConfig::default();
     assert_eq!(cfg.ui.theme_preset, ThemePreset::Obsidian);
-    assert_eq!(cfg.ui.accent_color, AccentColor::Indigo);
+    assert_eq!(cfg.ui.accent_color, AccentColor::Signal);
     assert_eq!(cfg.ui.density, UiDensity::Comfortable);
     assert_eq!(cfg.ui.corner_radius, CornerRadiusStyle::Standard);
     assert!(cfg.ui.show_telemetry_badges);
@@ -747,4 +747,20 @@ fn ui_config_roundtrips_and_defaults_on_legacy_toml() {
     let legacy: RetraceConfig =
         toml::from_str("version = 1\nsettings_mode = \"simple\"\n").expect("deserialize legacy");
     assert_eq!(legacy.ui, retrace_config::UiConfig::default());
+}
+
+#[test]
+fn retired_accent_colors_load_as_signal() {
+    use retrace_config::AccentColor;
+
+    for retired in ["indigo", "violet"] {
+        let cfg: RetraceConfig = toml::from_str(&format!(
+            "version = 1\n[ui]\naccent_color = \"{retired}\"\n"
+        ))
+        .expect("config with a retired accent must still load");
+        assert_eq!(cfg.ui.accent_color, AccentColor::Signal);
+    }
+    let cfg: RetraceConfig = toml::from_str("version = 1\n[ui]\naccent_color = \"sky\"\n")
+        .expect("config with a kept accent must load");
+    assert_eq!(cfg.ui.accent_color, AccentColor::Sky);
 }

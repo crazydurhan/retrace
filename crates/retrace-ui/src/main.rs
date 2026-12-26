@@ -214,7 +214,7 @@ fn main() {
         .with_assets(gpui_kit::assets::Assets)
         .run(|cx| {
             gpui_kit::init(cx);
-            theme::apply_retrace_theme(cx);
+            theme::init(cx);
 
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
