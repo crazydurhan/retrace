@@ -1,73 +1,87 @@
-# Retrace
+<p align="center">
+  <img src="docs/assets/banner.jpg" alt="Retrace — Windows Instant Replay" width="100%" />
+</p>
 
-**Fast, zero-FPS-loss Windows 10/11 Instant Replay (`Alt+F10`) built with Rust, GPUI, D3D11/NVENC/HMFT, WASAPI, and LGPL FFmpeg.**
+<h3 align="center">
+  Windows 10/11 için hızlı, sade ve kesintisiz Instant Replay (<code>Alt+F10</code>) uygulaması.
+</h3>
 
-> Günlük kullanımda zahmetsiz, arayüzde Discord Phoenix (Rust + GPUI) hızında, ayar derinliği ve kararlılıkta OBS Studio kalitesinde, **oyun dışında da kendi kendine kapanmayan** bir Windows Instant Replay uygulaması.
-
----
-
-## Highlights (V1)
-
-- **Zero-Copy GPU Capture & HDR → SDR:** Single-monitor capture via `DXGI Desktop Duplication` (`DuplicateOutput1` FP16/BGRA8) with `Windows.Graphics.Capture` fallback, automatic HLSL HDR→SDR tone-mapping (`DISPLAYCONFIG_GET_SDR_WHITE_LEVEL` + ACES Filmic), `ID3D11VideoProcessor` NV12 scaling, and **Hybrid/Optimus laptop** cross-adapter support (tested target: **NVIDIA RTX 5060 Laptop**).
-- **Two-Tier GPU Hardware Encoding:**
-  - **V1 Universal Baseline:** Windows Media Foundation Hardware MFT (`HMFT`) — supports **NVIDIA, AMD, and Intel** out of the box with zero extra drivers.
-  - **V1 Native NVIDIA NVENC:** Direct D3D11 (`nvEncodeAPI64.dll`, zero CUDA context) with **H.264 / HEVC / AV1**, presets P1–P7, Tuning, Multipass, Lookahead, Spatial/Temporal AQ, B-frames, CQP/VBR/CBR.
-  - **V1.1 Roadmap ([docs/ROADMAP.md](docs/ROADMAP.md)):** Native **AMD AMF** (`amfrt64.dll`) and Native **Intel oneVPL/QSV** (`libvpl`).
-- **Zero Idle SSD Wear & Crash Safety:** Compressed video/audio stays purely in a GOP-aligned RAM Ring Buffer (`Arc<[u8]>`). Disk writes happen only on save (`Alt+F10`) using crash-safe Fragmented MP4 (`frag_keyframe+empty_moov+default_base_moof`) or MKV written atomically via `.retrace.tmp`.
-- **Anti-Cheat Safe & Unobtrusive:** Zero DLL injection, zero process memory hooks. Global hotkeys use `RegisterHotKey` (+ conflict warning) and `WM_INPUT` fallback. Save confirmation uses a click-through, non-activating corner toast pill + soft audio chime.
-- **0% UI GPU Usage in Tray:** Two isolated processes (`retrace-engine.exe` + on-demand `retrace-ui.exe` powered by `gpui-kit` on DirectX 11). Closing the UI window exits `retrace-ui.exe` completely while background replay stays active.
-- **Flexible Audio:** Defaults to a **Single Mixed Track** (System + Mic → AAC-LC 48 kHz 192 kbps). Switch to **OBS Multi-Track (up to 6 tracks)** in Settings, with **WASAPI Process Loopback** (Windows 10 Build 20348+ / Win11) to include specific apps or exclude a process tree (e.g., Spotify) from desktop audio.
-- **Clip Gallery, Player & Lossless Trimmer:** In-app library (SQLite WAL + cached thumbnails), D3D11VA hardware-accelerated playback (no Microsoft Store HEVC/AV1 extensions required), live multi-track audio toggles, instant GOP-aligned lossless trimming (keep tracks separate or downmix to Discord-ready stereo AAC), and `CF_HDROP` clipboard copy.
-- **Per-User Windows Setup:** Inno Setup 6 installer (`%LocalAppData%\Programs\Retrace`, no UAC required) preserving `%UserProfile%\Videos\Retrace` on uninstall.
+<p align="center">
+  <a href="https://github.com/crazydurhan/retrace/releases/download/v0.1.0/Retrace-Setup-0.1.0-x64.exe">
+    <img src="https://img.shields.io/badge/İndir-Retrace%20v0.1.0%20Setup%20(Windows%20x64)-5865f2?style=for-the-badge&logo=windows&logoColor=white" alt="Retrace v0.1.0 İndir" />
+  </a>
+  <a href="https://github.com/crazydurhan/retrace/releases/tag/v0.1.0">
+    <img src="https://img.shields.io/badge/Sürüm-v0.1.0-23a55a?style=for-the-badge" alt="Sürüm v0.1.0" />
+  </a>
+</p>
 
 ---
 
-## Workspace Structure
+**Retrace**, NVIDIA ShadowPlay ve AMD ReLive gibi hantal veya kendi kendine kapanan kayıt araçlarına alternatif olarak **Rust** ve **GPU hızlandırmalı GPUI** arayüzüyle geliştirildi. Oyun oynarken veya masaüstündeyken son dakikalarınızı RAM'de tutar; `Alt+F10` tuşuna bastığınız anda FPS kaybı yaşatmadan ve diskinizi boşuna yormadan klibi kaydeder.
 
-```text
-crates/
-├── retrace-core/         # Platform-agnostic traits, ClockUs, packets, errors, canonical device types
-├── retrace-config/       # OBS-grade TOML schema (Simple/Advanced), validation, atomic persistence
-├── retrace-buffer/       # GOP-aligned dual-limit RAM Ring Buffer & O(1) Arc snapshots
-├── retrace-ipc/          # Named Pipe (Windows) / UDS (Unix) length-prefixed JSON IPC
-├── retrace-media/        # LGPL FFmpeg muxer (fMP4/MKV), D3D11VA decoder, lossless trimmer, thumbnails
-├── retrace-gallery/      # SQLite WAL clip index, directory scanner, cached JPEG thumbnails
-├── retrace-capture-win/  # DXGI DDA1, WGC fallback, HLSL HDR->SDR, VideoProcessor, Optimus bridge
-├── retrace-encode-win/   # GPU prober, MF HMFT, Native NVENC, V1.1 AMF/oneVPL stubs
-├── retrace-audio-win/    # WASAPI capture, Build 20348+ Process Loopback, 6-track mixer, MF AAC
-├── retrace-engine/       # Headless daemon, tray icon, global hotkeys, toast pill, chime
-└── retrace-ui/           # GPUI desktop app (Dashboard, Clips/Player/Trimmer, Settings)
-installer/                # Inno Setup 6 script, LGPL DLL bundler & compliance auditor
-docs/                     # Design spec, implementation plan, and V1.1/V2 roadmap
-```
+## Neden Retrace?
+
+- **Oyun dışında da asla kapanmaz:** Masaüstü, tarayıcı veya oyun fark etmeksizin kesintisiz arka plan kaydı yapar.
+- **Sıfır boşta SSD aşınması:** Görüntü ve ses yalnızca RAM tamponunda tutulur; diske sadece kaydettiğiniz anda yazılır.
+- **Hafif ve hızlı arayüz:** Pencereyi kapattığınızda arayüz tamamen kapanır, arka planda **%0 UI GPU** kullanımıyla çalışır.
+- **Anti-cheat dostu:** Oyunlara DLL enjekte etmez veya bellek kancalamaz.
+- **Otomatik HDR → SDR & Optimus desteği:** HDR açıkken soluk olmayan renklerle kaydeder; harici/dahili ekran kartlı laptoplar (RTX 5060 Laptop dahil) için uygundur.
+- **Tüm ekran kartları için temel destek:** Native **NVIDIA NVENC** (`H.264 / HEVC / AV1`) ve NVIDIA, AMD, Intel uyumlu evrensel **MF HMFT** donanım kodlaması.
+- **Esnek ses kaydı:** Varsayılan olarak tek kanal (Sistem + Mikrofon). İsterseniz Ayarlar'dan **OBS tarzı 6 kanallı** ses ve uygulama bazlı ses yönlendirme / hariç tutma (ör. Spotify) açabilirsiniz.
+- **Dahili galeri, oynatıcı ve kırpıcı:** Kliplerinizi uygulama içinden izleyin, ses kanallarını açıp kapatın, anında kayıpsız kırpın ve tek tıkla Discord'a yapıştırmak üzere kopyalayın.
+- **Kolay kurulum:** Yönetici izni (UAC) istemeden kullanıcı dizinine kurulur; kaldırma işleminde videolarınız korunur.
 
 ---
 
-## Building & Testing
+## Arayüz Önizlemeleri
 
-### Linux (Core, Media, Gallery, Mock E2E & Headless UI Tests)
+<sub>*Aşağıdaki görseller, Retrace V1'in tasarım sistemi ve gerçek ekran yerleşimi baz alınarak hazırlanmış arayüz önizlemeleridir.*</sub>
 
-```bash
-cargo fmt --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-```
+### Kontrol Merkezi
+Canlı tampon durumu, `HDR→SDR` ve `Optimus Köprüsü` rozetleri, tek tıkla süre değiştirme ve son kliplerinize hızlı erişim.
 
-### Windows 10/11 (Release Build & Installer)
+<p align="center">
+  <img src="docs/assets/dashboard.jpg" alt="Retrace Kontrol Merkezi Önizlemesi" width="100%" />
+</p>
 
-Pre-built **`Retrace-Setup-0.1.0-x64.exe`** artifacts are produced by [`.github/workflows/ci.yml`](.github/workflows/ci.yml) on `windows-latest`.
+### Klipler, Oynatıcı ve Kayıpsız Kırpıcı
+Kayıtlı kliplerinizi arayın, uygulama içinde izleyin, **Tek Kanal (Discord)** veya **Ayrı Koru** seçeneğiyle anında kayıpsız kırpın.
 
-To package locally on Windows with Inno Setup 6, LLVM, and a BtbN **LGPL shared** FFmpeg 8.1 build:
+<p align="center">
+  <img src="docs/assets/clips.jpg" alt="Retrace Klipler ve Kırpıcı Önizlemesi" width="100%" />
+</p>
 
-```powershell
-pwsh -NoProfile -ExecutionPolicy Bypass -File installer/bundle-windows.ps1 `
-  -FfmpegBinDir "C:\path\to\ffmpeg-n8.1-win64-lgpl-shared\bin" `
-  -RequireImportScan
-```
+### OBS Kalitesinde Ayarlar
+Günlük kullanım için **Basit**, detay isteyenler için **Gelişmiş** görünüm; kodlayıcı, 6 kanallı ses matrisi, RAM tamponu ve kısayol kontrolleri.
+
+<p align="center">
+  <img src="docs/assets/settings.jpg" alt="Retrace Ayarlar Önizlemesi" width="100%" />
+</p>
 
 ---
 
-## License
+## İndirme ve Kurulum
 
-- **Retrace source code:** Dual-licensed under MIT or Apache-2.0.
-- **Bundled FFmpeg DLLs:** Dynamically linked **LGPL-2.1+** only (`--disable-gpl --disable-nonfree`; no `libx264`/`libx265`/`libxvid`). License text is shipped at [`installer/LICENSES/FFMPEG-LGPL-2.1.txt`](installer/LICENSES/FFMPEG-LGPL-2.1.txt).
+1. [**Retrace-Setup-0.1.0-x64.exe**](https://github.com/crazydurhan/retrace/releases/download/v0.1.0/Retrace-Setup-0.1.0-x64.exe) dosyasını indirin (**48.14 MB**).
+2. Kurulumu çalıştırın (yönetici izni gerekmez).
+3. Sistem tepsisinden veya Başlat Menüsü'nden **Retrace**'i açın; `Alt+F10` ile anında klip almaya başlayın.
+
+> **Sistem Gereksinimleri:** Windows 10 (2004 / Build 19041+; uygulama bazlı ses için Build 20348+) veya Windows 11 (64-bit).
+
+---
+
+## Yol Haritası
+
+| Sürüm | Planlanan Özellikler |
+| :--- | :--- |
+| **V1.0** *(Mevcut)* | Native NVIDIA NVENC (`H.264 / HEVC / AV1`), evrensel MF HMFT, HDR→SDR, Optimus, RAM tamponu, tek/6-kanal ses, galeri, oynatıcı, kayıpsız kırpıcı |
+| **V1.1** | Native **AMD AMF**, Native **Intel oneVPL/QSV**, **Opus** ses desteği, isteğe bağlı yönetici modu |
+| **V2.0** | Linux desteği, doğal 10-bit HDR kayıt, kare hassasiyetli yeniden kodlamalı kırpma |
+
+Ayrıntılı yol haritası için [docs/ROADMAP.md](docs/ROADMAP.md) dosyasına göz atabilirsiniz.
+
+---
+
+<p align="center">
+  <sub>MIT / Apache-2.0 lisansı · Dinamik bağlantılı LGPL-2.1+ FFmpeg bileşenleri kullanılır.</sub>
+</p>
