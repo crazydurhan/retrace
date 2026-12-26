@@ -77,13 +77,24 @@ impl fmt::Display for IpcEndpoint {
 
 /// Returns the default platform IPC endpoint for `retrace-engine` ↔ `retrace-ui`.
 ///
-/// - Windows: [`crate::WINDOWS_PIPE_NAME`] (`\\.\pipe\retrace-ipc`)
+/// - Windows: `\\.\pipe\retrace-ipc-<session ID>`. Pipe names are shared by everyone signed in to
+///   the computer, so each session needs its own.
 /// - Unix: `$XDG_RUNTIME_DIR/retrace-ipc.sock` when available, otherwise a per-user socket
 ///   inside [`std::env::temp_dir`]
 pub fn default_endpoint() -> IpcEndpoint {
     #[cfg(windows)]
     {
-        IpcEndpoint::NamedPipe(crate::protocol::WINDOWS_PIPE_NAME.to_string())
+        use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+
+        let base = crate::protocol::WINDOWS_PIPE_NAME;
+        let mut session = 0u32;
+        match unsafe { ProcessIdToSessionId(std::process::id(), &mut session) } {
+            Ok(()) => IpcEndpoint::NamedPipe(format!("{base}-{session}")),
+            Err(err) => {
+                tracing::warn!(error = %err, "session ID unavailable; using the shared pipe name");
+                IpcEndpoint::NamedPipe(base.to_string())
+            }
+        }
     }
 
     #[cfg(unix)]

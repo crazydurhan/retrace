@@ -73,7 +73,7 @@ Retrace writes log files to `%AppData%\Retrace\logs` and keeps the last seven da
 
 ## Building from source
 
-On Windows, clone the repository and run `dev` in its folder. It offers to install missing tools, downloads FFmpeg, gets the latest changes, builds, and starts Retrace:
+On Windows, clone the repository and run `dev` in its folder. It offers to install missing tools, gets the latest changes and FFmpeg, builds, and starts Retrace:
 
 ```powershell
 git clone https://github.com/crazydurhan/retrace.git
@@ -83,7 +83,7 @@ cd retrace
 
 Later runs only rebuild what changed. `.\dev -Test` also runs the tests, and `.\dev -Installer` builds the setup program.
 
-To build by hand, you need the stable Rust toolchain, the MSVC build tools, LLVM (for `libclang`), and an LGPL shared build of FFmpeg 8.1. Set `FFMPEG_DIR` to the FFmpeg folder and add its `bin` folder to `PATH`, then run in PowerShell:
+To build by hand, you need the stable Rust toolchain, the MSVC build tools, LLVM (for `libclang`), and an LGPL shared build of FFmpeg 8.1. `scripts/get-ffmpeg.ps1` downloads the FFmpeg build that Retrace ships. Set `FFMPEG_DIR` to the FFmpeg folder and add its `bin` folder to `PATH`, then run in PowerShell:
 
 ```powershell
 $env:RUSTFLAGS = "-C link-arg=/STACK:16777216"

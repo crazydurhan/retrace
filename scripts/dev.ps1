@@ -37,8 +37,6 @@ $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot
-$FfmpegHome = Join-Path $env:LOCALAPPDATA "RetraceDev\ffmpeg-8.1"
-$FfmpegUrl = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.1-latest-win64-lgpl-shared-8.1.zip"
 
 function Write-Step([string]$Text) {
     Write-Host "==> $Text" -ForegroundColor Cyan
@@ -99,16 +97,6 @@ function Test-InnoSetup {
     return $false
 }
 
-function Find-Ffmpeg {
-    foreach ($dir in @($env:FFMPEG_DIR, $FfmpegHome)) {
-        if ($dir -and (Test-Path -Path (Join-Path $dir "bin\avcodec-*.dll")) -and
-            (Test-Path -LiteralPath (Join-Path $dir "include\libavcodec"))) {
-            return $dir
-        }
-    }
-    return $null
-}
-
 function Get-Tools {
     $tools = @(
         @{ Name = "Git"; Found = (Test-Command "git"); Install = @("Git.Git") }
@@ -151,30 +139,22 @@ function Install-MissingTools {
     }
 }
 
-function Install-Ffmpeg {
-    Write-Step "Downloading FFmpeg 8.1 (LGPL)"
-    $work = Join-Path ([IO.Path]::GetTempPath()) "retrace-ffmpeg-$PID"
-    New-Item -ItemType Directory -Path $work | Out-Null
-    try {
-        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-        $zip = Join-Path $work "ffmpeg.zip"
-        Invoke-WebRequest -Uri $FfmpegUrl -OutFile $zip -UseBasicParsing
-        Expand-Archive -LiteralPath $zip -DestinationPath (Join-Path $work "files")
-        $root = Get-ChildItem -LiteralPath (Join-Path $work "files") -Directory | Select-Object -First 1
-        New-Item -ItemType Directory -Path $FfmpegHome -Force | Out-Null
-        Copy-Item -Path (Join-Path $root.FullName "*") -Destination $FfmpegHome -Recurse -Force
-    } finally {
-        Remove-Item -LiteralPath $work -Recurse -Force
-    }
-    if (-not (Find-Ffmpeg)) {
-        throw "The FFmpeg download is incomplete. Delete $FfmpegHome and run this again."
-    }
-}
-
 function Stop-Retrace {
     $running = @(Get-Process -Name "retrace-ui", "retrace-engine" -ErrorAction SilentlyContinue)
     if ($running.Count -gt 0) {
         Write-Step "Closing Retrace (unsaved replay in memory is lost)"
+        # Lets the engine finish a clip that is being saved. The window goes first, since it could
+        # start the engine again.
+        $running | Where-Object { $_.Name -eq "retrace-ui" } | Stop-Process -Force
+        $quit = $null
+        if ([Threading.EventWaitHandle]::TryOpenExisting("Local\RetraceEngineQuit", [ref]$quit)) {
+            [void]$quit.Set()
+            $quit.Dispose()
+            $running | Wait-Process -Timeout 20 -ErrorAction SilentlyContinue
+        }
+        $running = @($running | Where-Object { -not $_.HasExited })
+    }
+    if ($running.Count -gt 0) {
         $running | Stop-Process -Force
         $running | Wait-Process -Timeout 10 -ErrorAction SilentlyContinue
     }
@@ -187,21 +167,20 @@ function Invoke-Main {
         foreach ($tool in Get-Tools) {
             Write-Host ("{0,-32} {1}" -f $tool.Name, $(if ($tool.Found) { "found" } else { "missing" }))
         }
-        Write-Host ("{0,-32} {1}" -f "FFmpeg 8.1", $(if (Find-Ffmpeg) { "found" } else { "missing, downloaded automatically" }))
         return
     }
 
     Install-MissingTools
-    if (-not (Find-Ffmpeg)) {
-        Install-Ffmpeg
-    }
-
     if (-not $NoPull) {
         Write-Step "Getting the latest changes"
         Invoke-Tool "git" @("pull", "--ff-only")
     }
 
-    $env:FFMPEG_DIR = Find-Ffmpeg
+    # After pulling, since the pinned FFmpeg version may have changed.
+    if (-not $env:FFMPEG_DIR) {
+        Write-Step "Preparing FFmpeg"
+        $env:FFMPEG_DIR = & (Join-Path $PSScriptRoot "get-ffmpeg.ps1")
+    }
     $env:FFMPEG_BIN_DIR = Join-Path $env:FFMPEG_DIR "bin"
     $env:LIBCLANG_PATH = Find-LibClang
     $env:Path = "$env:FFMPEG_BIN_DIR;$env:Path;$env:LIBCLANG_PATH"

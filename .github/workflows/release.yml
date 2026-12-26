@@ -58,8 +58,17 @@ jobs:
           - **SHA-256:** \`${SHA}\`
 
           ### What's new
-          - The app, tray menu, notifications, and installer are now in English
-          - Removed the language option from the settings, which had no effect
+          - New look for the app, icon, and installer
+          - Recording recovers by itself when the encoder stops working, and tells you if it cannot
+          - The dashboard shows when the memory limit shortens your replay, and can raise it
+          - The mouse cursor is now recorded, and can be turned off in the settings
+          - "Start with Windows" and "Start hidden in the system tray" now work from the settings
+          - Deleted clips go to the Recycle Bin
+          - Clips saved from the Retrace window are named after the game behind it
+          - Updating waits until a clip that is being saved is complete
+          - Several people signed in to the same computer can use Retrace at the same time
+          - Log files in \`%AppData%\\Retrace\\logs\` help with problem reports
+          - Removed options that had no effect: HDR switch, scaling filter, fullscreen notifications, and language
 
           ### Highlights
           - Continuous replay buffer in RAM, with no recording to disk until you save a clip

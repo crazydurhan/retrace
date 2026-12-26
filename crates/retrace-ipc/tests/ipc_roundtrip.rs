@@ -394,7 +394,12 @@ fn constants_defaults_and_error_conversion_match_contract() {
 
     let ep = default_endpoint();
     #[cfg(windows)]
-    assert_eq!(ep, IpcEndpoint::NamedPipe(WINDOWS_PIPE_NAME.to_string()));
+    {
+        let name = ep.to_string();
+        let session = name.strip_prefix(WINDOWS_PIPE_NAME).unwrap();
+        assert!(session[1..].parse::<u32>().is_ok(), "{name}");
+        assert_eq!(ep, default_endpoint());
+    }
     #[cfg(unix)]
     assert!(
         matches!(ep, IpcEndpoint::UnixSocket(ref p) if p.to_string_lossy().contains("retrace-ipc"))

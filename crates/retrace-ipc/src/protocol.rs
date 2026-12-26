@@ -7,7 +7,8 @@ use retrace_core::{
 };
 use serde::{Deserialize, Serialize};
 
-/// Canonical Windows Named Pipe endpoint shared between `retrace-engine` and `retrace-ui`.
+/// Base name of the Windows Named Pipe shared between `retrace-engine` and `retrace-ui`. The
+/// actual endpoint adds the session ID, see [`crate::default_endpoint`].
 pub const WINDOWS_PIPE_NAME: &str = r"\\.\pipe\retrace-ipc";
 
 /// Top-level framed wire message exchanged over the Retrace IPC channel.

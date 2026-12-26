@@ -70,7 +70,7 @@ Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#UiExe}"; Comment: "Instant
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#UiExe}"; Tasks: desktopicon; Comment: "Instant replay for Windows"
 
 [Registry]
-Root: HKCU; Subkey: "{#RunRegKey}"; ValueType: string; ValueName: "{#AppName}"; ValueData: """{app}\{#EngineExe}"""; Flags: uninsdeletevalue; Tasks: autostart
+Root: HKCU; Subkey: "{#RunRegKey}"; ValueType: string; ValueName: "{#AppName}"; ValueData: """{app}\{#EngineExe}"""; Flags: uninsdeletevalue; Tasks: autostart; Check: ShouldSetAutostart
 
 [Run]
 Filename: "{app}\{#EngineExe}"; Description: "Start the Retrace background engine"; Flags: nowait postinstall skipifsilent
@@ -81,40 +81,93 @@ Filename: "{app}\{#UiExe}"; Description: "{cm:LaunchProgram,{#StringChange(AppNa
 Type: filesandordirs; Name: "{app}\LICENSES"
 
 [Code]
-procedure StopProcessByImage(const ImageName: string);
+const
+  EVENT_MODIFY_STATE = $0002;
+  UninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{8F3B4D92-6A7C-4E15-9B2D-7C8E4F1A2B30}_is1';
+  StartupApprovedKey = 'Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run';
+
+var
+  IsUpgrade: Boolean;
+  AutostartWasOn: Boolean;
+  AutostartPreselected: Boolean;
+
+function OpenEvent(DesiredAccess: LongWord; InheritHandle: BOOL; Name: String): THandle;
+  external 'OpenEventW@kernel32.dll stdcall';
+function SetEvent(Event: THandle): BOOL;
+  external 'SetEvent@kernel32.dll stdcall';
+function CloseHandle(Handle: THandle): BOOL;
+  external 'CloseHandle@kernel32.dll stdcall';
+
+procedure RunTaskkill(const Arguments: String);
 var
   ResultCode: Integer;
 begin
-  { Send a polite close request first. Note: retrace-engine currently flushes cleanly via
-    tray Quit / IpcRequest::ShutdownEngine / Ctrl-C (IPC/WM_CLOSE graceful exit is a future
-    improvement), so taskkill /F /IM follows below if the process is still running. }
-  if Exec(
-    ExpandConstant('{sys}\taskkill.exe'),
-    '/IM "' + ImageName + '" /T',
-    '',
-    SW_HIDE,
-    ewWaitUntilTerminated,
-    ResultCode
-  ) and (ResultCode = 0) then
+  Exec(ExpandConstant('{sys}\taskkill.exe'), Arguments, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+end;
+
+{ Asks the engine to finish and waits, so a clip being saved is written completely. Versions
+  before 0.1.2 have no quit event and are ended by the taskkill that follows. }
+procedure QuitEngine();
+var
+  QuitEvent: THandle;
+  Waited: Integer;
+begin
+  QuitEvent := OpenEvent(EVENT_MODIFY_STATE, False, 'Local\RetraceEngineQuit');
+  if QuitEvent = 0 then
+    Exit;
+  SetEvent(QuitEvent);
+  CloseHandle(QuitEvent);
+
+  { The engine holds this mutex until its process ends. }
+  Waited := 0;
+  while CheckForMutexes('Local\RetraceEngineSingleton') and (Waited < 20000) do
   begin
-    Sleep(400);
+    Sleep(100);
+    Waited := Waited + 100;
   end;
-  { Force fallback if the process is still alive before file replacement/removal. }
-  Exec(
-    ExpandConstant('{sys}\taskkill.exe'),
-    '/F /IM "' + ImageName + '" /T',
-    '',
-    SW_HIDE,
-    ewWaitUntilTerminated,
-    ResultCode
-  );
 end;
 
 procedure StopRunningRetraceProcesses();
 begin
-  StopProcessByImage('{#UiExe}');
-  StopProcessByImage('{#EngineExe}');
+  { The window first: it could start the engine again. }
+  RunTaskkill('/IM "{#UiExe}"');
+  Sleep(400);
+  RunTaskkill('/F /IM "{#UiExe}"');
+  QuitEngine();
+  RunTaskkill('/F /IM "{#EngineExe}"');
   Sleep(250);
+end;
+
+function InitializeSetup(): Boolean;
+begin
+  IsUpgrade := RegValueExists(HKEY_CURRENT_USER, UninstallKey, 'UninstallString');
+  AutostartWasOn := RegValueExists(HKEY_CURRENT_USER, '{#RunRegKey}', '{#AppName}');
+  Result := True;
+end;
+
+{ On an upgrade, show the current autostart choice, which may have been changed in the app since. }
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  if (CurPageID = wpSelectTasks) and IsUpgrade and not AutostartPreselected then
+  begin
+    AutostartPreselected := True;
+    if AutostartWasOn then
+      WizardSelectTasks('autostart')
+    else
+      WizardSelectTasks('!autostart');
+  end;
+end;
+
+{ A silent upgrade asks nothing, so it must not change anything either. }
+function ShouldSetAutostart(): Boolean;
+begin
+  Result := AutostartWasOn or not (IsUpgrade and WizardSilent());
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if (CurStep = ssPostInstall) and not WizardIsTaskSelected('autostart') and not WizardSilent() then
+    RegDeleteValue(HKEY_CURRENT_USER, '{#RunRegKey}', '{#AppName}');
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
@@ -138,6 +191,7 @@ begin
   begin
     { Ensure HKCU auto-start Run value is always removed on uninstall. }
     RegDeleteValue(HKEY_CURRENT_USER, '{#RunRegKey}', '{#AppName}');
+    RegDeleteValue(HKEY_CURRENT_USER, StartupApprovedKey, '{#AppName}');
 
     { Explicitly preserve saved clips under %UserProfile%\Videos\Retrace. }
     ClipsDir := ExpandConstant('{%USERPROFILE}\Videos\Retrace');
@@ -145,11 +199,12 @@ begin
 
     if DirExists(AppDataDir) then
     begin
-      if MsgBox(
+      if SuppressibleMsgBox(
         'Delete Retrace settings and the gallery cache (' + AppDataDir + ')?' + #13#10 + #13#10 +
         'Note: Your saved clips (' + ClipsDir + ') will be kept.',
         mbConfirmation,
-        MB_YESNO or MB_DEFBUTTON2
+        MB_YESNO or MB_DEFBUTTON2,
+        IDNO
       ) = IDYES then
       begin
         DelTree(AppDataDir, True, True, True);

@@ -211,7 +211,7 @@ mod win_main {
     use tokio::sync::broadcast;
     use windows::Win32::Foundation::{
         CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, RPC_E_CHANGED_MODE, S_FALSE,
-        S_OK,
+        S_OK, WAIT_OBJECT_0,
     };
     use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
     use windows::Win32::Graphics::Dxgi::{
@@ -220,14 +220,14 @@ mod win_main {
     };
     use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
     use windows::Win32::System::Threading::{
-        CreateMutexW, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-        QueryFullProcessImageNameW,
+        CreateEventW, CreateMutexW, INFINITE, OpenProcess, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, WaitForSingleObject,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         GW_HWNDNEXT, GetForegroundWindow, GetShellWindow, GetWindow, GetWindowTextLengthW,
         GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
     };
-    use windows::core::{PCWSTR, PWSTR};
+    use windows::core::{PCWSTR, PWSTR, w};
 
     use super::{
         default_config_path, default_data_dir, default_endpoint, load_initial_config,
@@ -235,6 +235,28 @@ mod win_main {
     };
 
     const SINGLETON_MUTEX_NAME: &str = r"Local\RetraceEngineSingleton";
+
+    /// Set by the installer and `scripts/dev.ps1` to make the engine exit cleanly.
+    const QUIT_EVENT_NAME: PCWSTR = w!(r"Local\RetraceEngineQuit");
+
+    /// Returns a receiver that resolves when another program asks the engine to quit.
+    fn listen_for_quit_request() -> Result<tokio::sync::oneshot::Receiver<()>, RetraceError> {
+        let event = unsafe { CreateEventW(None, false, false, QUIT_EVENT_NAME) }
+            .map_err(|e| RetraceError::Unsupported(format!("CreateEventW failed: {e}")))?;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        // Handles are plain numbers that any thread of the process may use.
+        let raw = event.0 as usize;
+        thread::Builder::new()
+            .name("retrace-quit-request".to_string())
+            .spawn(move || {
+                // Lives until the process ends when nobody asks, so the event is never closed.
+                if unsafe { WaitForSingleObject(HANDLE(raw as *mut _), INFINITE) } == WAIT_OBJECT_0
+                {
+                    let _ = tx.send(());
+                }
+            })?;
+        Ok(rx)
+    }
 
     struct SingleInstanceMutex(HANDLE);
 
@@ -1300,10 +1322,13 @@ mod win_main {
     }
 
     pub async fn run() -> Result<(), RetraceError> {
-        let Some(_singleton_guard) = SingleInstanceMutex::try_acquire()? else {
+        let Some(singleton_guard) = SingleInstanceMutex::try_acquire()? else {
             tracing::info!("retrace-engine is already running; exiting cleanly");
             return Ok(());
         };
+        // Held until the process ends rather than until this function returns: a clip may still be
+        // written after that, and the installer waits for this mutex before replacing files.
+        std::mem::forget(singleton_guard);
 
         let config_path = default_config_path();
         let mut config = load_initial_config(&config_path);
@@ -1340,6 +1365,23 @@ mod win_main {
 
         let handle = orchestrator.handle();
         hardware.attach_engine_handle(handle.clone());
+
+        match listen_for_quit_request() {
+            Ok(quit) => {
+                let quit_handle = handle.clone();
+                let mut quit_shutdown = handle.subscribe_shutdown();
+                tokio::spawn(async move {
+                    tokio::select! {
+                        Ok(()) = quit => {
+                            tracing::info!("asked to quit by another program");
+                            quit_handle.request_shutdown();
+                        }
+                        _ = quit_shutdown.changed() => {}
+                    }
+                });
+            }
+            Err(err) => tracing::warn!(error = %err, "cannot listen for quit requests"),
+        }
 
         // Background initial gallery sync.
         let sync_handle = handle.clone();
@@ -1654,6 +1696,7 @@ mod win_main {
         drop(tray_guard);
         drop(hotkey_guard);
         drop(hardware);
+        tracing::info!("retrace-engine stopped");
         run_result
     }
 }
