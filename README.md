@@ -62,7 +62,7 @@ Use **Simple** mode for everyday recording or **Advanced** mode for full control
 1. Download the installer from the [latest release](https://github.com/crazydurhan/retrace/releases/latest).
 2. Run it. Administrator rights are not required.
 3. Open **Retrace** from the Start menu or system tray.
-4. Press `Ctrl+Alt+R` to save a clip. You can change the hotkey in the settings.
+4. Press the save hotkey to save a clip. The default is `Ctrl+Alt+R` (`Alt+F10` in v0.1.0), and you can change it in the settings.
 
 Uninstalling Retrace does not delete your saved clips.
 
