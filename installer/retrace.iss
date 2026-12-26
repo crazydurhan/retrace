@@ -47,7 +47,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
-Name: "autostart"; Description: "Windows açıldığında arka planda başlat"; GroupDescription: "Başlangıç:"
+Name: "autostart"; Description: "Start in the background when Windows starts"; GroupDescription: "Startup:"
 
 [Files]
 ; Retrace binaries
@@ -72,7 +72,7 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#UiExe}"; Tasks: desktopicon
 Root: HKCU; Subkey: "{#RunRegKey}"; ValueType: string; ValueName: "{#AppName}"; ValueData: """{app}\{#EngineExe}"""; Flags: uninsdeletevalue; Tasks: autostart
 
 [Run]
-Filename: "{app}\{#EngineExe}"; Description: "Retrace arka plan motorunu başlat"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#EngineExe}"; Description: "Start the Retrace background engine"; Flags: nowait postinstall skipifsilent
 Filename: "{app}\{#UiExe}"; Description: "{cm:LaunchProgram,{#StringChange(AppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent unchecked
 
 [UninstallDelete]
@@ -145,8 +145,8 @@ begin
     if DirExists(AppDataDir) then
     begin
       if MsgBox(
-        'Retrace ayarları ve galeri önbelleği (' + AppDataDir + ') silinsin mi?' + #13#10 + #13#10 +
-        'Not: Kaydedilen klipleriniz (' + ClipsDir + ') korunacaktır.',
+        'Delete Retrace settings and the gallery cache (' + AppDataDir + ')?' + #13#10 + #13#10 +
+        'Note: Your saved clips (' + ClipsDir + ') will be kept.',
         mbConfirmation,
         MB_YESNO or MB_DEFBUTTON2
       ) = IDYES then

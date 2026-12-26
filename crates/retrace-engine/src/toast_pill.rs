@@ -31,12 +31,12 @@ impl PillAccent {
 }
 
 /// Formats the standard save confirmation toast pill copy, e.g.
-/// `"✓ Retrace • Son 60 sn kaydedildi (38.4 MB)"`.
+/// `"✓ Retrace • Saved last 60 s (38.4 MB)"`.
 pub fn format_saved_toast_text(duration_ms: u64, size_bytes: u64) -> String {
     let secs = duration_ms.saturating_add(500) / 1_000;
     let display_secs = secs.max(1);
     let size_mb = (size_bytes as f64) / (1024.0 * 1024.0);
-    format!("✓ Retrace • Son {display_secs} sn kaydedildi ({size_mb:.1} MB)")
+    format!("✓ Retrace • Saved last {display_secs} s ({size_mb:.1} MB)")
 }
 
 /// Computes the `(x, y)` screen-space top-left origin for a pill of size `(pill_w, pill_h)`

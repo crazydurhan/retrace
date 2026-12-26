@@ -1,4 +1,4 @@
-//! Control Center (`Kontrol`) dashboard view.
+//! Control Center dashboard view.
 
 use gpui_kit::component::Disableable;
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -15,7 +15,7 @@ use retrace_ui::theme;
 
 use crate::app::RetraceApp;
 
-/// Renders the Control Center (`Kontrol`) dashboard.
+/// Renders the Control Center dashboard.
 pub fn render_dashboard(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoElement {
     let state = &app.state;
     let show_badges = app.settings.draft.ui.show_telemetry_badges;
@@ -53,7 +53,7 @@ fn render_banners(state: &UiAppState, cx: &mut Context<RetraceApp>) -> Vec<gpui_
                 theme::hex(theme::STATUS_ERROR),
                 theme::hexa(theme::STATUS_ERROR_BG),
                 theme::hexa(theme::STATUS_ERROR_BORDER),
-                format!("Hata: {err}"),
+                format!("Error: {err}"),
                 Some(cx.listener(|this, _, _, cx| {
                     this.state.dismiss_error();
                     cx.notify();
@@ -82,12 +82,12 @@ fn render_banners(state: &UiAppState, cx: &mut Context<RetraceApp>) -> Vec<gpui_
                         .text_sm()
                         .text_color(theme::hex(theme::STATUS_RECOVERING))
                         .child(format!(
-                            "⚠ Kısayol Çakışması ({conflict}) — Bu tuş kombinasyonu şu anda başka bir uygulama tarafından kullanılıyor."
+                            "⚠ Hotkey Conflict ({conflict}) — Another application is using this key combination."
                         )),
                 )
                 .child(
                     Button::new("rebind-conflict-hotkey-btn")
-                        .label("Farklı Tuş Ata")
+                        .label("Change Hotkey")
                         .outline()
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.open_hotkeys_and_capture(
@@ -221,22 +221,22 @@ fn render_status_hero(state: &UiAppState, cx: &mut Context<RetraceApp>) -> impl 
 
     let sub_text = if !connected {
         format!(
-            "Arka plan motoru bekleniyor ({})",
+            "Waiting for the background engine ({})",
             state.connection_status.label()
         )
     } else if let Some(detail) = state.last_recovery_detail.as_deref() {
         detail.to_string()
     } else if state.is_buffering() {
-        "Arka planda kesintisiz RAM tamponu aktif — SSD aşınması yok".to_string()
+        "Buffering continuously in RAM, with no recording to disk".to_string()
     } else {
-        "Tamponu başlatarak anlık klip kaydını etkinleştirebilirsiniz".to_string()
+        "Start the buffer to enable instant clips".to_string()
     };
 
-    let save_label = format!("ŞİMDİ KAYDET ({})", state.save_hotkey());
+    let save_label = format!("SAVE NOW ({})", state.save_hotkey());
     let toggle_label = if is_active_or_recovering {
-        "DURDUR"
+        "STOP"
     } else {
-        "BAŞLAT"
+        "START"
     };
 
     let toggle_btn = {
@@ -337,7 +337,7 @@ fn render_telemetry_strip(state: &UiAppState, show_badges: bool) -> impl IntoEle
 
     let mut chips = vec![
         metric_pill(
-            format!("Kayıp Kare: {}", state.telemetry.dropped_frames),
+            format!("Dropped Frames: {}", state.telemetry.dropped_frames),
             theme::text_primary(),
             theme::bg_elevated(),
             theme::border_subtle(),
@@ -349,7 +349,7 @@ fn render_telemetry_strip(state: &UiAppState, show_badges: bool) -> impl IntoEle
             theme::border_subtle(),
         ),
         metric_pill(
-            format!("Ses: {}", state.audio_mode_label()),
+            format!("Audio: {}", state.audio_mode_label()),
             theme::text_primary(),
             theme::bg_elevated(),
             theme::border_subtle(),
@@ -358,7 +358,7 @@ fn render_telemetry_strip(state: &UiAppState, show_badges: bool) -> impl IntoEle
 
     if show_badges && state.show_hdr_tonemap_badge() {
         chips.push(metric_pill(
-            "HDR→SDR Aktif".to_string(),
+            "HDR→SDR Active".to_string(),
             theme::hex(theme::BADGE_HDR),
             theme::hexa(theme::BADGE_HDR_BG),
             theme::hexa(theme::BADGE_HDR_BORDER),
@@ -367,7 +367,7 @@ fn render_telemetry_strip(state: &UiAppState, show_badges: bool) -> impl IntoEle
 
     if show_badges && state.show_optimus_bridge_badge() {
         chips.push(metric_pill(
-            "Optimus Köprüsü".to_string(),
+            "Hybrid GPU".to_string(),
             theme::hex(theme::BADGE_OPTIMUS),
             theme::hexa(theme::BADGE_OPTIMUS_BG),
             theme::hexa(theme::BADGE_OPTIMUS_BORDER),
@@ -519,13 +519,13 @@ fn render_quick_settings(state: &UiAppState, cx: &mut Context<RetraceApp>) -> im
                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                         .text_color(theme::text_primary())
                         .mr(px(theme::space_sm()))
-                        .child("Hızlı Ayarlar"),
+                        .child("Quick Settings"),
                 )
                 .child(
                     div()
                         .text_xs()
                         .text_color(theme::text_muted())
-                        .child("Süre:"),
+                        .child("Length:"),
                 )
                 .children(duration_chips),
         )
@@ -538,7 +538,7 @@ fn render_quick_settings(state: &UiAppState, cx: &mut Context<RetraceApp>) -> im
                     div()
                         .text_xs()
                         .text_color(theme::text_muted())
-                        .child("Kısayol:"),
+                        .child("Hotkey:"),
                 )
                 .child(metric_pill(
                     state.save_hotkey().to_string(),
@@ -549,7 +549,7 @@ fn render_quick_settings(state: &UiAppState, cx: &mut Context<RetraceApp>) -> im
                 .child(
                     Button::new("open-clips-folder-btn")
                         .outline()
-                        .label("Klasörü Aç")
+                        .label("Open Folder")
                         .disabled(!connected)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.open_clips_folder(cx);
@@ -568,12 +568,12 @@ fn render_recent_clips(state: &UiAppState, cx: &mut Context<RetraceApp>) -> impl
                 .text_base()
                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                 .text_color(theme::text_primary())
-                .child("Son Klipler"),
+                .child("Recent Clips"),
         )
         .child(
             Button::new("see-all-clips-btn")
                 .ghost()
-                .label("Tümünü Gör →")
+                .label("View All →")
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.open_clips_tab(this.state.selected_clip_id, cx);
                 })),
@@ -597,14 +597,14 @@ fn render_recent_clips(state: &UiAppState, cx: &mut Context<RetraceApp>) -> impl
                     .text_sm()
                     .font_weight(gpui_kit::FontWeight::MEDIUM)
                     .text_color(theme::text_secondary())
-                    .child("Henüz kaydedilmiş klip yok"),
+                    .child("No saved clips yet"),
             )
             .child(
                 div()
                     .text_xs()
                     .text_color(theme::text_muted())
                     .child(format!(
-                        "Anlık klip almak için {} tuşuna basın veya yukarıdaki 'ŞİMDİ KAYDET' düğmesini kullanın.",
+                        "Press {} or use the 'SAVE NOW' button above to save a clip.",
                         state.save_hotkey()
                     )),
             )
@@ -650,7 +650,7 @@ fn render_clip_card(clip: &ClipRecord, cx: &mut Context<RetraceApp>) -> impl Int
             .text_xs()
             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
             .text_color(theme::text_muted())
-            .child("▶ ÖNİZLEME YOK")
+            .child("▶ NO PREVIEW")
             .into_any_element(),
     };
 

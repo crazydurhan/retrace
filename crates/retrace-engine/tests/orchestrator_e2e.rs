@@ -1157,7 +1157,7 @@ fn embedded_chime_wav_parses_cleanly_and_scales_volume() {
 #[test]
 fn toast_pill_formatting_positioning_and_tray_status_icons() {
     let text = format_saved_toast_text(60_000, 40_265_318);
-    assert_eq!(text, "✓ Retrace • Son 60 sn kaydedildi (38.4 MB)");
+    assert_eq!(text, "✓ Retrace • Saved last 60 s (38.4 MB)");
 
     let work = (0, 0, 1920, 1080);
     assert_eq!(

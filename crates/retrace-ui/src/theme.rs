@@ -3,7 +3,7 @@
 //! Default palette uses deep charcoal surfaces, subtle borders, electric indigo accents,
 //! vivid emerald for active replay buffering, warm amber for recovery/conflicts,
 //! neutral slate when stopped, and clear red for danger actions. Users can customize the
-//! theme preset, accent color, UI density, and corner radius live from Settings (`Görünüm`).
+//! theme preset, accent color, UI density, and corner radius live from Settings (`Appearance`).
 
 use std::sync::{LazyLock, RwLock};
 
