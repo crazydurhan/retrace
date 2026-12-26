@@ -1,0 +1,157 @@
+; Retrace — Per-User Inno Setup 6 Installer Script (Windows x64)
+; Produces: installer\Output\Retrace-Setup-0.1.0-x64.exe
+; Zero UAC prompt (PrivilegesRequired=lowest), installs to %LocalAppData%\Programs\Retrace.
+; Bundles only dynamically linked LGPL-2.1+ FFmpeg DLLs (no GPL x264/x265/postproc).
+
+#ifndef AppVersion
+  #define AppVersion "0.1.0"
+#endif
+
+#ifndef StagingDir
+  #define StagingDir "staging"
+#endif
+
+#define AppName "Retrace"
+#define AppPublisher "Retrace Contributors"
+#define EngineExe "retrace-engine.exe"
+#define UiExe "retrace-ui.exe"
+#define RunRegKey "Software\Microsoft\Windows\CurrentVersion\Run"
+
+[Setup]
+AppId={{8F3B4D92-6A7C-4E15-9B2D-7C8E4F1A2B30}
+AppName={#AppName}
+AppVersion={#AppVersion}
+AppVerName={#AppName} {#AppVersion}
+AppPublisher={#AppPublisher}
+DefaultDirName={localappdata}\Programs\{#AppName}
+DefaultGroupName={#AppName}
+DisableProgramGroupPage=yes
+PrivilegesRequired=lowest
+PrivilegesRequiredOverridesAllowed=commandline
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+OutputDir=Output
+OutputBaseFilename=Retrace-Setup-{#AppVersion}-x64
+Compression=lzma2/max
+SolidCompression=yes
+WizardStyle=modern
+UninstallDisplayName={#AppName}
+UninstallDisplayIcon={app}\{#UiExe}
+CloseApplications=yes
+RestartApplications=no
+ChangesEnvironment=no
+LicenseFile=LICENSES\FFMPEG-LGPL-2.1.txt
+
+[Languages]
+Name: "english"; MessagesFile: "compiler:Default.isl"
+
+[Tasks]
+Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+Name: "autostart"; Description: "Windows açıldığında arka planda başlat"; GroupDescription: "Başlangıç:"
+
+[Files]
+; Retrace binaries
+Source: "{#StagingDir}\{#EngineExe}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StagingDir}\{#UiExe}"; DestDir: "{app}"; Flags: ignoreversion
+
+; Dynamically linked LGPL-2.1+ FFmpeg runtime DLLs (audited by bundle-windows.ps1)
+Source: "{#StagingDir}\avcodec-*.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StagingDir}\avformat-*.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StagingDir}\avutil-*.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StagingDir}\swresample-*.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StagingDir}\swscale-*.dll"; DestDir: "{app}"; Flags: ignoreversion
+
+; License notices (includes full GNU LGPL v2.1 text for FFmpeg)
+Source: "{#StagingDir}\LICENSES\*"; DestDir: "{app}\LICENSES"; Flags: ignoreversion recursesubdirs createallsubdirs
+
+[Icons]
+Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#UiExe}"; Comment: "Retrace Instant Replay"
+Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#UiExe}"; Tasks: desktopicon; Comment: "Retrace Instant Replay"
+
+[Registry]
+Root: HKCU; Subkey: "{#RunRegKey}"; ValueType: string; ValueName: "{#AppName}"; ValueData: """{app}\{#EngineExe}"""; Flags: uninsdeletevalue; Tasks: autostart
+
+[Run]
+Filename: "{app}\{#EngineExe}"; Description: "Retrace arka plan motorunu başlat"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#UiExe}"; Description: "{cm:LaunchProgram,{#StringChange(AppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent unchecked
+
+[UninstallDelete]
+; Clean up leftover application directory only; NEVER touch %UserProfile%\Videos\Retrace clips.
+Type: filesandordirs; Name: "{app}\LICENSES"
+
+[Code]
+procedure StopProcessByImage(const ImageName: string);
+var
+  ResultCode: Integer;
+begin
+  { Polite termination request first so retrace-engine can flush IPC/tray state cleanly. }
+  Exec(
+    ExpandConstant('{sys}\taskkill.exe'),
+    '/IM "' + ImageName + '" /T',
+    '',
+    SW_HIDE,
+    ewWaitUntilTerminated,
+    ResultCode
+  );
+  if ResultCode = 0 then
+  begin
+    Sleep(400);
+  end;
+  { Force fallback if the process is still alive before file replacement/removal. }
+  Exec(
+    ExpandConstant('{sys}\taskkill.exe'),
+    '/F /IM "' + ImageName + '" /T',
+    '',
+    SW_HIDE,
+    ewWaitUntilTerminated,
+    ResultCode
+  );
+end;
+
+procedure StopRunningRetraceProcesses();
+begin
+  StopProcessByImage('{#UiExe}');
+  StopProcessByImage('{#EngineExe}');
+  Sleep(250);
+end;
+
+function InitializeSetup(): Boolean;
+begin
+  StopRunningRetraceProcesses();
+  Result := True;
+end;
+
+function InitializeUninstall(): Boolean;
+begin
+  StopRunningRetraceProcesses();
+  Result := True;
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  AppDataDir: string;
+  ClipsDir: string;
+begin
+  if CurUninstallStep = usPostUninstall then
+  begin
+    { Ensure HKCU auto-start Run value is always removed on uninstall. }
+    RegDeleteValue(HKEY_CURRENT_USER, '{#RunRegKey}', '{#AppName}');
+
+    { Explicitly preserve saved clips under %UserProfile%\Videos\Retrace. }
+    ClipsDir := ExpandConstant('{%USERPROFILE}\Videos\Retrace');
+    AppDataDir := ExpandConstant('{userappdata}\Retrace');
+
+    if DirExists(AppDataDir) then
+    begin
+      if MsgBox(
+        'Retrace ayarları ve galeri önbelleği (' + AppDataDir + ') silinsin mi?' + #13#10 + #13#10 +
+        'Not: Kaydedilen klipleriniz (' + ClipsDir + ') korunacaktır.',
+        mbConfirmation,
+        MB_YESNO or MB_DEFBUTTON2
+      ) = IDYES then
+      begin
+        DelTree(AppDataDir, True, True, True);
+      end;
+    end;
+  end;
+end;

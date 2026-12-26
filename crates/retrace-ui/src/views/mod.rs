@@ -2,3 +2,4 @@
 
 pub mod clips;
 pub mod dashboard;
+pub mod settings;
