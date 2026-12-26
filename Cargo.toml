@@ -11,6 +11,7 @@ members = [
     "crates/retrace-encode-win",
     "crates/retrace-audio-win",
     "crates/retrace-engine",
+    "crates/retrace-ui",
 ]
 
 [workspace.package]
