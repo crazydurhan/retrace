@@ -83,7 +83,7 @@ cd retrace
 
 Later runs only rebuild what changed. `.\dev -Test` also runs the tests, and `.\dev -Installer` builds the setup program.
 
-To build by hand, you need the stable Rust toolchain, the MSVC build tools, LLVM (for `libclang`), and an LGPL shared build of FFmpeg 8.1. `scripts/get-ffmpeg.ps1` downloads the FFmpeg build that Retrace ships. Set `FFMPEG_DIR` to the FFmpeg folder and add its `bin` folder to `PATH`, then run in PowerShell:
+To build by hand, you need Rust 1.100 or later, the MSVC build tools, LLVM (for `libclang`), and an LGPL shared build of FFmpeg 8.1. `scripts/get-ffmpeg.ps1` downloads the FFmpeg build that Retrace ships. Set `FFMPEG_DIR` to the FFmpeg folder and add its `bin` folder to `PATH`, then run in PowerShell:
 
 ```powershell
 $env:RUSTFLAGS = "-C link-arg=/STACK:16777216"

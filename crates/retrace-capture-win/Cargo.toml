@@ -2,6 +2,7 @@
 name = "retrace-capture-win"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "Single-monitor D3D11 desktop capture (DXGI DDA1 + WGC fallback), HLSL HDR-to-SDR tone-mapping, D3D11 NV12 VideoProcessor, hybrid-GPU cross-adapter bridge, and recovery supervisor for Retrace."
 

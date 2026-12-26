@@ -2,6 +2,7 @@
 name = "retrace-ui"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "GPUI desktop Control Center, Clip Gallery shell, and Engine IPC client for Retrace."
 

@@ -2,6 +2,7 @@
 name = "retrace-gallery"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "Clip gallery directory scanner, SQLite metadata index, thumbnail cache, and search/filter engine for Retrace."
 

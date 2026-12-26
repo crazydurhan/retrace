@@ -139,6 +139,31 @@ function Install-MissingTools {
     }
 }
 
+# Brings Rust up to the version the source needs.
+function Update-Rust {
+    $manifest = Get-Content -LiteralPath (Join-Path $RepoRoot "Cargo.toml") -Raw
+    $needed = [version][regex]::Match($manifest, '(?m)^rust-version = "([\d.]+)"').Groups[1].Value
+    if ((Get-RustVersion) -ge $needed) {
+        return
+    }
+    if (-not (Test-Command "rustup")) {
+        throw "Retrace needs Rust $needed or later. Install it from https://rustup.rs and run this again."
+    }
+    Write-Step "Updating Rust to $needed or later"
+    Invoke-Tool "rustup" @("update", "stable", "--no-self-update")
+    if ((Get-RustVersion) -lt $needed) {
+        throw "Rust is still older than $needed. Run 'rustup show' in this folder to see which version is used."
+    }
+}
+
+function Get-RustVersion {
+    $text = (& rustc --version) -join ""
+    if ($text -notmatch "rustc (\d+\.\d+)") {
+        throw "Could not read the Rust version from '$text'."
+    }
+    return [version]$Matches[1]
+}
+
 function Stop-Retrace {
     $running = @(Get-Process -Name "retrace-ui", "retrace-engine" -ErrorAction SilentlyContinue)
     if ($running.Count -gt 0) {
@@ -173,8 +198,16 @@ function Invoke-Main {
     Install-MissingTools
     if (-not $NoPull) {
         Write-Step "Getting the latest changes"
+        $before = (Get-FileHash -LiteralPath $PSCommandPath).Hash
         Invoke-Tool "git" @("pull", "--ff-only")
+        if ((Get-FileHash -LiteralPath $PSCommandPath).Hash -ne $before) {
+            # PowerShell keeps running the version it loaded, so continue in the new one.
+            & $PSCommandPath -NoPull -NoRun:$NoRun -Test:$Test -Installer:$Installer
+            exit $LASTEXITCODE
+        }
     }
+
+    Update-Rust
 
     # After pulling, since the pinned FFmpeg version may have changed.
     if (-not $env:FFMPEG_DIR) {
@@ -228,3 +261,4 @@ try {
 } finally {
     Pop-Location
 }
+exit 0

@@ -2,6 +2,7 @@
 name = "retrace-audio-win"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "WASAPI multi-source audio capture, Windows 10 Build 20348+ Process Loopback gate, 6-track audio mixer with QPC drift compensation, and Media Foundation AAC-LC encoder for Retrace."
 
