@@ -427,3 +427,69 @@ fn stop_and_wait_closes_decoder_file_descriptor_before_returning() {
     );
     fs::remove_file(&clip).expect("remove_file must succeed immediately after stop_and_wait");
 }
+
+#[cfg(all(feature = "ffmpeg", target_os = "linux"))]
+#[test]
+fn enqueue_stop_barrier_precedes_subsequent_load() {
+    use std::process::Command;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let clip_a = dir.path().join("clip_a.mp4");
+    let clip_b = dir.path().join("clip_b.mp4");
+    for clip in [&clip_a, &clip_b] {
+        let status = Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=green:s=64x64:d=0.3",
+                "-t",
+                "0.3",
+                "-c:v",
+                "mpeg4",
+            ])
+            .arg(clip)
+            .status()
+            .expect("ffmpeg CLI must be available");
+        assert!(status.success());
+    }
+
+    let player = ClipPlayerController::new();
+    player.load(clip_a.clone());
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if player.snapshot().loaded_path.as_deref() == Some(clip_a.as_path())
+            && player.snapshot().status == PlayerStatus::Paused
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(player.snapshot().status, PlayerStatus::Paused);
+
+    // Enqueue stop barrier synchronously on caller thread, then immediately load clip B before
+    // waiting on the stop ack (simulating delete-A followed by fast click-B on the UI thread).
+    let ack_rx = player.enqueue_stop().expect("stop ack receiver");
+    player.load(clip_b.clone());
+
+    ack_rx.recv().expect("stop ack must fire");
+    fs::remove_file(&clip_a).expect("clip_a must be deletable after stop ack");
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        let snap = player.snapshot();
+        if snap.loaded_path.as_deref() == Some(clip_b.as_path())
+            && snap.status == PlayerStatus::Paused
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let final_snap = player.snapshot();
+    assert_eq!(final_snap.loaded_path.as_deref(), Some(clip_b.as_path()));
+    assert_eq!(final_snap.status, PlayerStatus::Paused);
+}
