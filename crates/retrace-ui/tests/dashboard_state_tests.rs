@@ -56,7 +56,7 @@ fn dashboard_state_reflects_telemetry_fallback_and_hotkey_conflict() {
     )));
     assert!(st.show_hdr_tonemap_badge());
     assert!(st.hotkey_conflict_banner().is_some());
-    assert_eq!(st.formatted_buffer_summary(), "60/60 sn (134 MB RAM)");
+    assert_eq!(st.formatted_buffer_summary(), "60/60 s (134 MB RAM)");
 }
 
 #[test]
@@ -64,7 +64,7 @@ fn disconnected_defaults_and_tab_switching() {
     let mut st = UiAppState::new_disconnected();
     assert_eq!(st.active_tab, AppTab::Dashboard);
     assert_eq!(st.connection_status, ConnectionStatus::Disconnected);
-    assert_eq!(st.status_headline(), "BAĞLANTI BEKLENİYOR");
+    assert_eq!(st.status_headline(), "WAITING FOR CONNECTION");
     assert!(!st.config_loaded);
     assert!(!st.can_edit_quick_settings());
     assert!(!st.is_buffering());
@@ -133,7 +133,7 @@ fn recovery_state_changed_updates_headline_and_clears_toggle_flag() {
         state: ReplayState::Recovering,
         detail: Some("DXGI_ERROR_ACCESS_LOST".to_string()),
     });
-    assert_eq!(st.status_headline(), "TOPARLANIYOR");
+    assert_eq!(st.status_headline(), "RECOVERING");
     assert!(st.buffer_toggle_in_flight);
     assert_eq!(
         st.last_recovery_detail.as_deref(),
@@ -144,7 +144,7 @@ fn recovery_state_changed_updates_headline_and_clears_toggle_flag() {
         state: ReplayState::Buffering,
         detail: None,
     });
-    assert_eq!(st.status_headline(), "REPLAY TAMPONU AKTİF");
+    assert_eq!(st.status_headline(), "REPLAY BUFFER ACTIVE");
     assert!(!st.buffer_toggle_in_flight);
     assert!(st.last_recovery_detail.is_none());
 
@@ -152,7 +152,7 @@ fn recovery_state_changed_updates_headline_and_clears_toggle_flag() {
         state: ReplayState::Error,
         detail: Some("encoder lost".to_string()),
     });
-    assert_eq!(st.status_headline(), "HATA");
+    assert_eq!(st.status_headline(), "ERROR");
 }
 
 #[test]
@@ -185,15 +185,15 @@ fn disconnected_status_hides_stale_active_buffering_pill() {
         false, None,
     )));
     assert!(st.is_buffering());
-    assert_eq!(st.status_headline(), "REPLAY TAMPONU AKTİF");
+    assert_eq!(st.status_headline(), "REPLAY BUFFER ACTIVE");
 
     st.set_connection_status(ConnectionStatus::Disconnected);
     assert!(!st.is_buffering());
-    assert_eq!(st.status_headline(), "BAĞLANTI BEKLENİYOR");
+    assert_eq!(st.status_headline(), "WAITING FOR CONNECTION");
 
     st.set_connection_status(ConnectionStatus::Connecting);
     assert!(!st.is_buffering());
-    assert_eq!(st.status_headline(), "BAĞLANTI BEKLENİYOR");
+    assert_eq!(st.status_headline(), "WAITING FOR CONNECTION");
 }
 
 #[test]
@@ -213,7 +213,7 @@ fn stale_telemetry_tick_preserves_buffer_toggle_in_flight() {
     stopped_tel.state = ReplayState::Stopped;
     st.apply_event(EngineEvent::TelemetryTick(stopped_tel.clone()));
     assert!(!st.buffer_toggle_in_flight);
-    assert_eq!(st.status_headline(), "TAMPON DURDURULDU");
+    assert_eq!(st.status_headline(), "BUFFER STOPPED");
 
     // StartBuffer requested while Stopped: stale Stopped tick must keep flag set.
     st.begin_buffer_toggle(ReplayState::Buffering);
@@ -232,7 +232,7 @@ fn recent_clips_capped_at_four_and_selection_opens_clips_tab() {
     let clips = vec![
         sample_clip(1, "Valorant", 60_000, 42 * 1024 * 1024),
         sample_clip(2, "CS2", 60_000, 39 * 1024 * 1024),
-        sample_clip(3, "Masaüstü", 45_000, 18 * 1024 * 1024),
+        sample_clip(3, "Desktop", 45_000, 18 * 1024 * 1024),
         sample_clip(4, "Elden Ring", 60_000, 51 * 1024 * 1024),
         sample_clip(5, "Extra1", 30_000, 10 * 1024 * 1024),
         sample_clip(6, "Extra2", 30_000, 10 * 1024 * 1024),
@@ -275,7 +275,7 @@ fn hardware_line_audio_mode_chips_and_fill_ratio() {
     let mut st = UiAppState::new_disconnected();
     assert_eq!(
         UiAppState::quick_duration_chips(),
-        &[(30, "30 sn"), (60, "60 sn"), (120, "2 dk"), (300, "5 dk")]
+        &[(30, "30 s"), (60, "60 s"), (120, "2 min"), (300, "5 min")]
     );
     assert_eq!(st.buffer_fill_ratio(), 0.0);
 
@@ -285,9 +285,9 @@ fn hardware_line_audio_mode_chips_and_fill_ratio() {
     st.apply_event(EngineEvent::TelemetryTick(tel));
     assert_eq!(
         st.formatted_hardware_line(),
-        "GPU: RTX 5060 Laptop (NVENC AV1) • 1080p 60 FPS • Tampon: 60/60 sn (134 MB RAM)"
+        "GPU: RTX 5060 Laptop (NVENC AV1) • 1080p 60 FPS • Buffer: 60/60 s (134 MB RAM)"
     );
-    assert_eq!(st.audio_mode_label(), "Tek Kanal");
+    assert_eq!(st.audio_mode_label(), "Single Track");
     assert!((st.buffer_fill_ratio() - 1.0).abs() < f32::EPSILON);
 
     let mut multi_tel = sample_rtx5060_telemetry(false, None);
@@ -295,14 +295,14 @@ fn hardware_line_audio_mode_chips_and_fill_ratio() {
     multi_tel.buffered_secs = 90.0;
     multi_tel.target_secs = 60;
     st.apply_event(EngineEvent::TelemetryTick(multi_tel));
-    assert_eq!(st.audio_mode_label(), "Çok Kanallı (6 Kanal)");
+    assert_eq!(st.audio_mode_label(), "Multi-Track (6 Tracks)");
     assert!((st.buffer_fill_ratio() - 1.0).abs() < f32::EPSILON);
 
     let mut nan_tel = sample_rtx5060_telemetry(false, None);
     nan_tel.buffered_secs = f32::NAN;
     nan_tel.buffer_ram_mb = f32::INFINITY;
     st.apply_event(EngineEvent::TelemetryTick(nan_tel));
-    assert_eq!(st.formatted_buffer_summary(), "0/60 sn (0 MB RAM)");
+    assert_eq!(st.formatted_buffer_summary(), "0/60 s (0 MB RAM)");
     assert_eq!(st.buffer_fill_ratio(), 0.0);
 }
 

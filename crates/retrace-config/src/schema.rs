@@ -116,9 +116,9 @@ pub enum ThemePreset {
 impl fmt::Display for ThemePreset {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Obsidian => write!(f, "Obsidyen"),
-            Self::MidnightOled => write!(f, "Gece (OLED)"),
-            Self::SlateDark => write!(f, "Arduvaz"),
+            Self::Obsidian => write!(f, "Obsidian"),
+            Self::MidnightOled => write!(f, "Midnight (OLED)"),
+            Self::SlateDark => write!(f, "Slate"),
         }
     }
 }
@@ -139,12 +139,12 @@ pub enum AccentColor {
 impl fmt::Display for AccentColor {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Indigo => write!(f, "İndigo"),
-            Self::Emerald => write!(f, "Zümrüt"),
-            Self::Sky => write!(f, "Gök Mavisi"),
-            Self::Violet => write!(f, "Menekşe"),
-            Self::Coral => write!(f, "Mercan"),
-            Self::Rose => write!(f, "Gül"),
+            Self::Indigo => write!(f, "Indigo"),
+            Self::Emerald => write!(f, "Emerald"),
+            Self::Sky => write!(f, "Sky Blue"),
+            Self::Violet => write!(f, "Violet"),
+            Self::Coral => write!(f, "Coral"),
+            Self::Rose => write!(f, "Rose"),
         }
     }
 }
@@ -161,8 +161,8 @@ pub enum UiDensity {
 impl fmt::Display for UiDensity {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Comfortable => write!(f, "Rahat"),
-            Self::Compact => write!(f, "Kompakt"),
+            Self::Comfortable => write!(f, "Comfortable"),
+            Self::Compact => write!(f, "Compact"),
         }
     }
 }
@@ -180,9 +180,9 @@ pub enum CornerRadiusStyle {
 impl fmt::Display for CornerRadiusStyle {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Sharp => write!(f, "Keskin"),
-            Self::Standard => write!(f, "Standart"),
-            Self::Rounded => write!(f, "Yumuşak"),
+            Self::Sharp => write!(f, "Sharp"),
+            Self::Standard => write!(f, "Standard"),
+            Self::Rounded => write!(f, "Rounded"),
         }
     }
 }

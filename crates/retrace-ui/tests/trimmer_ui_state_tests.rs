@@ -13,7 +13,7 @@ use retrace_ui::player::{
 
 #[test]
 fn trim_range_clamps_bounds_and_builds_expected_audio_export_mode() {
-    let mut trim = TrimRangeState::for_clip(60_000, vec!["Oyun".into(), "Mikrofon".into()]);
+    let mut trim = TrimRangeState::for_clip(60_000, vec!["Oyun".into(), "Microphone".into()]);
     trim.set_start_ms(12_000);
     trim.set_end_ms(48_500);
     trim.set_track_enabled(1, false);
@@ -94,7 +94,7 @@ fn trim_range_enforces_min_500ms_window_and_short_clip_bounds() {
 
 #[test]
 fn trim_range_returns_mute_all_when_all_tracks_disabled_or_no_tracks() {
-    let mut trim = TrimRangeState::for_clip(15_000, vec!["Oyun".into(), "Mikrofon".into()]);
+    let mut trim = TrimRangeState::for_clip(15_000, vec!["Oyun".into(), "Microphone".into()]);
     trim.toggle_track(0);
     trim.toggle_track(1);
     assert_eq!(trim.enabled_track_indices(), Vec::<u8>::new());
@@ -125,7 +125,7 @@ fn trim_range_timestamps_microseconds_and_ratios() {
     assert_eq!(format_timestamp_ms(48_500), "00:48.5");
     assert_eq!(format_timestamp_ms(60_000), "01:00.0");
     assert_eq!(format_timestamp_ms(3_661_200), "01:01:01.2");
-    assert_eq!(trim.format_selected_duration_tr(), "36.5 sn");
+    assert_eq!(trim.format_selected_duration(), "36.5 s");
 }
 
 #[test]

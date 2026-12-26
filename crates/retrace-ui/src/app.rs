@@ -123,7 +123,7 @@ impl RetraceApp {
         };
 
         let clips_search_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Klip veya oyun ara..."));
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search clips or games..."));
         let scrub_slider = cx.new(|_| {
             SliderState::new()
                 .min(0.0)
@@ -193,19 +193,19 @@ impl RetraceApp {
         let settings_max_memory_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("1024"));
         let settings_output_width_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Doğal"));
+            cx.new(|cx| InputState::new(window, cx).placeholder("Native"));
         let settings_output_height_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Doğal"));
+            cx.new(|cx| InputState::new(window, cx).placeholder("Native"));
         let settings_cqp_input = cx.new(|cx| InputState::new(window, cx).placeholder("20"));
         let settings_bitrate_input = cx.new(|cx| InputState::new(window, cx).placeholder("20000"));
         let settings_max_bitrate_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Varsayılan"));
+            cx.new(|cx| InputState::new(window, cx).placeholder("Default"));
         let settings_notif_duration_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("2500"));
         let settings_app_include_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("ör. Sohbet.exe"));
+            cx.new(|cx| InputState::new(window, cx).placeholder("e.g. Chat.exe"));
         let settings_desktop_exclude_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("ör. Muzik.exe"));
+            cx.new(|cx| InputState::new(window, cx).placeholder("e.g. Music.exe"));
         let hotkey_focus_handle = cx.focus_handle();
 
         let mut subscriptions = vec![search_sub, scrub_sub, vol_sub];
@@ -508,7 +508,7 @@ impl RetraceApp {
                     }
                     IpcRequest::UpdateConfig(_) => {
                         self.settings
-                            .mark_save_failed(format!("Kaydetme başarısız: {error}"));
+                            .mark_save_failed(format!("Save failed: {error}"));
                     }
                     _ => {}
                 }
@@ -578,7 +578,7 @@ impl RetraceApp {
                     HotkeyAvailabilityState::Available
                 } else {
                     HotkeyAvailabilityState::Conflict(reason.unwrap_or_else(|| {
-                        "Bu kısayol başka bir uygulama tarafından kullanılıyor.".to_string()
+                        "This hotkey is already used by another application.".to_string()
                     }))
                 };
                 for (slot, (candidate, state)) in self.hotkey_availability.iter_mut() {
@@ -596,7 +596,7 @@ impl RetraceApp {
                     }
                     IpcRequest::UpdateConfig(_) => {
                         self.settings
-                            .mark_save_failed(format!("Kaydetme reddedildi: {message} ({code})"));
+                            .mark_save_failed(format!("Save rejected: {message} ({code})"));
                     }
                     _ => {}
                 }
@@ -673,7 +673,7 @@ impl RetraceApp {
                     Err(err) => {
                         tracing::debug!(error = %err, "failed to load clips gallery");
                         app.clips_status_banner =
-                            Some((true, format!("Galeri yüklenemedi: {err}")));
+                            Some((true, format!("Could not load the gallery: {err}")));
                     }
                 }
                 cx.notify();
@@ -809,7 +809,7 @@ impl RetraceApp {
         let audio_mode = trim.export_audio_mode();
 
         self.trim_in_flight = true;
-        self.clips_status_banner = Some((false, "Kayıpsız kırpma işlemi sürüyor...".to_string()));
+        self.clips_status_banner = Some((false, "Trimming without quality loss...".to_string()));
         cx.notify();
 
         let task = cx.spawn(async move |this, cx| {
@@ -827,7 +827,7 @@ impl RetraceApp {
                         app.clips_status_banner = Some((
                             false,
                             format!(
-                                "✓ Kırpıldı: {} • {} • {}",
+                                "✓ Trimmed: {} • {} • {}",
                                 new_record.file_name,
                                 format_duration_ms(trim_result.duration_ms),
                                 format_bytes(trim_result.size_bytes)
@@ -838,7 +838,7 @@ impl RetraceApp {
                         app.refresh_recent_clips(cx);
                     }
                     Err(err) => {
-                        app.clips_status_banner = Some((true, format!("Kırpma başarısız: {err}")));
+                        app.clips_status_banner = Some((true, format!("Trim failed: {err}")));
                     }
                 }
                 cx.notify();
@@ -856,7 +856,7 @@ impl RetraceApp {
                 self.clips_status_banner = Some((
                     false,
                     format!(
-                        "✓ '{}' panoya kopyalandı (Ctrl+V ile paylaşabilirsiniz).",
+                        "✓ Copied '{}' to the clipboard (press Ctrl+V to share it).",
                         clip.file_name
                     ),
                 ));
@@ -922,12 +922,13 @@ impl RetraceApp {
                 match res {
                     Ok(()) => {
                         app.clips_status_banner =
-                            Some((false, format!("✓ '{clip_name}' silindi.")));
+                            Some((false, format!("✓ Deleted '{clip_name}'.")));
                         app.refresh_gallery(false, cx);
                         app.refresh_recent_clips(cx);
                     }
                     Err(err) => {
-                        app.clips_status_banner = Some((true, format!("Klip silinemedi: {err}")));
+                        app.clips_status_banner =
+                            Some((true, format!("Could not delete the clip: {err}")));
                     }
                 }
                 cx.notify();
@@ -1128,7 +1129,7 @@ impl RetraceApp {
                 } else {
                     self.hotkey_capture_error = Some((
                         slot,
-                        "Klip Kaydet kısayolu boş bırakılamaz; farklı bir tuşa basın veya Esc ile iptal edin."
+                        "The Save Clip hotkey cannot be empty. Press a different key, or Esc to cancel."
                             .to_string(),
                     ));
                     cx.notify();
@@ -1140,7 +1141,7 @@ impl RetraceApp {
             HotkeyCaptureOutcome::Unrecognized(raw) => {
                 self.hotkey_capture_error = Some((
                     slot,
-                    format!("'{raw}' tuşu desteklenmiyor. Farklı bir tuş deneyin."),
+                    format!("The '{raw}' key is not supported. Try a different key."),
                 ));
                 cx.notify();
             }
@@ -1158,10 +1159,7 @@ impl RetraceApp {
             Err(errs) => {
                 self.settings.status_notice = Some((
                     true,
-                    format!(
-                        "{} doğrulama hatası var — kaydetmeden önce düzeltin.",
-                        errs.len()
-                    ),
+                    format!("Validation errors: {}. Fix them before saving.", errs.len()),
                 ));
                 cx.notify();
                 return;
@@ -1175,7 +1173,7 @@ impl RetraceApp {
             self.settings.status_notice = None;
         } else {
             self.settings
-                .mark_save_failed("Motor bağlantısı kullanılamıyor.");
+                .mark_save_failed("The engine connection is unavailable.");
         }
         cx.notify();
     }

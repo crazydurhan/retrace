@@ -64,7 +64,6 @@ jobs:
           - Automatic HDR to SDR conversion and hybrid graphics support
           - Single-track or six-track audio, with per-app capture on Windows build 20348 or later
           - Built-in clip gallery, player, and lossless trimmer
-          - The interface is currently available in Turkish
           EOF
 
           if gh release view "${{ inputs.tag }}" -R "${{ github.repository }}" >/dev/null 2>&1; then

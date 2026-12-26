@@ -1,5 +1,5 @@
-//! Settings (`Ayarlar`) view with 8 sections (including `Görünüm` GUI customization),
-//! `Basit | Gelişmiş` toggle, hardware-populated selectors, 6-track audio matrix,
+//! Settings view with 8 sections (including `Appearance` GUI customization),
+//! `Simple | Advanced` toggle, hardware-populated selectors, 6-track audio matrix,
 //! OS-gated Process Loopback controls, interactive press-a-key hotkey recorder,
 //! live validation badges, and sticky apply/revert bar.
 
@@ -32,7 +32,7 @@ use crate::app::RetraceApp;
 
 const RAIL_WIDTH_PX: f32 = 216.0;
 
-/// Renders the full Settings (`Ayarlar`) panel with left rail, header toggle, scrollable form,
+/// Renders the full Settings panel with left rail, header toggle, scrollable form,
 /// and sticky save/revert bar sized to fit cleanly down to `920×620`.
 pub fn render_settings(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoElement {
     div()
@@ -140,24 +140,24 @@ fn render_section_rail(
 
     let hw_summary = if editor.hardware.loaded {
         format!(
-            "{} GPU • {} Monitör",
+            "GPUs: {} • Monitors: {}",
             editor.hardware.adapters.len(),
             editor.hardware.monitors.len()
         )
     } else {
-        "Donanım bilgisi bekleniyor".to_string()
+        "Waiting for hardware information".to_string()
     };
 
     let os_badge = if editor.process_loopback_supported {
         badge_pill(
-            "Process Loopback: Hazır",
+            "Process Loopback: Ready",
             theme::hex(theme::STATUS_ACTIVE),
             theme::hexa(theme::STATUS_ACTIVE_BG),
             theme::hexa(theme::STATUS_ACTIVE_BORDER),
         )
     } else {
         badge_pill(
-            "Process Loopback: Win10 21H2+",
+            "Process Loopback: Build 20348+",
             theme::hex(theme::STATUS_RECOVERING),
             theme::hexa(theme::STATUS_RECOVERING_BG),
             theme::hexa(theme::STATUS_RECOVERING_BORDER),
@@ -188,7 +188,7 @@ fn render_section_rail(
                         .text_xs()
                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                         .text_color(theme::text_muted())
-                        .child("AYARLAR"),
+                        .child("SETTINGS"),
                 )
                 .children(items),
         )
@@ -269,18 +269,18 @@ fn render_settings_header(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> imp
                                 .text_color(theme::text_muted())
                                 .pl(px(6.0))
                                 .pr(px(4.0))
-                                .child("Mod:"),
+                                .child("Mode:"),
                         )
                         .child(mode_segment_chip(
                             "settings-mode-simple",
-                            "Basit",
+                            "Simple",
                             !is_adv,
                             SettingsMode::Simple,
                             cx,
                         ))
                         .child(mode_segment_chip(
                             "settings-mode-advanced",
-                            "Gelişmiş",
+                            "Advanced",
                             is_adv,
                             SettingsMode::Advanced,
                             cx,
@@ -289,7 +289,7 @@ fn render_settings_header(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> imp
                 .child(
                     Button::new("settings-refresh-hw-btn")
                         .outline()
-                        .label("Donanımı Yenile")
+                        .label("Refresh Hardware")
                         .disabled(!connected)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.request_hardware_inventory(cx);
@@ -371,7 +371,7 @@ fn render_section_scroll_body(app: &RetraceApp, cx: &mut Context<RetraceApp>) ->
 fn render_appearance_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoElement {
     let ui = &app.settings.draft.ui;
 
-    let preview_card = section_card("Canlı Önizleme").child(
+    let preview_card = section_card("Live Preview").child(
         div()
             .flex()
             .flex_wrap()
@@ -399,7 +399,7 @@ fn render_appearance_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> 
                             .text_xs()
                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                             .text_color(theme::hex(theme::STATUS_ACTIVE))
-                            .child("● TAMPON AKTİF"),
+                            .child("● BUFFER ACTIVE"),
                     )
                     .child(
                         div()
@@ -424,7 +424,7 @@ fn render_appearance_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> 
                     .text_xs()
                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                     .text_color(theme::text_primary())
-                    .child("Örnek Birincil Düğme"),
+                    .child("Sample Primary Button"),
             ),
     );
 
@@ -557,16 +557,16 @@ fn render_appearance_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> 
     })
     .collect::<Vec<_>>();
 
-    let theme_card = section_card("Tema ve Renkler")
+    let theme_card = section_card("Theme and Colors")
         .child(field_row(
-            "Yüzey Teması",
-            Some("Tüm sekmelerde anında uygulanır."),
+            "Surface Theme",
+            Some("Applies to all tabs immediately."),
             None,
             chip_row(theme_chips),
         ))
         .child(field_row(
-            "Vurgu Rengi",
-            Some("Aktif sekme, düğme ve seçim halkalarında kullanılır."),
+            "Accent Color",
+            Some("Used for active tabs, buttons, and selection rings."),
             None,
             div()
                 .flex()
@@ -575,13 +575,13 @@ fn render_appearance_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> 
                 .children(accent_swatches),
         ))
         .child(field_row(
-            "Arayüz Yoğunluğu",
-            Some("Kompakt mod daha fazla bilgiyi tek ekrana sığdırır."),
+            "Interface Density",
+            Some("Compact mode fits more information on screen."),
             None,
             chip_row(density_chips),
         ))
         .child(field_row(
-            "Köşe Yuvarlaklığı",
+            "Corner Radius",
             None,
             None,
             chip_row(radius_chips),
@@ -589,7 +589,7 @@ fn render_appearance_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> 
         .child(
             div().flex().justify_end().pt(px(theme::space_xs())).child(
                 Button::new("ui-reset-defaults")
-                    .label("Görünümü Varsayılana Döndür")
+                    .label("Reset Appearance")
                     .ghost()
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.settings.draft.ui = UiConfig::default();
@@ -600,11 +600,11 @@ fn render_appearance_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> 
             ),
         );
 
-    let layout_card = section_card("Kontrol Merkezi Öğeleri")
+    let layout_card = section_card("Dashboard Items")
         .child(setting_switch_row(
             "ui-show-badges",
-            "Donanım Rozetlerini Göster",
-            "Ana kart üzerinde HDR→SDR ve Optimus Köprüsü rozetlerini gösterir.",
+            "Show Hardware Badges",
+            "Shows the HDR→SDR and Hybrid GPU badges on the main card.",
             ui.show_telemetry_badges,
             cx.listener(|this, checked: &bool, _, cx| {
                 this.settings.draft.ui.show_telemetry_badges = *checked;
@@ -614,8 +614,8 @@ fn render_appearance_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> 
         ))
         .child(setting_switch_row(
             "ui-show-recent",
-            "Son Klipler Şeridini Göster",
-            "Kontrol Merkezi altında en son kaydedilen 4 klibi listeler.",
+            "Show Recent Clips",
+            "Lists the last 4 saved clips at the bottom of the dashboard.",
             ui.show_recent_clips,
             cx.listener(|this, checked: &bool, _, cx| {
                 this.settings.draft.ui.show_recent_clips = *checked;
@@ -635,13 +635,12 @@ fn render_appearance_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> 
 
 fn render_general_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoElement {
     let cfg = &app.settings.draft.general;
-    let adv = app.settings.is_advanced();
 
-    let mut card = section_card("Başlangıç ve Sistem Tepsisi")
+    let card = section_card("Startup and System Tray")
         .child(setting_switch_row(
             "gen-start-with-windows",
-            "Windows açıldığında arka planda başlat",
-            "HKCU\\...\\Run üzerinden yönetici izni gerektirmeden otomatik başlar.",
+            "Start in the background when Windows starts",
+            "Starts automatically through HKCU\\...\\Run without administrator rights.",
             cfg.start_with_windows,
             cx.listener(|this, checked: &bool, _, cx| {
                 this.settings.draft.general.start_with_windows = *checked;
@@ -651,8 +650,8 @@ fn render_general_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> imp
         ))
         .child(setting_switch_row(
             "gen-auto-start-buffer",
-            "Motor açıldığında tamponu otomatik başlat",
-            "Oyun dışı masaüstü dahil RAM halka tamponunu hemen etkinleştirir.",
+            "Start the buffer when the engine starts",
+            "Starts buffering in RAM right away, on the desktop as well as in games.",
             cfg.auto_start_buffer,
             cx.listener(|this, checked: &bool, _, cx| {
                 this.settings.draft.general.auto_start_buffer = *checked;
@@ -662,8 +661,8 @@ fn render_general_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> imp
         ))
         .child(setting_switch_row(
             "gen-start-minimized",
-            "Sistem tepsisinde gizli başlat",
-            "Pencere kapalıyken arayüz süreci sonlanır (%0 UI GPU tüketimi).",
+            "Start hidden in the system tray",
+            "The interface process exits when the window is closed (0% UI GPU usage).",
             cfg.start_minimized,
             cx.listener(|this, checked: &bool, _, cx| {
                 this.settings.draft.general.start_minimized = *checked;
@@ -671,33 +670,6 @@ fn render_general_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> imp
                 cx.notify();
             }),
         ));
-
-    if adv {
-        let lang = cfg.language.as_str();
-        let lang_chips = [("auto", "Otomatik"), ("tr", "Türkçe"), ("en", "English")]
-            .into_iter()
-            .enumerate()
-            .map(|(idx, (code, label))| {
-                option_chip(
-                    ("gen-lang-chip", idx),
-                    label,
-                    lang.eq_ignore_ascii_case(code),
-                    cx.listener(move |this, _, _, cx| {
-                        this.settings.draft.general.language = code.to_string();
-                        this.settings.refresh_validation();
-                        cx.notify();
-                    }),
-                )
-            })
-            .collect::<Vec<_>>();
-
-        card = card.child(field_row(
-            "Arayüz Dili",
-            Some("Otomatik mod Windows görüntüleme dilini kullanır."),
-            app.settings.field_error("general.language"),
-            chip_row(lang_chips),
-        ));
-    }
 
     div()
         .flex()
@@ -713,7 +685,7 @@ fn render_video_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl 
 
     let mut monitor_chips = vec![option_chip(
         ("vid-mon-primary", 0usize),
-        "Birincil Monitör (Otomatik)",
+        "Primary Monitor (Automatic)",
         matches!(cfg.capture_target, CaptureTarget::PrimaryMonitor),
         cx.listener(|this, _, _, cx| {
             this.settings.draft.video.capture_target = CaptureTarget::PrimaryMonitor;
@@ -760,7 +732,7 @@ fn render_video_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl 
         .collect::<Vec<_>>();
 
     let res_presets: &[(Option<(u32, u32)>, &str)] = &[
-        (None, "Doğal Çözünürlük"),
+        (None, "Native Resolution"),
         (Some((1280, 720)), "720p (1280×720)"),
         (Some((1920, 1080)), "1080p (1920×1080)"),
         (Some((2560, 1440)), "1440p (2560×1440)"),
@@ -785,29 +757,29 @@ fn render_video_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl 
         })
         .collect::<Vec<_>>();
 
-    let card = section_card("Monitör Yakalama ve Görüntü")
+    let card = section_card("Monitor Capture and Video")
         .child(field_row(
-            "Hedef Monitör",
-            Some("V1 tek monitör odaklıdır; oyun ve masaüstü kesintisiz tamponlanır."),
+            "Target Monitor",
+            Some("V1 records one monitor and buffers games and the desktop continuously."),
             app.settings.field_error("video.capture_target"),
             chip_row(monitor_chips),
         ))
         .child(field_row(
-            "Kare Hızı (FPS)",
-            Some("15–240 FPS aralığı desteklenir."),
+            "Frame Rate (FPS)",
+            Some("Supports 15–240 FPS."),
             app.settings.field_error("video.fps"),
             chip_row(fps_chips),
         ))
         .child(field_row(
-            "Çıkış Çözünürlüğü",
-            Some("Monitör çözünürlüğünden farklıysa GPU üzerinde sıfır-kopya ölçeklenir."),
+            "Output Resolution",
+            Some("Scaled on the GPU with zero-copy when it differs from the monitor resolution."),
             None,
             chip_row(res_chips),
         ))
         .child(setting_switch_row(
             "vid-hdr-tonemap",
-            "Otomatik HDR → SDR Ton Eşleme",
-            "Windows HDR/Auto HDR açık monitörlerde soluk renkleri önler (HLSL FP16→NV12).",
+            "Automatic HDR → SDR Tone Mapping",
+            "Prevents washed-out colors on monitors using Windows HDR/Auto HDR (HLSL FP16→NV12).",
             cfg.hdr_to_sdr_tonemap,
             cx.listener(|this, checked: &bool, _, cx| {
                 this.settings.draft.video.hdr_to_sdr_tonemap = *checked;
@@ -824,9 +796,9 @@ fn render_video_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl 
 
     if adv {
         let scale_chips = [
-            (ScaleFilter::Bilinear, "Bilinear (Hızlı)"),
-            (ScaleFilter::Bicubic, "Bicubic (Dengeli)"),
-            (ScaleFilter::Lanczos, "Lanczos (Keskin)"),
+            (ScaleFilter::Bilinear, "Bilinear (Fast)"),
+            (ScaleFilter::Bicubic, "Bicubic (Balanced)"),
+            (ScaleFilter::Lanczos, "Lanczos (Sharp)"),
         ]
         .into_iter()
         .enumerate()
@@ -844,35 +816,35 @@ fn render_video_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl 
         })
         .collect::<Vec<_>>();
 
-        let adv_card = section_card("Gelişmiş Video Seçenekleri")
+        let adv_card = section_card("Advanced Video Options")
             .child(
                 div()
                     .flex()
                     .flex_wrap()
                     .gap(px(theme::space_lg()))
                     .child(input_field_box(
-                        "Özel Genişlik (px)",
+                        "Custom Width (px)",
                         &app.settings_output_width_input,
                         app.settings.field_error("video.output_width"),
                         160.0,
                     ))
                     .child(input_field_box(
-                        "Özel Yükseklik (px)",
+                        "Custom Height (px)",
                         &app.settings_output_height_input,
                         app.settings.field_error("video.output_height"),
                         160.0,
                     )),
             )
             .child(field_row(
-                "Ölçekleme Filtresi",
+                "Scaling Filter",
                 None,
                 None,
                 chip_row(scale_chips),
             ))
             .child(setting_switch_row(
                 "vid-capture-cursor",
-                "Fare imlecini yakala",
-                "Masaüstü ve oyun kayıtlarında fare imlecini gösterir.",
+                "Capture mouse cursor",
+                "Shows the mouse cursor in desktop and game recordings.",
                 cfg.capture_cursor,
                 cx.listener(|this, checked: &bool, _, cx| {
                     this.settings.draft.video.capture_cursor = *checked;
@@ -895,7 +867,7 @@ fn render_encoder_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> imp
     // GPU adapter chips
     let mut gpu_chips = vec![option_chip(
         ("enc-gpu-auto", 0usize),
-        "Otomatik (En İyi Donanım)",
+        "Automatic (Best Hardware)",
         cfg.preferred_adapter_luid.is_none(),
         cx.listener(|this, _, _, cx| {
             this.settings.draft.encoder.preferred_adapter_luid = None;
@@ -940,27 +912,27 @@ fn render_encoder_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> imp
         })
         .collect::<Vec<_>>();
 
-    let mut base_card = section_card("Donanım Kodlayıcı ve Codec")
+    let mut base_card = section_card("Hardware Encoder and Codec")
         .child(field_row(
-            "GPU Adaptörü",
+            "GPU Adapter",
             Some(
-                "Optimus/Hibrit laptoplarda yakalama ve kodlama adaptörleri otomatik eşleştirilir.",
+                "On hybrid graphics laptops, capture and encoding adapters are matched automatically.",
             ),
             None,
             chip_row(gpu_chips),
         ))
         .child(field_row(
             "Video Codec",
-            Some("AV1 ve HEVC, RTX 40/50 serisinde daha küçük boyutta yüksek kalite sunar."),
+            Some("AV1 and HEVC offer high quality at smaller file sizes on supported graphics cards."),
             None,
             chip_row(codec_chips),
         ));
 
     if !adv {
         let presets: &[(u8, u32, &str)] = &[
-            (18, 35_000, "Yüksek Kalite (CQP 18)"),
-            (20, 20_000, "Dengeli (CQP 20)"),
-            (24, 12_000, "Küçük Dosya (CQP 24)"),
+            (18, 35_000, "High Quality (CQP 18)"),
+            (20, 20_000, "Balanced (CQP 20)"),
+            (24, 12_000, "Small File (CQP 24)"),
         ];
         let preset_chips = presets
             .iter()
@@ -984,8 +956,8 @@ fn render_encoder_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> imp
             .collect::<Vec<_>>();
 
         base_card = base_card.child(field_row(
-            "Kalite Ön Ayarı",
-            Some("Daha ince CBR/VBR, NVENC P1–P7, AQ ve Lookahead için Gelişmiş moda geçin."),
+            "Quality Preset",
+            Some("Switch to Advanced mode for CBR/VBR, NVENC P1–P7, AQ, and Lookahead."),
             app.settings.field_error("encoder.cqp"),
             chip_row(preset_chips),
         ));
@@ -1031,7 +1003,7 @@ fn render_encoder_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> imp
                         .text_xs()
                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                         .text_color(theme::hex(theme::STATUS_RECOVERING))
-                        .child("V1.1 Native Kodlayıcı Yol Haritası"),
+                        .child("V1.1 Native Encoder Roadmap"),
                 )
                 .children(note_rows),
         );
@@ -1040,7 +1012,7 @@ fn render_encoder_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> imp
     if adv {
         let mut backend_chips = vec![option_chip(
             ("enc-backend-auto", 0usize),
-            "Otomatik (Önerilen)",
+            "Automatic (Recommended)",
             cfg.backend.is_none(),
             cx.listener(|this, _, _, cx| {
                 this.settings.draft.encoder.backend = None;
@@ -1080,7 +1052,7 @@ fn render_encoder_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> imp
                         .text_color(theme::text_muted())
                         .tooltip(|win, cx| {
                             Tooltip::new(
-                                "Bu donanım V1'de evrensel Media Foundation HMFT ile çalışır.",
+                                "In V1, this hardware works through the universal Media Foundation HMFT backend.",
                             )
                             .build(win, cx)
                         })
@@ -1091,9 +1063,9 @@ fn render_encoder_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> imp
         }
 
         let rc_chips = [
-            (RateControl::Cqp, "CQP (Sabit Kalite)"),
-            (RateControl::Cbr, "CBR (Sabit Bit Hızı)"),
-            (RateControl::Vbr, "VBR (Değişken)"),
+            (RateControl::Cqp, "CQP (Constant Quality)"),
+            (RateControl::Cbr, "CBR (Constant Bitrate)"),
+            (RateControl::Vbr, "VBR (Variable)"),
         ]
         .into_iter()
         .enumerate()
@@ -1116,7 +1088,7 @@ fn render_encoder_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> imp
             .map(|secs| {
                 option_chip(
                     ("enc-kf-chip", secs as usize),
-                    format!("{secs} sn"),
+                    format!("{secs} s"),
                     cfg.keyframe_interval_secs == secs,
                     cx.listener(move |this, _, _, cx| {
                         this.settings.draft.encoder.keyframe_interval_secs = secs;
@@ -1127,15 +1099,15 @@ fn render_encoder_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> imp
             })
             .collect::<Vec<_>>();
 
-        let mut adv_card = section_card("Oran Kontrolü ve Gelişmiş Kodlayıcı")
+        let mut adv_card = section_card("Rate Control and Advanced Encoder")
             .child(field_row(
                 "Encoder Backend",
-                Some("Native NVENC kullanılamazsa motor otomatik Media Foundation HMFT yedeğine geçer."),
+                Some("If native NVENC is unavailable, the engine falls back to Media Foundation HMFT."),
                 None,
                 chip_row(backend_chips),
             ))
             .child(field_row(
-                "Oran Kontrolü",
+                "Rate Control",
                 None,
                 None,
                 chip_row(rc_chips),
@@ -1146,27 +1118,27 @@ fn render_encoder_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> imp
                     .flex_wrap()
                     .gap(px(theme::space_lg()))
                     .child(input_field_box(
-                        "CQP Değeri (1–51)",
+                        "CQP Value (1–51)",
                         &app.settings_cqp_input,
                         app.settings.field_error("encoder.cqp"),
                         160.0,
                     ))
                     .child(input_field_box(
-                        "Bit Hızı (kbps)",
+                        "Bitrate (kbps)",
                         &app.settings_bitrate_input,
                         app.settings.field_error("encoder.bitrate_kbps"),
                         180.0,
                     ))
                     .child(input_field_box(
-                        "Maks Bit Hızı (kbps)",
+                        "Max Bitrate (kbps)",
                         &app.settings_max_bitrate_input,
                         app.settings.field_error("encoder.max_bitrate_kbps"),
                         180.0,
                     )),
             )
             .child(field_row(
-                "Keyframe (IDR) Aralığı",
-                Some("Kayıpsız kırpma ve halka tampon temizliği bu sınırlara hizalanır."),
+                "Keyframe (IDR) Interval",
+                Some("Lossless trimming and buffer eviction align to these boundaries."),
                 app.settings.field_error("encoder.keyframe_interval_secs"),
                 chip_row(kf_chips),
             ));
@@ -1219,9 +1191,9 @@ fn render_nvenc_subpanel(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl
     .collect::<Vec<_>>();
 
     let tuning_chips = [
-        (NvencTuning::HighQuality, "Yüksek Kalite"),
-        (NvencTuning::LowLatency, "Düşük Gecikme"),
-        (NvencTuning::UltraLowLatency, "Ultra Düşük Gecikme"),
+        (NvencTuning::HighQuality, "High Quality"),
+        (NvencTuning::LowLatency, "Low Latency"),
+        (NvencTuning::UltraLowLatency, "Ultra Low Latency"),
     ]
     .into_iter()
     .enumerate()
@@ -1240,9 +1212,9 @@ fn render_nvenc_subpanel(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl
     .collect::<Vec<_>>();
 
     let mp_chips = [
-        (NvencMultipass::Disabled, "Kapalı"),
-        (NvencMultipass::QuarterResolution, "Çeyrek Çözünürlük"),
-        (NvencMultipass::FullResolution, "Tam Çözünürlük"),
+        (NvencMultipass::Disabled, "Off"),
+        (NvencMultipass::QuarterResolution, "Quarter Resolution"),
+        (NvencMultipass::FullResolution, "Full Resolution"),
     ]
     .into_iter()
     .enumerate()
@@ -1277,7 +1249,7 @@ fn render_nvenc_subpanel(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl
 
     subpanel_box("NVIDIA NVENC (Native)")
         .child(field_row(
-            "Preset (P1 En Hızlı — P7 En Yüksek Kalite)",
+            "Preset (P1 Fastest — P7 Highest Quality)",
             None,
             None,
             chip_row(preset_chips),
@@ -1293,7 +1265,7 @@ fn render_nvenc_subpanel(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl
         .child(setting_switch_row(
             "nvenc-lookahead",
             "Lookahead",
-            "Dinamik B-frame yerleşimi için ileri bakış analizi.",
+            "Analyzes upcoming frames to place B-frames dynamically.",
             nv.lookahead,
             cx.listener(|this, checked: &bool, _, cx| {
                 this.settings.draft.encoder.nvenc.lookahead = *checked;
@@ -1304,7 +1276,7 @@ fn render_nvenc_subpanel(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl
         .child(setting_switch_row(
             "nvenc-aq",
             "Psycho-Visual Tuning (Spatial/Temporal AQ)",
-            "Düşük bit hızında koyu sahne ve detay kalitesini iyileştirir.",
+            "Improves dark scenes and detail at low bitrates.",
             nv.psycho_visual_aq,
             cx.listener(|this, checked: &bool, _, cx| {
                 this.settings.draft.encoder.nvenc.psycho_visual_aq = *checked;
@@ -1334,7 +1306,7 @@ fn render_hmft_subpanel(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl 
         .collect::<Vec<_>>();
 
     let profile_chips = [
-        (VideoProfile::Auto, "Otomatik"),
+        (VideoProfile::Auto, "Automatic"),
         (VideoProfile::Main, "Main"),
         (VideoProfile::High, "High"),
         (VideoProfile::Main10, "Main10"),
@@ -1370,14 +1342,14 @@ fn render_hmft_subpanel(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl 
         })
         .collect::<Vec<_>>();
 
-    subpanel_box("Media Foundation HMFT (Evrensel GPU Tabanı)")
+    subpanel_box("Media Foundation HMFT (Universal GPU Backend)")
         .child(field_row(
-            "Kalite / Hız Dengesi (0–100)",
+            "Quality / Speed Balance (0–100)",
             None,
             app.settings.field_error("encoder.hmft.quality_vs_speed"),
             chip_row(qvs_chips),
         ))
-        .child(field_row("Profil", None, None, chip_row(profile_chips)))
+        .child(field_row("Profile", None, None, chip_row(profile_chips)))
         .child(field_row(
             "B-Frames",
             None,
@@ -1386,8 +1358,8 @@ fn render_hmft_subpanel(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl 
         ))
         .child(setting_switch_row(
             "hmft-low-latency",
-            "Düşük Gecikme Modu",
-            "CODECAPI_AVLowLatencyMode etkinleştirir.",
+            "Low Latency Mode",
+            "Enables CODECAPI_AVLowLatencyMode.",
             hmft.low_latency,
             cx.listener(|this, checked: &bool, _, cx| {
                 this.settings.draft.encoder.hmft.low_latency = *checked;
@@ -1406,7 +1378,7 @@ fn render_audio_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl 
     let mode_chips = vec![
         option_chip(
             ("aud-mode-single", 0usize),
-            "Tek Kanal (Varsayılan)",
+            "Single Track (Default)",
             audio.mode == AudioMode::SingleMix,
             cx.listener(|this, _, _, cx| {
                 this.settings.set_audio_mode(AudioMode::SingleMix);
@@ -1415,7 +1387,7 @@ fn render_audio_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl 
         ),
         option_chip(
             ("aud-mode-multi", 1usize),
-            "Çok Kanallı (6 Kanal)",
+            "Multi-Track (6 Tracks)",
             audio.mode == AudioMode::MultiTrack,
             cx.listener(|this, _, _, cx| {
                 this.settings.set_audio_mode(AudioMode::MultiTrack);
@@ -1425,16 +1397,16 @@ fn render_audio_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl 
     ];
 
     let mut out = div().flex().flex_col().gap(px(theme::space_lg())).child(
-        section_card("Ses Kanal Modu").child(field_row(
-            "Kayıt Modu",
-            Some("Tek Kanal sistem + mikrofonu tek stereo izde birleştirir; Çok Kanallı her kaynağı 6 izde ayırır."),
+        section_card("Audio Track Mode").child(field_row(
+            "Recording Mode",
+            Some("Single Track mixes system audio and microphone into one stereo track. Multi-Track routes sources across 6 tracks."),
             app.settings.field_error("audio.sources"),
             chip_row(mode_chips),
         )),
     );
 
     // Sources card
-    let mut sources_card = section_card("Ses Kaynakları");
+    let mut sources_card = section_card("Audio Sources");
     for (idx, source) in audio.sources.iter().enumerate() {
         sources_card = sources_card.child(render_audio_source_row(app, idx, source, adv, cx));
     }
@@ -1454,7 +1426,7 @@ fn render_audio_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl 
         let codec_chips = vec![
             option_chip(
                 ("aud-codec-chip", 0usize),
-                "AAC (Varsayılan)",
+                "AAC (Default)",
                 audio.codec == AudioCodec::Aac,
                 cx.listener(|this, _, _, cx| {
                     this.settings.draft.audio.codec = AudioCodec::Aac;
@@ -1503,7 +1475,7 @@ fn render_audio_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl 
             .collect::<Vec<_>>();
 
         out = out.child(
-            section_card("Ses Kodlama Parametreleri")
+            section_card("Audio Encoding Settings")
                 .child(field_row(
                     "Codec",
                     None,
@@ -1511,13 +1483,13 @@ fn render_audio_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl 
                     chip_row(codec_chips),
                 ))
                 .child(field_row(
-                    "Örnekleme Hızı",
+                    "Sample Rate",
                     None,
                     app.settings.field_error("audio.sample_rate"),
                     chip_row(sr_chips),
                 ))
                 .child(field_row(
-                    "Kanal Bit Hızı",
+                    "Track Bitrate",
                     None,
                     app.settings.field_error("audio.bitrate_kbps"),
                     chip_row(br_chips),
@@ -1583,7 +1555,7 @@ fn render_audio_source_row(
                 .gap(px(theme::space_sm()))
                 .child(
                     Switch::new(("aud-src-mute", idx))
-                        .label(if muted { "Susturuldu" } else { "Açık" })
+                        .label(if muted { "Muted" } else { "On" })
                         .checked(!muted)
                         .on_click(cx.listener(move |this, active: &bool, _, cx| {
                             this.settings.set_source_muted(idx, !*active);
@@ -1619,7 +1591,7 @@ fn render_audio_source_row(
         AudioSourceConfig::DesktopLoopback { device_id, .. } => {
             let mut dev_chips = vec![option_chip(
                 ("aud-out-default", idx),
-                "Sistem Varsayılanı",
+                "System Default",
                 device_id.is_none(),
                 cx.listener(move |this, _, _, cx| {
                     this.settings.set_source_device_id(idx, None);
@@ -1640,7 +1612,7 @@ fn render_audio_source_row(
                     }),
                 ));
             }
-            box_el = box_el.child(field_row("Çıkış Aygıtı", None, None, chip_row(dev_chips)));
+            box_el = box_el.child(field_row("Output Device", None, None, chip_row(dev_chips)));
         }
         AudioSourceConfig::Microphone {
             device_id,
@@ -1649,7 +1621,7 @@ fn render_audio_source_row(
         } => {
             let mut dev_chips = vec![option_chip(
                 ("aud-in-default", idx),
-                "Sistem Varsayılanı",
+                "System Default",
                 device_id.is_none(),
                 cx.listener(move |this, _, _, cx| {
                     this.settings.set_source_device_id(idx, None);
@@ -1670,11 +1642,11 @@ fn render_audio_source_row(
                     }),
                 ));
             }
-            box_el = box_el.child(field_row("Giriş Aygıtı", None, None, chip_row(dev_chips)));
+            box_el = box_el.child(field_row("Input Device", None, None, chip_row(dev_chips)));
 
             if adv {
                 let gate_opts: &[(Option<f32>, &str)] = &[
-                    (None, "Kapalı"),
+                    (None, "Off"),
                     (Some(-60.0), "-60 dB"),
                     (Some(-48.0), "-48 dB"),
                     (Some(-40.0), "-40 dB"),
@@ -1701,7 +1673,7 @@ fn render_audio_source_row(
                     })
                     .collect::<Vec<_>>();
                 box_el = box_el.child(field_row(
-                    "Gürültü Kapısı",
+                    "Noise Gate",
                     None,
                     app.settings
                         .field_error(&format!("audio.sources[{idx}].noise_gate_db")),
@@ -1712,7 +1684,7 @@ fn render_audio_source_row(
         AudioSourceConfig::AppProcessInclude { .. } => {}
     }
 
-    box_el.child(field_row("Kazanç", None, gain_err, chip_row(gain_chips)))
+    box_el.child(field_row("Gain", None, gain_err, chip_row(gain_chips)))
 }
 
 fn render_six_track_matrix(
@@ -1727,7 +1699,7 @@ fn render_six_track_matrix(
             .text_xs()
             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
             .text_color(theme::text_muted())
-            .child("Kaynak")
+            .child("Source")
             .into_any_element(),
     ];
     for (t_idx, name) in track_names.iter().enumerate() {
@@ -1793,12 +1765,12 @@ fn render_six_track_matrix(
         })
         .collect::<Vec<_>>();
 
-    section_card("6 Kanallı Ses Yönlendirme Matrisi")
+    section_card("6-Track Audio Routing Matrix")
         .child(
             div()
                 .text_xs()
                 .text_color(theme::text_secondary())
-                .child("Her kaynağı 1–6 arasındaki bağımsız ses kanallarına yönlendirin."),
+                .child("Route each source to independent audio tracks 1–6."),
         )
         .child(
             div()
@@ -1816,7 +1788,7 @@ fn render_process_loopback_card(
     supported: bool,
     cx: &mut Context<RetraceApp>,
 ) -> impl IntoElement {
-    let mut card = section_card("Uygulama Bazlı Ses (WASAPI Process Loopback)");
+    let mut card = section_card("Per-App Audio (WASAPI Process Loopback)");
 
     if !supported {
         card = card.child(
@@ -1838,12 +1810,12 @@ fn render_process_loopback_card(
     let exclude_current = app
         .settings
         .desktop_exclude_process()
-        .map(|s| format!("Hariç tutulan: {s}"))
-        .unwrap_or_else(|| "Şu an hariç tutulan uygulama yok.".to_string());
+        .map(|s| format!("Excluded: {s}"))
+        .unwrap_or_else(|| "No app is excluded.".to_string());
 
     let mut exclude_btn = Button::new("apply-desktop-exclude-btn")
         .outline()
-        .label("Hariç Tut")
+        .label("Exclude")
         .disabled(!supported)
         .on_click(cx.listener(|this, _, _, cx| {
             let name = this
@@ -1862,7 +1834,7 @@ fn render_process_loopback_card(
 
     let mut add_btn = Button::new("add-app-loopback-btn")
         .primary()
-        .label("+ Uygulama Ekle")
+        .label("+ Add App")
         .disabled(!supported)
         .on_click(cx.listener(|this, _, _, cx| {
             let name = this.settings_app_include_input.read(cx).value().to_string();
@@ -1890,7 +1862,7 @@ fn render_process_loopback_card(
                     .text_xs()
                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                     .text_color(theme::text_primary())
-                    .child("Masaüstü Sesinden Hariç Tut (En Fazla 1 Uygulama)"),
+                    .child("Exclude from Desktop Audio (1 App Maximum)"),
             )
             .child(
                 div()
@@ -1920,7 +1892,7 @@ fn render_process_loopback_card(
                     .children(app.settings.desktop_exclude_process().is_some().then(|| {
                         Button::new("clear-desktop-exclude-btn")
                             .ghost()
-                            .label("Temizle")
+                            .label("Clear")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 let _ = this.settings.set_desktop_exclude_process(None);
                                 this.settings_inputs_need_sync = true;
@@ -1942,7 +1914,7 @@ fn render_process_loopback_card(
                     .text_xs()
                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                     .text_color(theme::text_primary())
-                    .child("Ayrı Uygulama Kaynağı Ekle (ör. Oyun.exe, Sohbet.exe)"),
+                    .child("Add a Separate App Source (e.g. Game.exe, Chat.exe)"),
             )
             .child(
                 div()
@@ -1975,9 +1947,9 @@ fn render_replay_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl
         .into_iter()
         .map(|secs| {
             let label = if secs >= 60 {
-                format!("{} dk", secs / 60)
+                format!("{} min", secs / 60)
             } else {
-                format!("{secs} sn")
+                format!("{secs} s")
             };
             option_chip(
                 ("rep-dur-chip", secs as usize),
@@ -1994,7 +1966,7 @@ fn render_replay_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl
         .collect::<Vec<_>>();
 
     let container_chips = [
-        (ContainerFormat::Fmp4, "fMP4 (Çökme Korumalı)"),
+        (ContainerFormat::Fmp4, "fMP4 (Crash-Safe)"),
         (ContainerFormat::Mkv, "MKV (Matroska)"),
     ]
     .into_iter()
@@ -2014,10 +1986,10 @@ fn render_replay_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl
     .collect::<Vec<_>>();
 
     let mut out = div().flex().flex_col().gap(px(theme::space_lg())).child(
-        section_card("RAM Halka Tamponu ve Çıktı")
+        section_card("RAM Ring Buffer and Output")
             .child(field_row(
-                "Tekrar Süresi (15–600 sn)",
-                Some("Disk yazımı yalnızca kayıt kısayoluna basıldığında gerçekleşir (sıfır SSD aşınması)."),
+                "Replay Length (15–600 s)",
+                Some("Recordings are written to disk only when you save a clip."),
                 app.settings.field_error("replay.duration_secs"),
                 div()
                     .flex()
@@ -2032,13 +2004,13 @@ fn render_replay_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl
                     ),
             ))
             .child(field_row(
-                "Klip Dosya Formatı",
+                "Clip File Format",
                 None,
                 None,
                 chip_row(container_chips),
             ))
             .child(input_field_box(
-                "Çıktı Klasörü",
+                "Output Folder",
                 &app.settings_output_dir_input,
                 app.settings.field_error("replay.output_dir"),
                 460.0,
@@ -2064,10 +2036,10 @@ fn render_replay_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl
             .collect::<Vec<_>>();
 
         out = out.child(
-            section_card("Gelişmiş Tampon Ayarları")
+            section_card("Advanced Buffer Settings")
                 .child(field_row(
-                    "Maksimum RAM Tavanı (128–8192 MB)",
-                    Some("Sınır aşılırsa en eski tam GOP temizlenir."),
+                    "Maximum RAM Limit (128–8192 MB)",
+                    Some("The oldest complete GOP is removed when the limit is exceeded."),
                     app.settings.field_error("replay.max_memory_mb"),
                     div()
                         .flex()
@@ -2082,7 +2054,7 @@ fn render_replay_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl
                         ),
                 ))
                 .child(input_field_box(
-                    "Dosya Adı Şablonu ({date}, {time}, {app})",
+                    "File Name Template ({date}, {time}, {app})",
                     &app.settings_filename_template_input,
                     app.settings.field_error("replay.filename_template"),
                     360.0,
@@ -2091,7 +2063,7 @@ fn render_replay_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl
                     div()
                         .text_xs()
                         .text_color(theme::text_muted())
-                        .child(format!("Önizleme: {}", app.settings.filename_preview())),
+                        .child(format!("Preview: {}", app.settings.filename_preview())),
                 ),
         );
     }
@@ -2124,11 +2096,11 @@ fn hotkey_recorder_row(
     };
 
     let display_text = if listening {
-        "Tuş kombinasyonuna basın… (İptal: Esc)".to_string()
+        "Press a key combination… (Esc to cancel)".to_string()
     } else if let Some(val) = current_value.filter(|v| !v.trim().is_empty()) {
         val.to_string()
     } else {
-        "Atanmadı — tıklayıp tuşa basın".to_string()
+        "Not set — click and press a key".to_string()
     };
 
     let (btn_bg, btn_border, btn_fg) = if listening {
@@ -2192,7 +2164,7 @@ fn hotkey_recorder_row(
     if listening {
         controls = controls.child(
             Button::new(("hotkey-cancel", slot as usize))
-                .label("İptal")
+                .label("Cancel")
                 .ghost()
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.cancel_hotkey_capture(cx);
@@ -2201,7 +2173,7 @@ fn hotkey_recorder_row(
     } else if slot.is_optional() && current_value.is_some() {
         controls = controls.child(
             Button::new(("hotkey-clear", slot as usize))
-                .label("Temizle")
+                .label("Clear")
                 .ghost()
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.apply_hotkey_chord(slot, None, cx);
@@ -2215,13 +2187,13 @@ fn hotkey_recorder_row(
                 theme::text_secondary(),
                 theme::bg_elevated(),
                 theme::border_subtle(),
-                "Kontrol ediliyor…".to_string(),
+                "Checking…".to_string(),
             ),
             HotkeyAvailabilityState::Available => (
                 theme::hex(theme::STATUS_ACTIVE),
                 theme::hexa(theme::STATUS_ACTIVE_BG),
                 theme::hexa(theme::STATUS_ACTIVE_BORDER),
-                "✓ Kullanılabilir".to_string(),
+                "✓ Available".to_string(),
             ),
             HotkeyAvailabilityState::Conflict(reason) => (
                 theme::hex(theme::STATUS_RECOVERING),
@@ -2276,18 +2248,18 @@ fn render_hotkeys_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> imp
         })
         .collect::<Vec<_>>();
 
-    let mut card = section_card("Küresel Kısayollar")
+    let mut card = section_card("Global Hotkeys")
         .child(hotkey_recorder_row(
             app,
             HotkeyCaptureSlot::SaveReplay,
-            "Klip Kaydet",
-            "Kutuya tıklayın ve istediğiniz tuş kombinasyonuna basın (yazı yazmanıza gerek yok).",
+            "Save Clip",
+            "Click the box and press the key combination you want.",
             Some(hk.save_replay.as_str()),
             cx,
         ))
         .child(field_row(
-            "Çakışma Riski Düşük Öneriler",
-            Some("Seçtiğinizde arka plan motoru tuşun boş olup olmadığını güvenle test eder."),
+            "Suggestions with Low Conflict Risk",
+            Some("When you select one, the background engine checks whether it is available."),
             None,
             chip_row(recommended_chips),
         ));
@@ -2304,7 +2276,7 @@ fn render_hotkeys_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> imp
                 .text_xs()
                 .text_color(theme::hex(theme::STATUS_RECOVERING))
                 .child(format!(
-                    "⚠ Kısayol Çakışması: {conflict} — Yukarıdan farklı bir tuş kombinasyonu atayın."
+                    "⚠ Hotkey Conflict: {conflict} — Set a different key combination above."
                 )),
         );
     }
@@ -2317,27 +2289,27 @@ fn render_hotkeys_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> imp
 
     if adv {
         out = out.child(
-            section_card("Ek Kısayollar ve Yedek Algılama")
+            section_card("Additional Hotkeys and Fallback Detection")
                 .child(hotkey_recorder_row(
                     app,
                     HotkeyCaptureSlot::ToggleBuffer,
-                    "Tampon Aç/Kapat (isteğe bağlı)",
-                    "Tıklayıp tuşa basın; temizlemek için Backspace/Delete veya Temizle kullanın.",
+                    "Toggle Buffer (Optional)",
+                    "Click and press a key. Use Backspace, Delete, or Clear to remove it.",
                     hk.toggle_buffer.as_deref(),
                     cx,
                 ))
                 .child(hotkey_recorder_row(
                     app,
                     HotkeyCaptureSlot::ToggleMicMute,
-                    "Mikrofon Sustur/Aç (isteğe bağlı)",
-                    "Tıklayıp tuşa basın; temizlemek için Backspace/Delete veya Temizle kullanın.",
+                    "Mute/Unmute Microphone (Optional)",
+                    "Click and press a key. Use Backspace, Delete, or Clear to remove it.",
                     hk.toggle_mic_mute.as_deref(),
                     cx,
                 ))
                 .child(setting_switch_row(
                     "hk-raw-input",
-                    "WM_INPUT Ham Girdi Yedeği",
-                    "Kısayol çakışması durumunda ham klavye olaylarını dinler (Anti-Cheat güvenli).",
+                    "WM_INPUT Raw Input Fallback",
+                    "Listens for raw keyboard events if a hotkey conflicts (Anti-Cheat safe).",
                     hk.use_raw_input_fallback,
                     cx.listener(|this, checked: &bool, _, cx| {
                         this.settings.draft.hotkeys.use_raw_input_fallback = *checked;
@@ -2359,10 +2331,10 @@ fn render_notifications_section(
     let adv = app.settings.is_advanced();
 
     let corner_chips = [
-        (NotificationCorner::TopLeft, "Sol Üst"),
-        (NotificationCorner::TopRight, "Sağ Üst"),
-        (NotificationCorner::BottomLeft, "Sol Alt"),
-        (NotificationCorner::BottomRight, "Sağ Alt"),
+        (NotificationCorner::TopLeft, "Top Left"),
+        (NotificationCorner::TopRight, "Top Right"),
+        (NotificationCorner::BottomLeft, "Bottom Left"),
+        (NotificationCorner::BottomRight, "Bottom Right"),
     ]
     .into_iter()
     .enumerate()
@@ -2381,11 +2353,11 @@ fn render_notifications_section(
     .collect::<Vec<_>>();
 
     let mut out = div().flex().flex_col().gap(px(theme::space_lg())).child(
-        section_card("Görsel ve Sesli Geri Bildirim")
+        section_card("Visual and Sound Feedback")
             .child(setting_switch_row(
                 "notif-overlay",
-                "Şeffaf Köşe Bildirimi",
-                "Tıklamaları geçiren, odağı çalmayan bildirim hapı (WS_EX_NOACTIVATE).",
+                "Transparent Corner Notification",
+                "Click-through notification that does not take focus (WS_EX_NOACTIVATE).",
                 notif.overlay_enabled,
                 cx.listener(|this, checked: &bool, _, cx| {
                     this.settings.draft.notifications.overlay_enabled = *checked;
@@ -2394,15 +2366,15 @@ fn render_notifications_section(
                 }),
             ))
             .child(field_row(
-                "Ekran Köşesi",
+                "Screen Corner",
                 None,
                 None,
                 chip_row(corner_chips),
             ))
             .child(setting_switch_row(
                 "notif-chime",
-                "Kayıt Onay Sesi",
-                "Klip kaydedildiğinde kısa ve hafif onay tonu çalar.",
+                "Save Sound",
+                "Plays a short, soft tone when a clip is saved.",
                 notif.chime_enabled,
                 cx.listener(|this, checked: &bool, _, cx| {
                     this.settings.draft.notifications.chime_enabled = *checked;
@@ -2431,23 +2403,23 @@ fn render_notifications_section(
             .collect::<Vec<_>>();
 
         out = out.child(
-            section_card("Gelişmiş Bildirim Ayarları")
+            section_card("Advanced Notification Settings")
                 .child(input_field_box(
-                    "Görünme Süresi (500–10000 ms)",
+                    "Display Duration (500–10000 ms)",
                     &app.settings_notif_duration_input,
                     app.settings.field_error("notifications.duration_ms"),
                     200.0,
                 ))
                 .child(field_row(
-                    "Onay Sesi Seviyesi",
+                    "Save Sound Volume",
                     None,
                     app.settings.field_error("notifications.chime_volume"),
                     chip_row(vol_chips),
                 ))
                 .child(setting_switch_row(
                     "notif-toast-fallback",
-                    "Windows Toast Yedeği",
-                    "Özel tam ekran (exclusive fullscreen) oyunlarda ek sistem bildirimi gönderir.",
+                    "Windows Toast Fallback",
+                    "Sends an additional system notification in exclusive fullscreen games.",
                     notif.windows_toast_fallback,
                     cx.listener(|this, checked: &bool, _, cx| {
                         this.settings.draft.notifications.windows_toast_fallback = *checked;
@@ -2472,19 +2444,19 @@ fn render_sticky_bottom_bar(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> i
         div()
             .text_xs()
             .text_color(theme::hex(theme::STATUS_RECOVERING))
-            .child("⚠ Motor bağlı değil — değişiklikler kaydedilemiyor.")
+            .child("⚠ Engine not connected — changes cannot be saved.")
     } else if !config_loaded {
         div()
             .text_xs()
             .text_color(theme::hex(theme::STATUS_RECOVERING))
-            .child("Ayarlar motordan yükleniyor…")
+            .child("Loading settings from the engine…")
     } else if err_count > 0 {
         div()
             .text_xs()
             .font_weight(gpui_kit::FontWeight::MEDIUM)
             .text_color(theme::hex(theme::STATUS_ERROR))
             .child(format!(
-                "⚠ {err_count} doğrulama hatası — kaydetmeden önce düzeltin."
+                "⚠ Validation errors: {err_count}. Fix them before saving."
             ))
     } else if let Some((is_err, ref msg)) = app.settings.status_notice {
         div()
@@ -2501,18 +2473,18 @@ fn render_sticky_bottom_bar(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> i
             .text_xs()
             .font_weight(gpui_kit::FontWeight::MEDIUM)
             .text_color(theme::hex(theme::STATUS_RECOVERING))
-            .child("● Kaydedilmemiş değişiklikler var")
+            .child("● You have unsaved changes")
     } else {
         div()
             .text_xs()
             .text_color(theme::text_muted())
-            .child("Tüm ayarlar güncel.")
+            .child("All settings are up to date.")
     };
 
     let apply_label = if app.settings.save_in_flight {
-        "Kaydediliyor…"
+        "Saving…"
     } else {
-        "Kaydet & Uygula"
+        "Save & Apply"
     };
 
     div()
@@ -2537,7 +2509,7 @@ fn render_sticky_bottom_bar(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> i
                 .child(
                     Button::new("settings-revert-btn")
                         .outline()
-                        .label("Değişiklikleri Geri Al")
+                        .label("Revert Changes")
                         .disabled(!can_revert)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.revert_settings(cx);
