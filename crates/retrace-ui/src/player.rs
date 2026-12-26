@@ -1,0 +1,1613 @@
+//! Decoupled clip gallery filtering, lossless GOP trim state, background video player controller,
+//! Windows D3D11VA/WASAPI playback helpers, and file-manager/clipboard actions.
+//!
+//! Pure state types ([`TrimRangeState`], [`ClipsFilterState`], [`PlayerSnapshot`]) and the
+//! [`ClipPlayerController`] background worker run cleanly without a display server or GPU so
+//! unit and integration tests execute headlessly.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use gpui_kit::RenderImage;
+use image::{Frame, RgbaImage};
+use retrace_core::{ClockUs, RetraceError};
+use retrace_gallery::{ClipRecord, DEFAULT_QUERY_LIMIT, GalleryFilter, GalleryStore};
+use retrace_media::{
+    AudioExportMode, ClipDecoder, DecodedVideoFrame, LosslessTrimmer, ProbedAudioTrack, TrimResult,
+};
+use smallvec::smallvec;
+
+/// Minimum allowed trim selection window in milliseconds (`500 ms`), unless the clip itself is
+/// shorter than `500 ms`.
+pub const MIN_TRIM_WINDOW_MS: u64 = 500;
+
+/// Default target bitrate in kbps for Discord-compatible stereo AAC-LC audio downmix exports.
+pub const DEFAULT_DOWNMIX_BITRATE_KBPS: u32 = 192;
+
+/// Maximum preview frame width uploaded to GPUI's texture atlas.
+pub const MAX_PREVIEW_WIDTH: u32 = 1280;
+
+/// Maximum preview frame height uploaded to GPUI's texture atlas.
+pub const MAX_PREVIEW_HEIGHT: u32 = 720;
+
+/// Maximum time the worker waits for incoming commands while playing before checking pacing.
+const PLAY_POLL_SLICE: Duration = Duration::from_millis(8);
+
+/// Lag threshold past which frame sleeping is skipped to catch up gently.
+const FRAME_LATE_SKIP_SLEEP_US: i64 = 50_000;
+
+/// Lag threshold past which the playback clock origin is resynchronized to avoid fast-forward.
+const FRAME_RESYNC_ORIGIN_US: i64 = 250_000;
+
+/// Snapshot returned from a background `GalleryStore` query.
+#[derive(Debug, Clone, Default)]
+pub struct GallerySnapshot {
+    /// Filtered clips ordered newest-first.
+    pub clips: Vec<ClipRecord>,
+    /// Distinct sorted application names present in the gallery index.
+    pub app_names: Vec<String>,
+}
+
+/// Decoupled sidebar search and application filter state for the Clip Gallery.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClipsFilterState {
+    /// Free-text substring matched against clip filename or application name.
+    pub search_query: String,
+    /// Optional exact application filter (`None` means `Tümü`).
+    pub selected_app: Option<String>,
+}
+
+impl ClipsFilterState {
+    /// Updates the search text.
+    pub fn set_search_query(&mut self, query: impl Into<String>) {
+        self.search_query = query.into();
+    }
+
+    /// Updates the selected application filter, normalizing blank strings to `None`.
+    pub fn set_selected_app(&mut self, app: Option<String>) {
+        self.selected_app = app.and_then(|s| {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        });
+    }
+
+    /// Clears both search query and application filter.
+    pub fn clear(&mut self) {
+        self.search_query.clear();
+        self.selected_app = None;
+    }
+
+    /// Converts this UI filter state into a [`GalleryFilter`] for [`GalleryStore::query`].
+    pub fn to_gallery_filter(&self) -> GalleryFilter {
+        let search = {
+            let trimmed = self.search_query.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        };
+        let app_name = self.selected_app.as_deref().and_then(|app| {
+            let trimmed = app.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        });
+        GalleryFilter {
+            search,
+            app_name,
+            limit: DEFAULT_QUERY_LIMIT,
+            offset: 0,
+        }
+    }
+}
+
+/// Interactive GOP-snapped trim range and multi-track export configuration for the selected clip.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrimRangeState {
+    /// Total clip duration in milliseconds.
+    pub duration_ms: u64,
+    /// Requested trim start timestamp in milliseconds.
+    pub start_ms: u64,
+    /// Requested trim end timestamp in milliseconds.
+    pub end_ms: u64,
+    /// Display names of audio tracks present in the clip (in container order).
+    pub track_names: Vec<String>,
+    /// Per-track inclusion toggles controlling both live preview audio and trim export.
+    pub enabled_tracks: Vec<bool>,
+    /// Whether to downmix selected tracks into a single stereo AAC stream (Discord compatibility).
+    pub downmix_to_stereo: bool,
+}
+
+impl TrimRangeState {
+    /// Creates default trim state spanning the full clip with all tracks enabled and stereo
+    /// Discord-ready AAC downmix selected by default.
+    pub fn for_clip(duration_ms: u64, track_names: Vec<String>) -> Self {
+        let enabled_tracks = vec![true; track_names.len()];
+        Self {
+            duration_ms,
+            start_ms: 0,
+            end_ms: duration_ms,
+            track_names,
+            enabled_tracks,
+            downmix_to_stereo: true,
+        }
+    }
+
+    #[inline]
+    fn min_window_ms(&self) -> u64 {
+        self.duration_ms.min(MIN_TRIM_WINDOW_MS)
+    }
+
+    /// Sets the trim start timestamp, clamping strictly within `[0, duration_ms]` while keeping
+    /// at least [`MIN_TRIM_WINDOW_MS`] (or the full clip duration when shorter).
+    pub fn set_start_ms(&mut self, ms: u64) {
+        let max_start = self.end_ms.saturating_sub(self.min_window_ms());
+        self.start_ms = ms.min(max_start).min(self.duration_ms);
+    }
+
+    /// Sets the trim end timestamp, clamping strictly within `[0, duration_ms]` while keeping
+    /// at least [`MIN_TRIM_WINDOW_MS`] (or the full clip duration when shorter).
+    pub fn set_end_ms(&mut self, ms: u64) {
+        let min_end = self
+            .start_ms
+            .saturating_add(self.min_window_ms())
+            .min(self.duration_ms);
+        self.end_ms = ms.clamp(min_end, self.duration_ms);
+    }
+
+    /// Enables or disables the audio track at zero-based index `idx` (out-of-bounds ignored).
+    pub fn set_track_enabled(&mut self, idx: usize, enabled: bool) {
+        if let Some(slot) = self.enabled_tracks.get_mut(idx) {
+            *slot = enabled;
+        }
+    }
+
+    /// Toggles the audio track at zero-based index `idx` (out-of-bounds ignored).
+    pub fn toggle_track(&mut self, idx: usize) {
+        if let Some(slot) = self.enabled_tracks.get_mut(idx) {
+            *slot = !*slot;
+        }
+    }
+
+    /// Returns whether track `idx` is currently enabled.
+    #[inline]
+    pub fn is_track_enabled(&self, idx: usize) -> bool {
+        self.enabled_tracks.get(idx).copied().unwrap_or(false)
+    }
+
+    /// Returns the sorted zero-based logical indices of all currently enabled audio tracks.
+    pub fn enabled_track_indices(&self) -> Vec<u8> {
+        self.enabled_tracks
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, &enabled)| {
+                if enabled {
+                    u8::try_from(idx).ok()
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    /// Switches between stereo AAC downmix (`true`) and separate stream-copied tracks (`false`).
+    pub fn set_downmix_to_stereo(&mut self, downmix: bool) {
+        self.downmix_to_stereo = downmix;
+    }
+
+    /// Builds the [`AudioExportMode`] passed to [`LosslessTrimmer::trim_clip`].
+    pub fn export_audio_mode(&self) -> AudioExportMode {
+        let track_indices = self.enabled_track_indices();
+        if track_indices.is_empty() {
+            AudioExportMode::MuteAll
+        } else if self.downmix_to_stereo {
+            AudioExportMode::DownmixStereoAac {
+                track_indices,
+                bitrate_kbps: DEFAULT_DOWNMIX_BITRATE_KBPS,
+            }
+        } else {
+            AudioExportMode::KeepSelectedSeparate { track_indices }
+        }
+    }
+
+    /// Returns the selected trim window length in milliseconds.
+    #[inline]
+    pub fn selected_duration_ms(&self) -> u64 {
+        self.end_ms.saturating_sub(self.start_ms)
+    }
+
+    /// Returns the requested start timestamp in microseconds for [`LosslessTrimmer::trim_clip`].
+    #[inline]
+    pub fn start_us(&self) -> ClockUs {
+        ClockUs(
+            i64::try_from(self.start_ms)
+                .unwrap_or(i64::MAX)
+                .saturating_mul(1_000),
+        )
+    }
+
+    /// Returns the requested end timestamp in microseconds for [`LosslessTrimmer::trim_clip`].
+    #[inline]
+    pub fn end_us(&self) -> ClockUs {
+        ClockUs(
+            i64::try_from(self.end_ms)
+                .unwrap_or(i64::MAX)
+                .saturating_mul(1_000),
+        )
+    }
+
+    /// Normalized start handle position in `0.0..=1.0`.
+    pub fn start_ratio(&self) -> f32 {
+        if self.duration_ms == 0 {
+            return 0.0;
+        }
+        (self.start_ms as f64 / self.duration_ms as f64).clamp(0.0, 1.0) as f32
+    }
+
+    /// Normalized end handle position in `0.0..=1.0`.
+    pub fn end_ratio(&self) -> f32 {
+        if self.duration_ms == 0 {
+            return 1.0;
+        }
+        (self.end_ms as f64 / self.duration_ms as f64).clamp(0.0, 1.0) as f32
+    }
+
+    /// Formats the selected duration in concise Turkish decimal seconds (e.g. `"36.5 sn"`).
+    pub fn format_selected_duration_tr(&self) -> String {
+        format!("{:.1} sn", self.selected_duration_ms() as f64 / 1000.0)
+    }
+}
+
+/// Formats a millisecond timestamp with tenth-second precision (`MM:SS.d` or `HH:MM:SS.d`).
+pub fn format_timestamp_ms(ms: u64) -> String {
+    let tenths = (ms / 100) % 10;
+    let total_secs = ms / 1000;
+    let hours = total_secs / 3600;
+    let mins = (total_secs % 3600) / 60;
+    let secs = total_secs % 60;
+    if hours > 0 {
+        format!("{hours:02}:{mins:02}:{secs:02}.{tenths}")
+    } else {
+        format!("{mins:02}:{secs:02}.{tenths}")
+    }
+}
+
+/// Extracts `HH:MM` from standard Retrace clip filenames (`YYYY-MM-DD_HH-MM-SS_<App>.mp4`),
+/// returning an empty string if the filename does not match that pattern.
+pub fn format_clip_created_time(file_name: &str) -> String {
+    let bytes = file_name.as_bytes();
+    // Expect: YYYY-MM-DD_HH-MM-SS
+    if bytes.len() >= 16
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes[10] == b'_'
+        && bytes[13] == b'-'
+        && bytes[11].is_ascii_digit()
+        && bytes[12].is_ascii_digit()
+        && bytes[14].is_ascii_digit()
+        && bytes[15].is_ascii_digit()
+    {
+        return format!(
+            "{}{}:{}{}",
+            bytes[11] as char, bytes[12] as char, bytes[14] as char, bytes[15] as char
+        );
+    }
+    String::new()
+}
+
+/// Returns a non-clobbering sibling path for a trimmed output clip (`<stem>_trimmed.<ext>`,
+/// or `<stem>_trimmed_2.<ext>`, `<stem>_trimmed_3.<ext>`, ... if already present on disk).
+///
+/// Never returns `src` itself.
+pub fn next_trimmed_path(src: &Path) -> PathBuf {
+    let stem = src
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("clip");
+    let ext = src
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|e| !e.is_empty())
+        .unwrap_or("mp4");
+
+    let first = src.with_file_name(format!("{stem}_trimmed.{ext}"));
+    if first != src && !first.exists() {
+        return first;
+    }
+
+    let mut suffix = 2u32;
+    loop {
+        let candidate = src.with_file_name(format!("{stem}_trimmed_{suffix}.{ext}"));
+        if candidate != src && !candidate.exists() {
+            return candidate;
+        }
+        suffix = suffix.saturating_add(1);
+    }
+}
+
+/// Playback lifecycle state exposed in [`PlayerSnapshot`].
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub enum PlayerStatus {
+    /// No clip loaded.
+    #[default]
+    Idle,
+    /// Opening and probing a clip on the background decode thread.
+    Loading,
+    /// Actively decoding and pacing frames (and audio on Windows).
+    Playing,
+    /// Clip loaded and paused (showing current decoded preview frame).
+    Paused,
+    /// Reached end-of-stream.
+    Ended,
+    /// Failed to open or decode the clip.
+    Error(String),
+}
+
+/// Immutable snapshot of player state read by the GPUI render loop and headless tests.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlayerSnapshot {
+    /// Current playback state.
+    pub status: PlayerStatus,
+    /// Filesystem path of the currently loaded (or loading/errored) clip.
+    pub loaded_path: Option<PathBuf>,
+    /// Current presentation timestamp in milliseconds.
+    pub position_ms: u64,
+    /// Total clip duration in milliseconds.
+    pub duration_ms: u64,
+    /// Decoded video frame width in pixels.
+    pub width: u32,
+    /// Decoded video frame height in pixels.
+    pub height: u32,
+    /// Nominal clip frame rate in FPS.
+    pub fps: f32,
+    /// Canonical video codec short name (e.g. `"h264"`, `"hevc"`, `"av1"`).
+    pub codec_name: String,
+    /// Whether hardware acceleration (D3D11VA on Windows) is active in the decoder.
+    pub hw_accel_active: bool,
+    /// Discovered audio tracks in container order.
+    pub audio_tracks: Vec<ProbedAudioTrack>,
+    /// Active audio tracks included in live preview mixing.
+    pub enabled_tracks: Vec<u8>,
+    /// User-selected playback volume in `0.0..=1.0`.
+    pub volume: f32,
+    /// Whether live preview audio is muted.
+    pub muted: bool,
+}
+
+impl PlayerSnapshot {
+    /// Creates an initial idle snapshot with default `100%` unmuted volume.
+    pub fn idle() -> Self {
+        Self {
+            status: PlayerStatus::Idle,
+            loaded_path: None,
+            position_ms: 0,
+            duration_ms: 0,
+            width: 0,
+            height: 0,
+            fps: 0.0,
+            codec_name: String::new(),
+            hw_accel_active: false,
+            audio_tracks: Vec::new(),
+            enabled_tracks: Vec::new(),
+            volume: 1.0,
+            muted: false,
+        }
+    }
+
+    /// Returns the effective audio output gain (`0.0` when muted or non-finite, else clamped `0.0..=1.0`).
+    #[inline]
+    pub fn effective_volume(&self) -> f32 {
+        if self.muted || !self.volume.is_finite() {
+            0.0
+        } else {
+            self.volume.clamp(0.0, 1.0)
+        }
+    }
+
+    /// Returns the normalized playhead progress in `0.0..=1.0`.
+    pub fn progress_ratio(&self) -> f32 {
+        if self.duration_ms == 0 {
+            return 0.0;
+        }
+        (self.position_ms as f64 / self.duration_ms as f64).clamp(0.0, 1.0) as f32
+    }
+
+    /// Returns `true` while actively playing back video frames.
+    #[inline]
+    pub fn is_playing(&self) -> bool {
+        matches!(self.status, PlayerStatus::Playing)
+    }
+}
+
+/// Converts a tightly-packed RGBA8 buffer into BGRA8 bytes expected by GPUI's [`RenderImage`],
+/// downscaling aspect-preservingly when the source exceeds `max_w × max_h`.
+///
+/// Returns `None` if dimensions are zero, `max_w`/`max_h` are zero, or `rgba.len()` does not match
+/// `src_w * src_h * 4`.
+pub fn rgba_to_bgra_scaled(
+    rgba: &[u8],
+    src_w: u32,
+    src_h: u32,
+    max_w: u32,
+    max_h: u32,
+) -> Option<(u32, u32, Vec<u8>)> {
+    if src_w == 0 || src_h == 0 || max_w == 0 || max_h == 0 {
+        return None;
+    }
+    let expected_len = (src_w as usize)
+        .checked_mul(src_h as usize)?
+        .checked_mul(4)?;
+    if rgba.len() != expected_len {
+        return None;
+    }
+
+    let (dst_w, dst_h) = if src_w <= max_w && src_h <= max_h {
+        (src_w, src_h)
+    } else {
+        let scale_w = max_w as f64 / src_w as f64;
+        let scale_h = max_h as f64 / src_h as f64;
+        let scale = scale_w.min(scale_h);
+        let w = ((src_w as f64 * scale).round() as u32).clamp(1, max_w);
+        let h = ((src_h as f64 * scale).round() as u32).clamp(1, max_h);
+        (w, h)
+    };
+
+    if dst_w == src_w && dst_h == src_h {
+        let mut bgra = Vec::with_capacity(expected_len);
+        for px in rgba.as_chunks::<4>().0 {
+            bgra.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+        }
+        return Some((dst_w, dst_h, bgra));
+    }
+
+    let mut bgra = Vec::with_capacity((dst_w as usize) * (dst_h as usize) * 4);
+    let src_stride = (src_w as usize) * 4;
+    for dy in 0..dst_h {
+        let sy = ((dy as u64 * src_h as u64) / dst_h as u64) as usize;
+        let row = &rgba[sy * src_stride..(sy + 1) * src_stride];
+        for dx in 0..dst_w {
+            let sx = ((dx as u64 * src_w as u64) / dst_w as u64) as usize;
+            let i = sx * 4;
+            bgra.extend_from_slice(&[row[i + 2], row[i + 1], row[i], row[i + 3]]);
+        }
+    }
+    Some((dst_w, dst_h, bgra))
+}
+
+/// Converts a decoded RGBA8 video frame into a GPUI BGRA [`RenderImage`] bounded to
+/// [`MAX_PREVIEW_WIDTH`] × [`MAX_PREVIEW_HEIGHT`].
+pub fn decoded_frame_to_render_image(frame: &DecodedVideoFrame) -> Option<Arc<RenderImage>> {
+    let (w, h, bgra) = rgba_to_bgra_scaled(
+        &frame.rgba,
+        frame.width,
+        frame.height,
+        MAX_PREVIEW_WIDTH,
+        MAX_PREVIEW_HEIGHT,
+    )?;
+    let img = RgbaImage::from_raw(w, h, bgra)?;
+    Some(Arc::new(RenderImage::new(smallvec![Frame::new(img)])))
+}
+
+/// Scales interleaved `f32` PCM samples by `gain` (clamped to `0.0..=1.0`; non-finite maps to
+/// `0.0`), soft-clamps samples to `-1.0..=1.0`, and writes little-endian `f32` bytes to `out_bytes`.
+pub fn scale_f32_samples_into(samples: &[f32], gain: f32, out_bytes: &mut Vec<u8>) {
+    let safe_gain = if gain.is_finite() {
+        gain.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    out_bytes.clear();
+    out_bytes.reserve(samples.len() * 4);
+    if safe_gain <= 0.0 {
+        out_bytes.resize(samples.len() * 4, 0);
+        return;
+    }
+    for &sample in samples {
+        let s = if sample.is_finite() {
+            (sample * safe_gain).clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        out_bytes.extend_from_slice(&s.to_le_bytes());
+    }
+}
+
+enum PlayerCommand {
+    Load(PathBuf),
+    Play,
+    Pause,
+    SeekMs(u64),
+    SetVolume(f32),
+    SetMuted(bool),
+    ToggleAudioTrack(u8),
+    SetEnabledTracks(Vec<u8>),
+    Stop,
+    Shutdown,
+}
+
+struct SharedPlayerState {
+    snapshot: Mutex<PlayerSnapshot>,
+    latest_frame: Mutex<Option<DecodedVideoFrame>>,
+    gain_bits: AtomicU32,
+}
+
+impl SharedPlayerState {
+    fn new() -> Self {
+        Self {
+            snapshot: Mutex::new(PlayerSnapshot::idle()),
+            latest_frame: Mutex::new(None),
+            gain_bits: AtomicU32::new(1.0_f32.to_bits()),
+        }
+    }
+
+    fn update_snapshot(&self, f: impl FnOnce(&mut PlayerSnapshot)) {
+        if let Ok(mut guard) = self.snapshot.lock() {
+            f(&mut guard);
+            self.gain_bits
+                .store(guard.effective_volume().to_bits(), Ordering::Relaxed);
+        }
+    }
+
+    fn snapshot(&self) -> PlayerSnapshot {
+        self.snapshot
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| PlayerSnapshot::idle())
+    }
+
+    fn store_frame(&self, frame: DecodedVideoFrame) {
+        if let Ok(mut guard) = self.latest_frame.lock() {
+            *guard = Some(frame);
+        }
+    }
+
+    fn take_frame(&self) -> Option<DecodedVideoFrame> {
+        self.latest_frame.lock().ok().and_then(|mut g| g.take())
+    }
+
+    fn clear_frame(&self) {
+        if let Ok(mut guard) = self.latest_frame.lock() {
+            *guard = None;
+        }
+    }
+}
+
+/// Manages background clip decoding (D3D11VA hardware decode on Windows with automatic software
+/// fallback) and live multi-track WASAPI audio preview playback.
+pub struct ClipPlayerController {
+    tx: Option<mpsc::Sender<PlayerCommand>>,
+    shared: Arc<SharedPlayerState>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl Default for ClipPlayerController {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ClipPlayerController {
+    /// Spawns the background decode/playback controller in [`PlayerStatus::Idle`].
+    pub fn new() -> Self {
+        let shared = Arc::new(SharedPlayerState::new());
+        let (tx, rx) = mpsc::channel();
+        let worker_shared = Arc::clone(&shared);
+        let worker = thread::Builder::new()
+            .name("retrace-clip-player".to_string())
+            .spawn(move || player_worker_loop(rx, worker_shared))
+            .ok();
+
+        Self {
+            tx: Some(tx),
+            shared,
+            worker,
+        }
+    }
+
+    fn send(&self, cmd: PlayerCommand) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(cmd);
+        }
+    }
+
+    /// Loads `path` on the background decode thread (preferring D3D11VA on Windows) and displays
+    /// the first decoded preview frame.
+    pub fn load(&self, path: PathBuf) {
+        self.send(PlayerCommand::Load(path));
+    }
+
+    /// Starts or resumes playback (restarting from `0` when currently [`PlayerStatus::Ended`]).
+    pub fn play(&self) {
+        self.send(PlayerCommand::Play);
+    }
+
+    /// Pauses playback and flushes queued audio output.
+    pub fn pause(&self) {
+        self.send(PlayerCommand::Pause);
+    }
+
+    /// Toggles between playing and paused states.
+    pub fn toggle_play_pause(&self) {
+        if self.snapshot().is_playing() {
+            self.pause();
+        } else {
+            self.play();
+        }
+    }
+
+    /// Seeks to the nearest keyframe at or before `ms` and updates the displayed preview frame.
+    pub fn seek_ms(&self, ms: u64) {
+        self.send(PlayerCommand::SeekMs(ms));
+    }
+
+    /// Sets live audio preview volume in `0.0..=1.0`.
+    pub fn set_volume(&self, volume: f32) {
+        let safe = if volume.is_finite() {
+            volume.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.shared.update_snapshot(|s| s.volume = safe);
+        self.send(PlayerCommand::SetVolume(safe));
+    }
+
+    /// Mutes or unmutes live audio preview playback.
+    pub fn set_muted(&self, muted: bool) {
+        self.shared.update_snapshot(|s| s.muted = muted);
+        self.send(PlayerCommand::SetMuted(muted));
+    }
+
+    /// Toggles mute state.
+    pub fn toggle_mute(&self) {
+        let next = !self.snapshot().muted;
+        self.set_muted(next);
+    }
+
+    /// Toggles whether logical audio track `track_idx` is mixed into live preview playback.
+    pub fn toggle_audio_track(&self, track_idx: u8) {
+        self.shared.update_snapshot(|s| {
+            if let Some(pos) = s.enabled_tracks.iter().position(|&t| t == track_idx) {
+                s.enabled_tracks.remove(pos);
+            } else {
+                s.enabled_tracks.push(track_idx);
+                s.enabled_tracks.sort_unstable();
+            }
+        });
+        self.send(PlayerCommand::ToggleAudioTrack(track_idx));
+    }
+
+    /// Replaces the set of logical audio tracks mixed into live preview playback.
+    pub fn set_enabled_tracks(&self, mut tracks: Vec<u8>) {
+        tracks.sort_unstable();
+        tracks.dedup();
+        self.shared
+            .update_snapshot(|s| s.enabled_tracks = tracks.clone());
+        self.send(PlayerCommand::SetEnabledTracks(tracks));
+    }
+
+    /// Unloads the current clip, clears the preview frame, and returns to [`PlayerStatus::Idle`].
+    pub fn stop(&self) {
+        self.shared.clear_frame();
+        self.send(PlayerCommand::Stop);
+    }
+
+    /// Takes the most recently decoded video frame if one is pending since the last call.
+    pub fn take_latest_frame(&self) -> Option<DecodedVideoFrame> {
+        self.shared.take_frame()
+    }
+
+    /// Returns a cloned snapshot of current player metadata and transport state.
+    pub fn snapshot(&self) -> PlayerSnapshot {
+        self.shared.snapshot()
+    }
+}
+
+impl Drop for ClipPlayerController {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(PlayerCommand::Shutdown);
+        }
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+fn friendly_decode_error(err: &RetraceError) -> String {
+    let raw = err.to_string();
+    if raw.contains("ffmpeg feature disabled") {
+        "FFmpeg özelliği devre dışı — video oynatma kullanılamıyor.".to_string()
+    } else {
+        raw
+    }
+}
+
+fn pts_us_to_ms(pts_us: ClockUs) -> u64 {
+    if pts_us.0 <= 0 {
+        0
+    } else {
+        (pts_us.0 as u64) / 1_000
+    }
+}
+
+struct PlayerSession {
+    decoder: ClipDecoder,
+    enabled_tracks: Vec<u8>,
+    has_audio: bool,
+    audio_eof: bool,
+    duration_ms: u64,
+    origin: Instant,
+    origin_pts_us: i64,
+    last_pts_us: i64,
+    playing: bool,
+    ended: bool,
+    pending_frame: Option<DecodedVideoFrame>,
+    overflow_audio: Option<Vec<f32>>,
+}
+
+impl PlayerSession {
+    fn reset_clock(&mut self, pts_us: i64) {
+        self.origin = Instant::now();
+        self.origin_pts_us = pts_us;
+        self.last_pts_us = pts_us;
+    }
+
+    fn seek_and_preview(&mut self, target_ms: u64, shared: &SharedPlayerState) {
+        let clamped_ms = target_ms.min(self.duration_ms);
+        let target_us = ClockUs(
+            i64::try_from(clamped_ms)
+                .unwrap_or(i64::MAX)
+                .saturating_mul(1_000),
+        );
+        if let Err(err) = self.decoder.seek_us(target_us) {
+            tracing::warn!(error = %err, target_ms = clamped_ms, "clip seek failed");
+            return;
+        }
+        self.pending_frame = None;
+        self.overflow_audio = None;
+        self.audio_eof = !self.has_audio;
+        self.ended = false;
+
+        match self.decoder.next_video_frame() {
+            Ok(Some(frame)) => {
+                let pts_us = frame.pts_us.0.max(0);
+                let pos_ms = pts_us_to_ms(frame.pts_us);
+                self.reset_clock(pts_us);
+                shared.store_frame(frame);
+                shared.update_snapshot(|s| {
+                    s.position_ms = pos_ms;
+                    s.status = if self.playing {
+                        PlayerStatus::Playing
+                    } else {
+                        PlayerStatus::Paused
+                    };
+                });
+            }
+            Ok(None) => {
+                self.reset_clock(target_us.0);
+                shared.update_snapshot(|s| {
+                    s.position_ms = clamped_ms;
+                    s.status = PlayerStatus::Ended;
+                });
+                self.playing = false;
+                self.ended = true;
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to decode frame after seek");
+            }
+        }
+    }
+}
+
+fn player_worker_loop(rx: mpsc::Receiver<PlayerCommand>, shared: Arc<SharedPlayerState>) {
+    let mut audio_out: Option<audio::AudioOutput> = None;
+    let mut session: Option<PlayerSession> = None;
+    let mut tracked_tracks: Option<Vec<u8>> = None;
+
+    loop {
+        let is_playing = session.as_ref().is_some_and(|s| s.playing && !s.ended);
+
+        let cmd = if is_playing {
+            let wait = session
+                .as_ref()
+                .and_then(|s| s.pending_frame.as_ref().map(|f| (s, f.pts_us.0.max(0))))
+                .map_or(PLAY_POLL_SLICE, |(s, pts_us)| {
+                    let due_us = pts_us.saturating_sub(s.origin_pts_us).max(0);
+                    let elapsed_us = s.origin.elapsed().as_micros() as i64;
+                    let rem_us = due_us - elapsed_us;
+                    if rem_us <= 1_500 {
+                        Duration::ZERO
+                    } else {
+                        Duration::from_micros((rem_us as u64).clamp(1_000, 8_000))
+                    }
+                });
+            match rx.recv_timeout(wait) {
+                Ok(c) => Some(c),
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        } else {
+            match rx.recv() {
+                Ok(c) => Some(c),
+                Err(_) => break,
+            }
+        };
+
+        if let Some(command) = cmd {
+            let mut should_exit = false;
+            match command {
+                PlayerCommand::Shutdown => {
+                    should_exit = true;
+                }
+                PlayerCommand::Stop => {
+                    session = None;
+                    if let Some(out) = &audio_out {
+                        out.clear();
+                    }
+                    shared.clear_frame();
+                    shared.update_snapshot(|s| {
+                        s.status = PlayerStatus::Idle;
+                        s.loaded_path = None;
+                        s.position_ms = 0;
+                        s.duration_ms = 0;
+                        s.width = 0;
+                        s.height = 0;
+                        s.fps = 0.0;
+                        s.codec_name.clear();
+                        s.hw_accel_active = false;
+                        s.audio_tracks.clear();
+                    });
+                }
+                PlayerCommand::Load(path) => {
+                    session = None;
+                    if let Some(out) = &audio_out {
+                        out.clear();
+                    }
+                    shared.clear_frame();
+                    shared.update_snapshot(|s| {
+                        s.status = PlayerStatus::Loading;
+                        s.loaded_path = Some(path.clone());
+                        s.position_ms = 0;
+                        s.duration_ms = 0;
+                        s.width = 0;
+                        s.height = 0;
+                        s.fps = 0.0;
+                        s.codec_name.clear();
+                        s.hw_accel_active = false;
+                        s.audio_tracks.clear();
+                    });
+
+                    match ClipDecoder::open(&path, true) {
+                        Ok(decoder) => {
+                            let info = decoder.probe_info();
+                            let default_tracks: Vec<u8> =
+                                info.audio_tracks.iter().map(|t| t.track_index).collect();
+                            let has_audio = !info.audio_tracks.is_empty();
+                            if has_audio && audio_out.is_none() {
+                                audio_out = audio::AudioOutput::try_spawn(Arc::clone(&shared));
+                            }
+
+                            let mut new_session = PlayerSession {
+                                decoder,
+                                enabled_tracks: default_tracks.clone(),
+                                has_audio,
+                                audio_eof: !has_audio,
+                                duration_ms: info.duration_ms,
+                                origin: Instant::now(),
+                                origin_pts_us: 0,
+                                last_pts_us: 0,
+                                playing: false,
+                                ended: false,
+                                pending_frame: None,
+                                overflow_audio: None,
+                            };
+
+                            let first_pos_ms = match new_session.decoder.next_video_frame() {
+                                Ok(Some(frame)) => {
+                                    let pos = pts_us_to_ms(frame.pts_us);
+                                    new_session.reset_clock(frame.pts_us.0.max(0));
+                                    shared.store_frame(frame);
+                                    pos
+                                }
+                                Ok(None) => {
+                                    new_session.ended = true;
+                                    0
+                                }
+                                Err(err) => {
+                                    tracing::warn!(error = %err, "initial preview frame decode failed");
+                                    0
+                                }
+                            };
+
+                            let initial_status = if new_session.ended {
+                                PlayerStatus::Ended
+                            } else {
+                                PlayerStatus::Paused
+                            };
+                            tracked_tracks = Some(default_tracks.clone());
+
+                            shared.update_snapshot(|s| {
+                                s.status = initial_status;
+                                s.loaded_path = Some(path);
+                                s.position_ms = first_pos_ms;
+                                s.duration_ms = info.duration_ms;
+                                s.width = info.width;
+                                s.height = info.height;
+                                s.fps = info.fps;
+                                s.codec_name = info.codec_name;
+                                s.hw_accel_active = info.hw_accel_active;
+                                s.audio_tracks = info.audio_tracks;
+                                s.enabled_tracks = default_tracks;
+                            });
+                            session = Some(new_session);
+                        }
+                        Err(err) => {
+                            shared.update_snapshot(|s| {
+                                s.status = PlayerStatus::Error(friendly_decode_error(&err));
+                                s.loaded_path = Some(path);
+                            });
+                        }
+                    }
+                }
+                PlayerCommand::Play => {
+                    if let Some(sess) = session.as_mut() {
+                        if sess.ended {
+                            if let Some(out) = &audio_out {
+                                out.clear();
+                            }
+                            sess.playing = true;
+                            sess.seek_and_preview(0, &shared);
+                        } else {
+                            sess.playing = true;
+                            sess.reset_clock(sess.last_pts_us);
+                            shared.update_snapshot(|s| s.status = PlayerStatus::Playing);
+                        }
+                    }
+                }
+                PlayerCommand::Pause => {
+                    if let Some(sess) = session.as_mut() {
+                        sess.playing = false;
+                        sess.overflow_audio = None;
+                        if let Some(out) = &audio_out {
+                            out.clear();
+                        }
+                        if !sess.ended {
+                            shared.update_snapshot(|s| s.status = PlayerStatus::Paused);
+                        }
+                    }
+                }
+                PlayerCommand::SeekMs(ms) => {
+                    if let Some(sess) = session.as_mut() {
+                        if let Some(out) = &audio_out {
+                            out.clear();
+                        }
+                        sess.seek_and_preview(ms, &shared);
+                    }
+                }
+                PlayerCommand::SetVolume(vol) => {
+                    shared.update_snapshot(|s| s.volume = vol);
+                }
+                PlayerCommand::SetMuted(muted) => {
+                    shared.update_snapshot(|s| s.muted = muted);
+                }
+                PlayerCommand::ToggleAudioTrack(idx) => {
+                    let tracks = tracked_tracks.get_or_insert_with(Vec::new);
+                    if let Some(pos) = tracks.iter().position(|&t| t == idx) {
+                        tracks.remove(pos);
+                    } else {
+                        tracks.push(idx);
+                        tracks.sort_unstable();
+                    }
+                    if let Some(sess) = session.as_mut() {
+                        sess.enabled_tracks = tracks.clone();
+                    }
+                    shared.update_snapshot(|s| s.enabled_tracks = tracks.clone());
+                }
+                PlayerCommand::SetEnabledTracks(mut tracks) => {
+                    tracks.sort_unstable();
+                    tracks.dedup();
+                    tracked_tracks = Some(tracks.clone());
+                    if let Some(sess) = session.as_mut() {
+                        sess.enabled_tracks = tracks.clone();
+                    }
+                    shared.update_snapshot(|s| s.enabled_tracks = tracks);
+                }
+            }
+            if should_exit {
+                break;
+            }
+            // Drain any burst of queued commands immediately before decoding the next frame.
+            continue;
+        }
+
+        let Some(sess) = session.as_mut() else {
+            continue;
+        };
+        if !sess.playing || sess.ended {
+            continue;
+        }
+
+        // Feed live audio chunks ahead of video pacing without dropping samples when full.
+        if let Some(out) = &audio_out
+            && !sess.audio_eof
+        {
+            for _ in 0..4 {
+                if let Some(pending) = sess.overflow_audio.take() {
+                    if let Err(returned) = out.try_push(pending) {
+                        sess.overflow_audio = Some(returned);
+                        break;
+                    }
+                    continue;
+                }
+                match sess.decoder.decode_audio_chunk(&sess.enabled_tracks) {
+                    Ok(Some(chunk)) => {
+                        if let Err(returned) = out.try_push(chunk) {
+                            sess.overflow_audio = Some(returned);
+                            break;
+                        }
+                    }
+                    Ok(None) => {
+                        sess.audio_eof = true;
+                        break;
+                    }
+                    Err(err) => {
+                        tracing::debug!(error = %err, "audio preview chunk decode stopped");
+                        sess.audio_eof = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if sess.pending_frame.is_none() {
+            match sess.decoder.next_video_frame() {
+                Ok(Some(frame)) => {
+                    sess.pending_frame = Some(frame);
+                }
+                Ok(None) => {
+                    sess.playing = false;
+                    sess.ended = true;
+                    shared.update_snapshot(|s| s.status = PlayerStatus::Ended);
+                    continue;
+                }
+                Err(err) => {
+                    sess.playing = false;
+                    shared.update_snapshot(|s| s.status = PlayerStatus::Error(err.to_string()));
+                    continue;
+                }
+            }
+        }
+
+        let Some(frame_pts_us) = sess.pending_frame.as_ref().map(|f| f.pts_us.0.max(0)) else {
+            continue;
+        };
+        let elapsed_us = sess.origin.elapsed().as_micros() as i64;
+        let due_us = frame_pts_us.saturating_sub(sess.origin_pts_us).max(0);
+        let delta_us = due_us - elapsed_us;
+
+        if delta_us > 1_500 {
+            // Still early for this frame; wait briefly on the next iteration.
+            continue;
+        }
+
+        if delta_us < -FRAME_RESYNC_ORIGIN_US {
+            sess.reset_clock(frame_pts_us);
+        } else if delta_us < -FRAME_LATE_SKIP_SLEEP_US {
+            tracing::trace!(lag_us = -delta_us, "video preview slightly behind clock");
+        }
+
+        if let Some(frame) = sess.pending_frame.take() {
+            let pos_ms = pts_us_to_ms(frame.pts_us);
+            sess.last_pts_us = frame_pts_us;
+            shared.store_frame(frame);
+            shared.update_snapshot(|s| s.position_ms = pos_ms);
+        }
+    }
+}
+
+#[cfg(windows)]
+mod audio {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::mpsc;
+    use std::thread::{self, JoinHandle};
+    use std::time::Duration;
+
+    use wasapi::{DeviceEnumerator, Direction, SampleType, StreamMode, WaveFormat};
+    use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, S_FALSE, S_OK};
+    use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+
+    use super::{SharedPlayerState, scale_f32_samples_into};
+
+    const SAMPLE_RATE: usize = 48_000;
+    const CHANNELS: usize = 2;
+    const CHANNEL_CAP: usize = 12;
+
+    enum AudioMsg {
+        Samples(u64, Vec<f32>),
+        Clear,
+        Shutdown,
+    }
+
+    struct ComMtaGuard {
+        should_uninit: bool,
+    }
+
+    impl ComMtaGuard {
+        fn enter() -> Self {
+            let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+            let should_uninit = hr == S_OK || hr == S_FALSE;
+            if !should_uninit && hr != RPC_E_CHANGED_MODE {
+                tracing::warn!(?hr, "CoInitializeEx(MTA) failed on preview audio thread");
+            }
+            Self { should_uninit }
+        }
+    }
+
+    impl Drop for ComMtaGuard {
+        fn drop(&mut self) {
+            if self.should_uninit {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    pub struct AudioOutput {
+        tx: Option<mpsc::SyncSender<AudioMsg>>,
+        generation: Arc<AtomicU64>,
+        worker: Option<JoinHandle<()>>,
+    }
+
+    impl AudioOutput {
+        pub fn try_spawn(shared: Arc<SharedPlayerState>) -> Option<Self> {
+            let (tx, rx) = mpsc::sync_channel(CHANNEL_CAP);
+            let generation = Arc::new(AtomicU64::new(0));
+            let worker_gen = Arc::clone(&generation);
+            let worker = thread::Builder::new()
+                .name("retrace-player-audio".to_string())
+                .spawn(move || wasapi_render_loop(rx, shared, worker_gen))
+                .ok()?;
+            Some(Self {
+                tx: Some(tx),
+                generation,
+                worker: Some(worker),
+            })
+        }
+
+        pub fn try_push(&self, samples: Vec<f32>) -> Result<(), Vec<f32>> {
+            let Some(tx) = &self.tx else {
+                return Ok(());
+            };
+            let current_gen = self.generation.load(Ordering::Acquire);
+            match tx.try_send(AudioMsg::Samples(current_gen, samples)) {
+                Ok(()) => Ok(()),
+                Err(mpsc::TrySendError::Full(AudioMsg::Samples(_, returned))) => Err(returned),
+                Err(_) => Ok(()),
+            }
+        }
+
+        pub fn clear(&self) {
+            // Bump generation unconditionally so stale queued/active samples are dropped even if
+            // the bounded channel is currently full and `try_send(Clear)` cannot enqueue.
+            self.generation.fetch_add(1, Ordering::AcqRel);
+            if let Some(tx) = &self.tx {
+                let _ = tx.try_send(AudioMsg::Clear);
+            }
+        }
+    }
+
+    impl Drop for AudioOutput {
+        fn drop(&mut self) {
+            if let Some(tx) = self.tx.take() {
+                let _ = tx.send(AudioMsg::Shutdown);
+            }
+            if let Some(worker) = self.worker.take() {
+                let _ = worker.join();
+            }
+        }
+    }
+
+    fn reset_stream_state(
+        audio_client: &mut wasapi::AudioClient,
+        current: &mut Vec<f32>,
+        sample_offset: &mut usize,
+        started: &mut bool,
+    ) {
+        current.clear();
+        *sample_offset = 0;
+        if *started {
+            let _ = audio_client.stop_stream();
+            let _ = audio_client.reset_stream();
+            *started = false;
+        }
+    }
+
+    fn wasapi_render_loop(
+        rx: mpsc::Receiver<AudioMsg>,
+        shared: Arc<SharedPlayerState>,
+        generation: Arc<AtomicU64>,
+    ) {
+        let _com = ComMtaGuard::enter();
+
+        let Ok(enumerator) = DeviceEnumerator::new() else {
+            tracing::warn!("WASAPI DeviceEnumerator failed for clip preview");
+            return;
+        };
+        let Ok(device) = enumerator.get_default_device(Direction::Render) else {
+            tracing::warn!("WASAPI default render device unavailable for clip preview");
+            return;
+        };
+        let Ok(mut audio_client) = device.get_iaudioclient() else {
+            tracing::warn!("WASAPI get_iaudioclient failed for clip preview");
+            return;
+        };
+        let wavefmt = WaveFormat::new(32, 32, SampleType::Float, SAMPLE_RATE, CHANNELS, None);
+        let mode = StreamMode::PollingShared {
+            autoconvert: true,
+            buffer_duration_hns: 1_500_000, // 150 ms shared render buffer
+        };
+        if let Err(err) = audio_client.initialize_client(&wavefmt, Direction::Render, mode, None) {
+            tracing::warn!(error = %err, "WASAPI initialize_client failed for clip preview");
+            return;
+        }
+        let Ok(render_client) = audio_client.get_audiorenderclient() else {
+            tracing::warn!("WASAPI get_audiorenderclient failed for clip preview");
+            return;
+        };
+
+        let mut started = false;
+        let mut local_gen = generation.load(Ordering::Acquire);
+        let mut current: Vec<f32> = Vec::new();
+        let mut sample_offset = 0usize;
+        let mut pcm_bytes = Vec::new();
+
+        loop {
+            let latest_gen = generation.load(Ordering::Acquire);
+            if latest_gen != local_gen {
+                local_gen = latest_gen;
+                reset_stream_state(
+                    &mut audio_client,
+                    &mut current,
+                    &mut sample_offset,
+                    &mut started,
+                );
+            }
+
+            while let Ok(msg) = rx.try_recv() {
+                match msg {
+                    AudioMsg::Samples(msg_gen, samples) => {
+                        let active_gen = generation.load(Ordering::Acquire);
+                        if active_gen != local_gen {
+                            local_gen = active_gen;
+                            reset_stream_state(
+                                &mut audio_client,
+                                &mut current,
+                                &mut sample_offset,
+                                &mut started,
+                            );
+                        }
+                        if msg_gen != local_gen {
+                            continue;
+                        }
+                        if sample_offset >= current.len() {
+                            current = samples;
+                            sample_offset = 0;
+                        } else {
+                            current.extend_from_slice(&samples);
+                        }
+                    }
+                    AudioMsg::Clear => {
+                        local_gen = generation.load(Ordering::Acquire);
+                        reset_stream_state(
+                            &mut audio_client,
+                            &mut current,
+                            &mut sample_offset,
+                            &mut started,
+                        );
+                    }
+                    AudioMsg::Shutdown => {
+                        if started {
+                            let _ = audio_client.stop_stream();
+                        }
+                        return;
+                    }
+                }
+            }
+
+            if sample_offset >= current.len() {
+                match rx.recv_timeout(Duration::from_millis(20)) {
+                    Ok(AudioMsg::Samples(msg_gen, samples)) => {
+                        let active_gen = generation.load(Ordering::Acquire);
+                        if active_gen != local_gen {
+                            local_gen = active_gen;
+                            reset_stream_state(
+                                &mut audio_client,
+                                &mut current,
+                                &mut sample_offset,
+                                &mut started,
+                            );
+                        }
+                        if msg_gen == local_gen {
+                            current = samples;
+                            sample_offset = 0;
+                        }
+                    }
+                    Ok(AudioMsg::Clear) => {
+                        local_gen = generation.load(Ordering::Acquire);
+                        reset_stream_state(
+                            &mut audio_client,
+                            &mut current,
+                            &mut sample_offset,
+                            &mut started,
+                        );
+                    }
+                    Ok(AudioMsg::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        if started {
+                            let _ = audio_client.stop_stream();
+                        }
+                        return;
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                }
+            }
+
+            if sample_offset >= current.len() {
+                continue;
+            }
+
+            let avail_frames = audio_client.get_available_space_in_frames().unwrap_or(0) as usize;
+            if avail_frames == 0 {
+                thread::sleep(Duration::from_millis(5));
+                continue;
+            }
+
+            let remaining_frames = (current.len() - sample_offset) / CHANNELS;
+            let frames_to_write = avail_frames.min(remaining_frames);
+            if frames_to_write == 0 {
+                sample_offset = current.len();
+                continue;
+            }
+
+            let gain = f32::from_bits(shared.gain_bits.load(Ordering::Relaxed));
+            let slice = &current[sample_offset..sample_offset + frames_to_write * CHANNELS];
+            scale_f32_samples_into(slice, gain, &mut pcm_bytes);
+
+            if let Err(err) = render_client.write_to_device(&pcm_bytes, None) {
+                tracing::debug!(error = %err, "WASAPI write_to_device failed for clip preview");
+                thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+
+            sample_offset += frames_to_write * CHANNELS;
+            if sample_offset >= current.len() {
+                current.clear();
+                sample_offset = 0;
+            }
+
+            if !started {
+                if audio_client.start_stream().is_ok() {
+                    started = true;
+                } else {
+                    tracing::warn!("WASAPI start_stream failed for clip preview");
+                    return;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod audio {
+    use std::sync::Arc;
+
+    use super::SharedPlayerState;
+
+    pub struct AudioOutput;
+
+    impl AudioOutput {
+        pub fn try_spawn(_shared: Arc<SharedPlayerState>) -> Option<Self> {
+            None
+        }
+
+        pub fn try_push(&self, _samples: Vec<f32>) -> Result<(), Vec<f32>> {
+            Ok(())
+        }
+
+        pub fn clear(&self) {}
+    }
+}
+
+/// Queries the shared SQLite gallery store with optional directory synchronization first.
+pub fn load_gallery_snapshot(
+    data_dir: &Path,
+    filter: &GalleryFilter,
+    sync_output_dir: Option<&Path>,
+) -> Result<GallerySnapshot, RetraceError> {
+    let db_path = data_dir.join("gallery.db");
+    let thumb_dir = data_dir.join("thumbs");
+    let mut store = GalleryStore::open(&db_path, &thumb_dir)?;
+    if let Some(dir) = sync_output_dir
+        && dir.is_dir()
+        && let Err(err) = store.sync_directory(dir)
+    {
+        tracing::warn!(dir = %dir.display(), error = %err, "gallery directory sync failed");
+    }
+    let clips = store.query(filter)?;
+    let app_names = store.list_app_names()?;
+    Ok(GallerySnapshot { clips, app_names })
+}
+
+/// Runs [`LosslessTrimmer::trim_clip`] to a non-clobbering sibling path and registers the new
+/// output clip in `gallery.db`.
+pub fn trim_and_register_clip(
+    data_dir: &Path,
+    src: &Path,
+    app_name: &str,
+    start_us: ClockUs,
+    end_us: ClockUs,
+    audio_mode: AudioExportMode,
+) -> Result<(TrimResult, ClipRecord), RetraceError> {
+    let dest = next_trimmed_path(src);
+    let result = LosslessTrimmer::trim_clip(src, &dest, start_us, end_us, audio_mode)?;
+    let db_path = data_dir.join("gallery.db");
+    let thumb_dir = data_dir.join("thumbs");
+    let mut store = GalleryStore::open(&db_path, &thumb_dir)?;
+    let record = store.register_clip(&result.output_path, app_name)?;
+    Ok((result, record))
+}
+
+/// Deletes a clip row, its cached thumbnail, and its underlying file on disk from `gallery.db`.
+pub fn delete_clip_from_store(data_dir: &Path, clip_id: i64) -> Result<(), RetraceError> {
+    let db_path = data_dir.join("gallery.db");
+    let thumb_dir = data_dir.join("thumbs");
+    let mut store = GalleryStore::open(&db_path, &thumb_dir)?;
+    store.delete_clip(clip_id, true)
+}
+
+#[cfg(windows)]
+fn normalize_win_path(path: &Path) -> String {
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let text = resolved.to_string_lossy();
+    text.strip_prefix(r"\\?\").unwrap_or(&text).to_string()
+}
+
+/// Copies `path` to the Windows clipboard as `CF_HDROP` so users can paste the video file directly
+/// into Discord, Slack, or File Explorer.
+pub fn copy_file_to_clipboard(path: &Path) -> Result<(), RetraceError> {
+    if !path.exists() {
+        return Err(RetraceError::InvalidArgument(format!(
+            "dosya bulunamadı: {}",
+            path.display()
+        )));
+    }
+
+    #[cfg(windows)]
+    {
+        use std::ffi::OsStr;
+        use std::mem::size_of;
+        use std::os::windows::ffi::OsStrExt;
+        use std::ptr;
+
+        use windows::Win32::Foundation::{GlobalFree, HANDLE, POINT};
+        use windows::Win32::System::DataExchange::{
+            CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+        };
+        use windows::Win32::System::Memory::{GHND, GlobalAlloc, GlobalLock, GlobalUnlock};
+        use windows::Win32::System::Ole::CF_HDROP;
+        use windows::Win32::UI::Shell::DROPFILES;
+        use windows::core::BOOL;
+
+        let clean = normalize_win_path(path);
+        let wide_chars: Vec<u16> = OsStr::new(&clean)
+            .encode_wide()
+            .chain([0u16, 0u16])
+            .collect();
+        let header_size = size_of::<DROPFILES>();
+        let data_size = wide_chars.len() * size_of::<u16>();
+        let total_size = header_size + data_size;
+
+        unsafe {
+            let hmem = GlobalAlloc(GHND, total_size).map_err(|e| {
+                RetraceError::InvalidArgument(format!("GlobalAlloc başarısız: {e}"))
+            })?;
+            let mem_ptr = GlobalLock(hmem).cast::<u8>();
+            if mem_ptr.is_null() {
+                let _ = GlobalFree(Some(hmem));
+                return Err(RetraceError::InvalidArgument(
+                    "GlobalLock başarısız".to_string(),
+                ));
+            }
+
+            let header = DROPFILES {
+                pFiles: header_size as u32,
+                pt: POINT { x: 0, y: 0 },
+                fNC: BOOL(0),
+                fWide: BOOL(1),
+            };
+            ptr::write_unaligned(mem_ptr.cast::<DROPFILES>(), header);
+            ptr::copy_nonoverlapping(
+                wide_chars.as_ptr().cast::<u8>(),
+                mem_ptr.add(header_size),
+                data_size,
+            );
+            let _ = GlobalUnlock(hmem);
+
+            if let Err(err) = OpenClipboard(None) {
+                let _ = GlobalFree(Some(hmem));
+                return Err(RetraceError::InvalidArgument(format!(
+                    "Pano açılamadı: {err}"
+                )));
+            }
+
+            if let Err(err) = EmptyClipboard() {
+                let _ = CloseClipboard();
+                let _ = GlobalFree(Some(hmem));
+                return Err(RetraceError::InvalidArgument(format!(
+                    "Pano temizlenemedi: {err}"
+                )));
+            }
+
+            let set_res = SetClipboardData(u32::from(CF_HDROP.0), Some(HANDLE(hmem.0)));
+            let _ = CloseClipboard();
+            if let Err(err) = set_res {
+                // Ownership stays with caller only when SetClipboardData fails.
+                let _ = GlobalFree(Some(hmem));
+                return Err(RetraceError::InvalidArgument(format!(
+                    "Dosya panoya kopyalanamadı: {err}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        Err(RetraceError::InvalidArgument(
+            "Dosya panoya kopyalama yalnızca Windows'ta desteklenir.".to_string(),
+        ))
+    }
+}
+
+/// Reveals `path` in the platform file manager (`explorer.exe /select,"<path>"` on Windows).
+pub fn reveal_in_file_manager(path: &Path) -> Result<(), RetraceError> {
+    if !path.exists() {
+        return Err(RetraceError::InvalidArgument(format!(
+            "dosya bulunamadı: {}",
+            path.display()
+        )));
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+
+        let clean = normalize_win_path(path);
+        std::process::Command::new("explorer.exe")
+            .raw_arg(format!("/select,\"{clean}\""))
+            .spawn()
+            .map_err(|e| RetraceError::InvalidArgument(format!("Explorer başlatılamadı: {e}")))?;
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    {
+        let target = path.parent().unwrap_or(path);
+        std::process::Command::new("xdg-open")
+            .arg(target)
+            .spawn()
+            .map_err(|e| RetraceError::InvalidArgument(format!("Klasör açılamadı: {e}")))?;
+        Ok(())
+    }
+}

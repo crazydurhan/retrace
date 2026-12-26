@@ -5996,14 +5996,18 @@ name = "retrace-ui"
 version = "0.1.0"
 dependencies = [
  "gpui-kit",
+ "image",
  "retrace-config",
  "retrace-core",
  "retrace-gallery",
  "retrace-ipc",
+ "retrace-media",
+ "smallvec",
  "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "wasapi",
  "windows 0.62.2",
 ]
 

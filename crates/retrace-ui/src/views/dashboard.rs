@@ -9,7 +9,7 @@ use gpui_kit::{
 };
 use retrace_core::ReplayState;
 use retrace_gallery::ClipRecord;
-use retrace_ui::state::{AppTab, UiAppState, format_clip_subtitle};
+use retrace_ui::state::{UiAppState, format_clip_subtitle};
 use retrace_ui::theme;
 
 use crate::app::RetraceApp;
@@ -541,8 +541,7 @@ fn render_recent_clips(state: &UiAppState, cx: &mut Context<RetraceApp>) -> impl
                 .ghost()
                 .label("Tümünü Gör →")
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.state.set_active_tab(AppTab::Clips);
-                    cx.notify();
+                    this.open_clips_tab(this.state.selected_clip_id, cx);
                 })),
         );
 
@@ -638,8 +637,7 @@ fn render_clip_card(clip: &ClipRecord, cx: &mut Context<RetraceApp>) -> impl Int
                 .border_color(theme::hex(theme::BORDER_STRONG))
         })
         .on_click(cx.listener(move |this, _, _, cx| {
-            this.state.select_clip_and_open_gallery(clip_id);
-            cx.notify();
+            this.open_clips_tab(Some(clip_id), cx);
         }))
         .child(
             div()
