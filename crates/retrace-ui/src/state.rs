@@ -84,6 +84,8 @@ pub struct UiAppState {
     pub telemetry: EngineTelemetry,
     /// Active configuration synchronized from the engine.
     pub config: RetraceConfig,
+    /// Whether the active configuration snapshot has been hydrated from `retrace-engine`.
+    pub config_loaded: bool,
     /// Up to [`MAX_RECENT_CLIPS`] newest indexed clips for the dashboard grid.
     pub recent_clips: Vec<ClipRecord>,
     /// Clip selected from the dashboard (handed off to the Clips tab).
@@ -104,6 +106,8 @@ pub struct UiAppState {
     pub save_in_flight: bool,
     /// Whether a `StartBuffer`/`StopBuffer` command is currently awaiting confirmation.
     pub buffer_toggle_in_flight: bool,
+    /// Expected post-toggle [`ReplayState`] so stale pre-toggle ticks do not clear in-flight state.
+    pub pending_buffer_target: Option<ReplayState>,
 }
 
 impl UiAppState {
@@ -114,6 +118,7 @@ impl UiAppState {
             connection_status: ConnectionStatus::Disconnected,
             telemetry: EngineTelemetry::default(),
             config: RetraceConfig::default(),
+            config_loaded: false,
             recent_clips: Vec::new(),
             selected_clip_id: None,
             hotkey_conflict: None,
@@ -124,6 +129,7 @@ impl UiAppState {
             last_saved_seq: 0,
             save_in_flight: false,
             buffer_toggle_in_flight: false,
+            pending_buffer_target: None,
         }
     }
 
@@ -132,8 +138,10 @@ impl UiAppState {
         match event {
             EngineEvent::TelemetryTick(tel) => {
                 self.hotkey_conflict = tel.hotkey_conflict.clone();
-                if matches!(tel.state, ReplayState::Buffering | ReplayState::Stopped) {
-                    self.buffer_toggle_in_flight = false;
+                if let Some(target) = self.pending_buffer_target
+                    && (tel.state == target || tel.state == ReplayState::Error)
+                {
+                    self.finish_buffer_toggle();
                 }
                 self.telemetry = tel;
             }
@@ -177,7 +185,11 @@ impl UiAppState {
             EngineEvent::RecoveryStateChanged { state, detail } => {
                 self.telemetry.state = state;
                 self.last_recovery_detail = detail;
-                if matches!(
+                if let Some(target) = self.pending_buffer_target {
+                    if state == target || state == ReplayState::Error {
+                        self.finish_buffer_toggle();
+                    }
+                } else if matches!(
                     state,
                     ReplayState::Buffering | ReplayState::Stopped | ReplayState::Error
                 ) {
@@ -190,6 +202,25 @@ impl UiAppState {
     /// Replaces the active configuration snapshot received from `retrace-engine`.
     pub fn apply_config(&mut self, cfg: RetraceConfig) {
         self.config = cfg;
+        self.config_loaded = true;
+    }
+
+    /// Records that a buffer start/stop toggle targeting `target` is awaiting confirmation.
+    pub fn begin_buffer_toggle(&mut self, target: ReplayState) {
+        self.buffer_toggle_in_flight = true;
+        self.pending_buffer_target = Some(target);
+    }
+
+    /// Clears the in-flight buffer toggle state and any pending target transition.
+    pub fn finish_buffer_toggle(&mut self) {
+        self.buffer_toggle_in_flight = false;
+        self.pending_buffer_target = None;
+    }
+
+    /// Returns `true` when quick config edits are safe (connected and engine config hydrated).
+    #[inline]
+    pub fn can_edit_quick_settings(&self) -> bool {
+        self.connection_status.is_connected() && self.config_loaded
     }
 
     /// Updates the dashboard's recent clips list, capping it to [`MAX_RECENT_CLIPS`] (`4`).
@@ -209,11 +240,12 @@ impl UiAppState {
         self.active_tab = AppTab::Clips;
     }
 
-    /// Updates the IPC connection status, resetting transient in-flight flags on disconnect.
+    /// Updates the IPC connection status, resetting hydration and transient in-flight flags on disconnect.
     pub fn set_connection_status(&mut self, status: ConnectionStatus) {
         if !status.is_connected() {
+            self.config_loaded = false;
             self.save_in_flight = false;
-            self.buffer_toggle_in_flight = false;
+            self.finish_buffer_toggle();
         }
         self.connection_status = status;
     }
@@ -257,15 +289,19 @@ impl UiAppState {
         self.encoder_fallback.as_deref()
     }
 
-    /// Returns `true` when the background replay buffer is actively capturing.
+    /// Returns `true` when connected and the background replay buffer is actively capturing.
     #[inline]
     pub fn is_buffering(&self) -> bool {
-        matches!(self.telemetry.state, ReplayState::Buffering)
+        self.connection_status.is_connected()
+            && matches!(self.telemetry.state, ReplayState::Buffering)
     }
 
     /// Returns the uppercase Turkish status headline for the dashboard hero bar.
     #[inline]
     pub fn status_headline(&self) -> &'static str {
+        if !self.connection_status.is_connected() {
+            return "BAĞLANTI BEKLENİYOR";
+        }
         match self.telemetry.state {
             ReplayState::Buffering => "REPLAY TAMPONU AKTİF",
             ReplayState::Recovering => "TOPARLANIYOR",

@@ -64,7 +64,9 @@ fn disconnected_defaults_and_tab_switching() {
     let mut st = UiAppState::new_disconnected();
     assert_eq!(st.active_tab, AppTab::Dashboard);
     assert_eq!(st.connection_status, ConnectionStatus::Disconnected);
-    assert_eq!(st.status_headline(), "TAMPON DURDURULDU");
+    assert_eq!(st.status_headline(), "BAĞLANTI BEKLENİYOR");
+    assert!(!st.config_loaded);
+    assert!(!st.can_edit_quick_settings());
     assert!(!st.is_buffering());
     assert!(!st.show_hdr_tonemap_badge());
     assert!(!st.show_optimus_bridge_badge());
@@ -125,12 +127,14 @@ fn hotkey_conflict_event_and_telemetry_clearing() {
 #[test]
 fn recovery_state_changed_updates_headline_and_clears_toggle_flag() {
     let mut st = UiAppState::new_disconnected();
-    st.buffer_toggle_in_flight = true;
+    st.set_connection_status(ConnectionStatus::Connected);
+    st.begin_buffer_toggle(ReplayState::Buffering);
     st.apply_event(EngineEvent::RecoveryStateChanged {
         state: ReplayState::Recovering,
         detail: Some("DXGI_ERROR_ACCESS_LOST".to_string()),
     });
     assert_eq!(st.status_headline(), "TOPARLANIYOR");
+    assert!(st.buffer_toggle_in_flight);
     assert_eq!(
         st.last_recovery_detail.as_deref(),
         Some("DXGI_ERROR_ACCESS_LOST")
@@ -149,6 +153,77 @@ fn recovery_state_changed_updates_headline_and_clears_toggle_flag() {
         detail: Some("encoder lost".to_string()),
     });
     assert_eq!(st.status_headline(), "HATA");
+}
+
+#[test]
+fn config_loaded_gates_quick_settings_and_resets_on_disconnect() {
+    let mut st = UiAppState::new_disconnected();
+    assert!(!st.config_loaded);
+    assert!(!st.can_edit_quick_settings());
+
+    // Connected before GetConfig resolves: must still refuse quick edits.
+    st.set_connection_status(ConnectionStatus::Connected);
+    assert!(!st.config_loaded);
+    assert!(!st.can_edit_quick_settings());
+
+    // After GetConfig hydrates: quick edits allowed.
+    st.apply_config(RetraceConfig::default());
+    assert!(st.config_loaded);
+    assert!(st.can_edit_quick_settings());
+
+    // Disconnect resets config_loaded so reconnect re-waits for fresh GetConfig.
+    st.set_connection_status(ConnectionStatus::Disconnected);
+    assert!(!st.config_loaded);
+    assert!(!st.can_edit_quick_settings());
+}
+
+#[test]
+fn disconnected_status_hides_stale_active_buffering_pill() {
+    let mut st = UiAppState::new_disconnected();
+    st.set_connection_status(ConnectionStatus::Connected);
+    st.apply_event(EngineEvent::TelemetryTick(sample_rtx5060_telemetry(
+        false, None,
+    )));
+    assert!(st.is_buffering());
+    assert_eq!(st.status_headline(), "REPLAY TAMPONU AKTİF");
+
+    st.set_connection_status(ConnectionStatus::Disconnected);
+    assert!(!st.is_buffering());
+    assert_eq!(st.status_headline(), "BAĞLANTI BEKLENİYOR");
+
+    st.set_connection_status(ConnectionStatus::Connecting);
+    assert!(!st.is_buffering());
+    assert_eq!(st.status_headline(), "BAĞLANTI BEKLENİYOR");
+}
+
+#[test]
+fn stale_telemetry_tick_preserves_buffer_toggle_in_flight() {
+    let mut st = UiAppState::new_disconnected();
+    st.set_connection_status(ConnectionStatus::Connected);
+
+    // StopBuffer requested while Buffering: stale Buffering tick must keep flag set.
+    let buffering_tel = sample_rtx5060_telemetry(false, None);
+    st.apply_event(EngineEvent::TelemetryTick(buffering_tel.clone()));
+    st.begin_buffer_toggle(ReplayState::Stopped);
+    st.apply_event(EngineEvent::TelemetryTick(buffering_tel));
+    assert!(st.buffer_toggle_in_flight);
+
+    // Matching Stopped tick clears the flag.
+    let mut stopped_tel = sample_rtx5060_telemetry(false, None);
+    stopped_tel.state = ReplayState::Stopped;
+    st.apply_event(EngineEvent::TelemetryTick(stopped_tel.clone()));
+    assert!(!st.buffer_toggle_in_flight);
+    assert_eq!(st.status_headline(), "TAMPON DURDURULDU");
+
+    // StartBuffer requested while Stopped: stale Stopped tick must keep flag set.
+    st.begin_buffer_toggle(ReplayState::Buffering);
+    st.apply_event(EngineEvent::TelemetryTick(stopped_tel));
+    assert!(st.buffer_toggle_in_flight);
+
+    // Explicit finish clears even before the next tick.
+    st.finish_buffer_toggle();
+    assert!(!st.buffer_toggle_in_flight);
+    assert_eq!(st.pending_buffer_target, None);
 }
 
 #[test]
