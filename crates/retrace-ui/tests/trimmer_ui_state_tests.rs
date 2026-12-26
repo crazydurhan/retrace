@@ -1,0 +1,275 @@
+use std::fs;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use retrace_core::ClockUs;
+use retrace_gallery::DEFAULT_QUERY_LIMIT;
+use retrace_media::AudioExportMode;
+use retrace_ui::player::{
+    ClipPlayerController, ClipsFilterState, MIN_TRIM_WINDOW_MS, PlayerSnapshot, PlayerStatus,
+    TrimRangeState, format_clip_created_time, format_timestamp_ms, next_trimmed_path,
+    rgba_to_bgra_scaled, scale_f32_samples_into,
+};
+
+#[test]
+fn trim_range_clamps_bounds_and_builds_expected_audio_export_mode() {
+    let mut trim = TrimRangeState::for_clip(60_000, vec!["Oyun".into(), "Mikrofon".into()]);
+    trim.set_start_ms(12_000);
+    trim.set_end_ms(48_500);
+    trim.set_track_enabled(1, false);
+    assert_eq!(
+        trim.export_audio_mode(),
+        AudioExportMode::DownmixStereoAac {
+            track_indices: vec![0],
+            bitrate_kbps: 192,
+        }
+    );
+    trim.set_downmix_to_stereo(false);
+    assert_eq!(
+        trim.export_audio_mode(),
+        AudioExportMode::KeepSelectedSeparate {
+            track_indices: vec![0],
+        }
+    );
+}
+
+#[test]
+fn trimmed_output_path_never_overwrites_source() {
+    let src = Path::new("/tmp/Valorant.mp4");
+    let out = next_trimmed_path(src);
+    assert_ne!(out, src);
+    assert!(
+        out.file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("Valorant_trimmed")
+    );
+}
+
+#[test]
+fn trim_range_enforces_min_500ms_window_and_short_clip_bounds() {
+    assert_eq!(MIN_TRIM_WINDOW_MS, 500);
+
+    let mut trim = TrimRangeState::for_clip(10_000, vec!["Oyun".into()]);
+    assert_eq!(trim.start_ms, 0);
+    assert_eq!(trim.end_ms, 10_000);
+    assert!(trim.downmix_to_stereo);
+
+    // Moving start past end clamps to end - 500 ms.
+    trim.set_end_ms(5_000);
+    trim.set_start_ms(9_999);
+    assert_eq!(trim.start_ms, 4_500);
+    assert_eq!(trim.end_ms, 5_000);
+    assert_eq!(trim.selected_duration_ms(), 500);
+
+    // Moving end before start clamps to start + 500 ms.
+    trim.set_start_ms(3_000);
+    trim.set_end_ms(1_000);
+    assert_eq!(trim.start_ms, 3_000);
+    assert_eq!(trim.end_ms, 3_500);
+
+    // Moving end past clip duration clamps strictly to duration_ms.
+    trim.set_end_ms(999_000);
+    assert_eq!(trim.end_ms, 10_000);
+
+    // Short clip (< 500 ms) clamps strictly to [0, duration_ms].
+    let mut short = TrimRangeState::for_clip(300, vec![]);
+    short.set_start_ms(200);
+    assert_eq!(short.start_ms, 0);
+    short.set_end_ms(50);
+    assert_eq!(short.end_ms, 300);
+    short.set_end_ms(1_000);
+    assert_eq!(short.end_ms, 300);
+
+    // Zero-length clip stays safely at [0, 0].
+    let mut empty = TrimRangeState::for_clip(0, vec![]);
+    empty.set_start_ms(100);
+    empty.set_end_ms(100);
+    assert_eq!(empty.start_ms, 0);
+    assert_eq!(empty.end_ms, 0);
+    assert_eq!(empty.start_ratio(), 0.0);
+    assert_eq!(empty.end_ratio(), 1.0);
+}
+
+#[test]
+fn trim_range_returns_mute_all_when_all_tracks_disabled_or_no_tracks() {
+    let mut trim = TrimRangeState::for_clip(15_000, vec!["Oyun".into(), "Mikrofon".into()]);
+    trim.toggle_track(0);
+    trim.toggle_track(1);
+    assert_eq!(trim.enabled_track_indices(), Vec::<u8>::new());
+    assert_eq!(trim.export_audio_mode(), AudioExportMode::MuteAll);
+
+    // Out-of-bounds track indices are safely ignored.
+    trim.toggle_track(99);
+    trim.set_track_enabled(99, true);
+    assert_eq!(trim.export_audio_mode(), AudioExportMode::MuteAll);
+
+    trim.set_downmix_to_stereo(false);
+    assert_eq!(trim.export_audio_mode(), AudioExportMode::MuteAll);
+
+    let no_audio = TrimRangeState::for_clip(15_000, vec![]);
+    assert_eq!(no_audio.export_audio_mode(), AudioExportMode::MuteAll);
+}
+
+#[test]
+fn trim_range_timestamps_microseconds_and_ratios() {
+    let mut trim = TrimRangeState::for_clip(60_000, vec!["Oyun".into()]);
+    trim.set_start_ms(12_000);
+    trim.set_end_ms(48_500);
+    assert_eq!(trim.start_us(), ClockUs(12_000_000));
+    assert_eq!(trim.end_us(), ClockUs(48_500_000));
+    assert!((trim.start_ratio() - 0.2).abs() < 1e-4);
+    assert!((trim.end_ratio() - (48.5 / 60.0)).abs() < 1e-4);
+    assert_eq!(format_timestamp_ms(12_000), "00:12.0");
+    assert_eq!(format_timestamp_ms(48_500), "00:48.5");
+    assert_eq!(format_timestamp_ms(60_000), "01:00.0");
+    assert_eq!(format_timestamp_ms(3_661_200), "01:01:01.2");
+    assert_eq!(trim.format_selected_duration_tr(), "36.5 sn");
+}
+
+#[test]
+fn trimmed_output_path_increments_suffix_when_candidates_exist() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let src = dir.path().join("Valorant.mp4");
+    fs::write(&src, b"src").unwrap();
+
+    let first = next_trimmed_path(&src);
+    assert_eq!(first, dir.path().join("Valorant_trimmed.mp4"));
+    fs::write(&first, b"1").unwrap();
+
+    let second = next_trimmed_path(&src);
+    assert_eq!(second, dir.path().join("Valorant_trimmed_2.mp4"));
+    fs::write(&second, b"2").unwrap();
+
+    let third = next_trimmed_path(&src);
+    assert_eq!(third, dir.path().join("Valorant_trimmed_3.mp4"));
+
+    // Extension is preserved for MKV clips.
+    let mkv = dir.path().join("CS2.mkv");
+    fs::write(&mkv, b"mkv").unwrap();
+    assert_eq!(next_trimmed_path(&mkv), dir.path().join("CS2_trimmed.mkv"));
+}
+
+#[test]
+fn clips_filter_state_maps_to_gallery_filter_cleanly() {
+    let mut filter = ClipsFilterState::default();
+    let gf = filter.to_gallery_filter();
+    assert_eq!(gf.search, None);
+    assert_eq!(gf.app_name, None);
+    assert_eq!(gf.limit, DEFAULT_QUERY_LIMIT);
+    assert_eq!(gf.offset, 0);
+
+    filter.set_search_query("  Valorant  ");
+    filter.set_selected_app(Some("  CS2  ".to_string()));
+    let gf = filter.to_gallery_filter();
+    assert_eq!(gf.search.as_deref(), Some("Valorant"));
+    assert_eq!(gf.app_name.as_deref(), Some("CS2"));
+
+    filter.set_selected_app(Some("   ".to_string()));
+    assert_eq!(filter.selected_app, None);
+
+    filter.clear();
+    assert_eq!(filter.search_query, "");
+    assert_eq!(filter.selected_app, None);
+}
+
+#[test]
+fn player_snapshot_volume_mute_and_progress_helpers() {
+    let mut snap = PlayerSnapshot::idle();
+    assert_eq!(snap.status, PlayerStatus::Idle);
+    assert_eq!(snap.effective_volume(), 1.0);
+    assert_eq!(snap.progress_ratio(), 0.0);
+
+    snap.duration_ms = 60_000;
+    snap.position_ms = 18_000;
+    snap.volume = 0.65;
+    assert!((snap.progress_ratio() - 0.3).abs() < 1e-4);
+    assert!((snap.effective_volume() - 0.65).abs() < 1e-4);
+
+    snap.muted = true;
+    assert_eq!(snap.effective_volume(), 0.0);
+    snap.volume = f32::NAN;
+    snap.muted = false;
+    assert_eq!(snap.effective_volume(), 0.0);
+}
+
+#[test]
+fn rgba_to_bgra_scaled_swaps_channels_and_downscales_aspect_ratio() {
+    // 2x1 RGBA: pure red (255,0,0,255) and pure blue (0,0,255,128).
+    let rgba = [255, 0, 0, 255, 0, 0, 255, 128];
+    let (w, h, bgra) = rgba_to_bgra_scaled(&rgba, 2, 1, 1280, 720).expect("valid frame");
+    assert_eq!((w, h), (2, 1));
+    assert_eq!(bgra, vec![0, 0, 255, 255, 255, 0, 0, 128]);
+
+    // 4x2 frame scaled into max 2x2 should become 2x1.
+    let big = [200, 100, 50, 255].repeat(4 * 2);
+    let (sw, sh, sbgra) = rgba_to_bgra_scaled(&big, 4, 2, 2, 2).expect("scaled frame");
+    assert_eq!((sw, sh), (2, 1));
+    assert_eq!(sbgra, vec![50, 100, 200, 255, 50, 100, 200, 255]);
+
+    // Rejects mismatched buffer length.
+    assert!(rgba_to_bgra_scaled(&[0u8; 3], 2, 1, 1280, 720).is_none());
+}
+
+#[test]
+fn scale_f32_samples_clamps_gain_and_handles_non_finite() {
+    let mut out = Vec::new();
+    scale_f32_samples_into(&[0.5, -1.5, f32::NAN, 0.25], 0.5, &mut out);
+    let decoded: Vec<f32> = out
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| f32::from_le_bytes(*b))
+        .collect();
+    assert!((decoded[0] - 0.25).abs() < 1e-6);
+    assert!((decoded[1] - (-0.75)).abs() < 1e-6);
+    assert_eq!(decoded[2], 0.0);
+    assert!((decoded[3] - 0.125).abs() < 1e-6);
+
+    scale_f32_samples_into(&[0.8, -0.8], f32::INFINITY, &mut out);
+    assert!(out.iter().all(|&b| b == 0));
+}
+
+#[test]
+fn format_clip_created_time_extracts_hh_mm_from_filename_or_fallback() {
+    assert_eq!(
+        format_clip_created_time("2026-12-22_22-14-05_Valorant.mp4"),
+        "22:14"
+    );
+    assert_eq!(format_clip_created_time("plain_clip.mp4"), "");
+}
+
+#[test]
+fn clip_player_controller_handles_controls_and_missing_file_headlessly() {
+    let player = ClipPlayerController::new();
+    assert_eq!(player.snapshot().status, PlayerStatus::Idle);
+
+    player.set_volume(0.4);
+    player.set_muted(true);
+    player.set_enabled_tracks(vec![0, 1]);
+    player.toggle_audio_track(1);
+
+    let missing = Path::new("/nonexistent/retrace_missing_clip_12345.mp4").to_path_buf();
+    player.load(missing);
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut final_snap = player.snapshot();
+    while Instant::now() < deadline {
+        final_snap = player.snapshot();
+        if matches!(final_snap.status, PlayerStatus::Error(_)) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    assert!(
+        matches!(final_snap.status, PlayerStatus::Error(_)),
+        "expected Error status for missing file, got {:?}",
+        final_snap.status
+    );
+    assert!((final_snap.volume - 0.4).abs() < 1e-4);
+    assert!(final_snap.muted);
+    assert_eq!(final_snap.enabled_tracks, vec![0]);
+    assert!(player.take_latest_frame().is_none());
+}

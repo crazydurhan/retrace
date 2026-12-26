@@ -7,22 +7,31 @@ description = "GPUI desktop Control Center, Clip Gallery shell, and Engine IPC c
 
 [features]
 default = ["ffmpeg"]
-ffmpeg = ["retrace-gallery/ffmpeg"]
+ffmpeg = ["retrace-gallery/ffmpeg", "retrace-media/ffmpeg"]
 
 [dependencies]
 gpui-kit = "1.1"
+image = { version = "0.25", default-features = false }
 retrace-config = { workspace = true }
 retrace-core = { workspace = true }
 retrace-gallery = { path = "../retrace-gallery", default-features = false }
 retrace-ipc = { path = "../retrace-ipc" }
+retrace-media = { workspace = true }
+smallvec = "1"
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
 tracing = { workspace = true }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [target.'cfg(windows)'.dependencies]
+wasapi = "0.28"
 windows = { version = "0.62", features = [
     "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
     "Win32_System_Threading",
+    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
 
