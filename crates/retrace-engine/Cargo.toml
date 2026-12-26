@@ -18,6 +18,8 @@ retrace-core = { workspace = true }
 retrace-gallery = { path = "../retrace-gallery", default-features = false }
 retrace-ipc = { path = "../retrace-ipc" }
 retrace-media = { workspace = true }
+rustybuzz = "0.20"
+tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "signal", "sync", "time"] }
 tracing = { workspace = true }
 
@@ -37,6 +39,7 @@ windows = { version = "0.62", features = [
     "Win32_System_LibraryLoader",
     "Win32_System_Registry",
     "Win32_System_Threading",
+    "Win32_UI_HiDpi",
     "Win32_UI_Input",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",

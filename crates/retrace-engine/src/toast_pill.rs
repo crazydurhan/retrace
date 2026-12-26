@@ -1,5 +1,4 @@
-//! Anti-cheat-safe click-through corner toast pill formatting, layout, premultiplied RGBA/BGRA
-//! rendering, and Win32 layered topmost window implementation.
+//! Anti-cheat-safe click-through corner notification window. [`crate::toast_art`] draws it.
 //!
 //! Strictly Medium Integrity with zero DLL injection: uses a borderless topmost Win32 window
 //! (`WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW`,
@@ -32,14 +31,6 @@ impl PillAccent {
     }
 }
 
-/// Formats the save confirmation, e.g. `"Saved the last 60 s, 38.4 MB"`.
-pub fn format_saved_toast_text(duration_ms: u64, size_bytes: u64) -> String {
-    let secs = duration_ms.saturating_add(500) / 1_000;
-    let display_secs = secs.max(1);
-    let size_mb = (size_bytes as f64) / (1024.0 * 1024.0);
-    format!("Saved the last {display_secs} s, {size_mb:.1} MB")
-}
-
 /// Computes the `(x, y)` screen-space top-left origin for a pill of size `(pill_w, pill_h)`
 /// anchored inside monitor `work_area = (left, top, right, bottom)` with `margin` pixels.
 pub fn compute_pill_origin(
@@ -58,58 +49,6 @@ pub fn compute_pill_origin(
     }
 }
 
-/// Renders a dark plate with the Retrace mark, ending in the accent color, into a top-down
-/// premultiplied 32-bit BGRA byte buffer (`width * height * 4` bytes) ready for Win32
-/// `UpdateLayeredWindow(..., ULW_ALPHA)`.
-pub fn render_pill_bgra_premultiplied(
-    width: u32,
-    height: u32,
-    accent_rgb: (u8, u8, u8),
-    alpha_scale: f32,
-) -> Vec<u8> {
-    let w = width as usize;
-    let h = height as usize;
-    let mut buf = vec![0u8; w * h * 4];
-    let scale = if alpha_scale.is_finite() {
-        alpha_scale.clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    if w == 0 || h == 0 || scale <= 0.0 {
-        return buf;
-    }
-
-    const PLATE_RADIUS: f32 = 4.0;
-    const PLATE_ALPHA: f32 = 0.96;
-    const MARK_SIZE: f32 = 20.0;
-    const MARK_LEFT: f32 = 14.0;
-    let (fw, fh) = (width as f32, height as f32);
-    let mark_top = ((fh - MARK_SIZE) * 0.5).round();
-
-    for y in 0..h {
-        for x in 0..w {
-            let (fx, fy) = (x as f32, y as f32);
-            let coverage = brand::plate_coverage(fx + 0.5, fy + 0.5, fw, fh, PLATE_RADIUS);
-            if coverage <= 0.0 {
-                continue;
-            }
-            let mark = brand::mark_coverage(fx - MARK_LEFT, fy - mark_top, MARK_SIZE);
-            let color = brand::blend(brand::channels(brand::PLATE_RGB), brand::BAR_RGB, mark.bars);
-            let [r, g, b] = brand::blend(color, accent_rgb, mark.end);
-
-            // Premultiplied BGRA layout required by Win32 UpdateLayeredWindow (AC_SRC_ALPHA).
-            let alpha = coverage * PLATE_ALPHA * scale;
-            let idx = (y * w + x) * 4;
-            buf[idx] = (b * alpha).round() as u8;
-            buf[idx + 1] = (g * alpha).round() as u8;
-            buf[idx + 2] = (r * alpha).round() as u8;
-            buf[idx + 3] = (alpha * 255.0).round() as u8;
-        }
-    }
-
-    buf
-}
-
 #[cfg(windows)]
 mod win_impl {
     use std::ffi::OsStr;
@@ -119,63 +58,107 @@ mod win_impl {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex, mpsc as std_mpsc};
     use std::thread::{self, JoinHandle};
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     use retrace_config::NotificationCorner;
     use retrace_core::{RetraceError, SaveNotification};
     use windows::Win32::Foundation::{
-        COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
+        COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM,
     };
+    use windows::Win32::Graphics::Dwm::DwmFlush;
     use windows::Win32::Graphics::Gdi::{
-        AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER,
-        BLENDFUNCTION, CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateDIBSection, CreateFontW,
-        DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE,
-        DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, FF_DONTCARE, FW_SEMIBOLD, GdiFlush,
-        GetMonitorInfoW, HBITMAP, HDC, HFONT, HGDIOBJ, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
-        MonitorFromPoint, OUT_DEFAULT_PRECIS, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+        AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
+        CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush,
+        GetMonitorInfoW, HBITMAP, HDC, HGDIOBJ, HMONITOR, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
+        MonitorFromPoint, SelectObject,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::HiDpi::{
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI,
+        SetThreadDpiAwarenessContext,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
-        GetMessageW, GetWindowLongPtrW, HWND_TOPMOST, KillTimer, MSG, PostMessageW,
-        PostQuitMessage, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
-        SWP_NOSIZE, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
-        ULW_ALPHA, UnregisterClassW, UpdateLayeredWindow, WM_DESTROY, WM_TIMER, WM_USER,
-        WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-        WS_EX_TRANSPARENT, WS_POPUP,
+        GetMessageW, GetWindowLongPtrW, HWND_TOPMOST, KillTimer, MSG, PM_REMOVE, PeekMessageW,
+        PostMessageW, PostQuitMessage, RegisterClassExW, SPI_GETCLIENTAREAANIMATION, SW_HIDE,
+        SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+        SystemParametersInfoW, TranslateMessage, ULW_ALPHA, UnregisterClassW, UpdateLayeredWindow,
+        WM_DESTROY, WM_QUIT, WM_TIMER, WM_USER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
     };
-    use windows::core::PCWSTR;
+    use windows::core::{BOOL, PCWSTR};
 
-    use super::{
-        PillAccent, compute_pill_origin, format_saved_toast_text, render_pill_bgra_premultiplied,
-    };
+    use super::{PillAccent, compute_pill_origin};
+    use crate::toast_art::{ENTER_MS, EXIT_MS, Motion, ToastArt, saved_clip_text};
 
     static PILL_CLASS_SEQ: AtomicU64 = AtomicU64::new(0);
 
-    const PILL_WIDTH: i32 = 400;
-    const PILL_HEIGHT: i32 = 46;
-    const PILL_MARGIN: i32 = 24;
-    const FADE_DURATION_MS: u64 = 250;
-    const FADE_TICK_MS: u32 = 16;
-
+    /// Distance from the screen corner at 100 % display scale.
+    const PILL_MARGIN: f32 = 24.0;
     const TIMER_ID_HOLD: usize = 1;
-    const TIMER_ID_FADE: usize = 2;
 
     const WM_APP_SHOW: u32 = WM_USER + 201;
     const WM_APP_QUIT: u32 = WM_USER + 202;
 
     #[derive(Debug, Clone)]
     struct ToastPayload {
-        text: String,
+        title: String,
+        detail: String,
         accent: PillAccent,
         corner: NotificationCorner,
         duration_ms: u32,
     }
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Phase {
+        Entering,
+        Holding,
+        Leaving,
+    }
+
+    /// The notification on screen.
+    struct ActiveToast {
+        art: ToastArt,
+        surface: Surface,
+        origin: POINT,
+        phase: Phase,
+        phase_start: Instant,
+        reduced_motion: bool,
+    }
+
+    impl ActiveToast {
+        fn new(payload: &ToastPayload) -> Option<Self> {
+            let monitor = primary_monitor();
+            let scale = monitor_scale(monitor);
+            let art = ToastArt::new(&payload.title, &payload.detail, payload.accent.rgb(), scale);
+            let (width, height) = (art.width() as i32, art.height() as i32);
+            let (x, y) = compute_pill_origin(
+                work_area(monitor),
+                width,
+                height,
+                (PILL_MARGIN * scale).round() as i32,
+                payload.corner,
+            );
+            Some(Self {
+                surface: Surface::new(width, height)?,
+                art,
+                origin: POINT { x, y },
+                phase: Phase::Entering,
+                phase_start: Instant::now(),
+                reduced_motion: !animations_enabled(),
+            })
+        }
+
+        fn present(&mut self, hwnd: HWND, motion: Motion) {
+            self.art.draw(motion, self.surface.pixels());
+            self.surface.present(hwnd, self.origin);
+        }
+    }
+
     struct PillWindowState {
         pending: Arc<Mutex<Option<ToastPayload>>>,
-        active: Option<ToastPayload>,
-        fade_start: Option<Instant>,
+        active: Option<ActiveToast>,
     }
 
     impl PillWindowState {
@@ -188,14 +171,14 @@ mod win_impl {
             let Some(payload) = payload else {
                 return;
             };
+            let Some(mut toast) = ActiveToast::new(&payload) else {
+                tracing::warn!("could not create the corner notification bitmap");
+                return;
+            };
+            toast.present(hwnd, Motion::enter(0.0, toast.reduced_motion));
+            self.active = Some(toast);
 
-            unsafe {
-                let _ = KillTimer(Some(hwnd), TIMER_ID_HOLD);
-                let _ = KillTimer(Some(hwnd), TIMER_ID_FADE);
-            }
-
-            self.fade_start = None;
-            render_and_present(hwnd, &payload, 1.0);
+            let visible_ms = payload.duration_ms.max(500) + ENTER_MS as u32;
             unsafe {
                 let _ = SetWindowPos(
                     hwnd,
@@ -207,58 +190,64 @@ mod win_impl {
                     SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
                 );
                 let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                let hold_ms = payload.duration_ms.max(500);
-                let _ = SetTimer(Some(hwnd), TIMER_ID_HOLD, hold_ms, None);
-            }
-            self.active = Some(payload);
-        }
-
-        fn handle_timer(&mut self, hwnd: HWND, timer_id: usize) {
-            match timer_id {
-                TIMER_ID_HOLD => {
-                    unsafe {
-                        let _ = KillTimer(Some(hwnd), TIMER_ID_HOLD);
-                        let _ = SetTimer(Some(hwnd), TIMER_ID_FADE, FADE_TICK_MS, None);
-                    }
-                    self.fade_start = Some(Instant::now());
-                }
-                TIMER_ID_FADE => {
-                    let Some(payload) = self.active.as_ref() else {
-                        self.hide(hwnd);
-                        return;
-                    };
-                    let elapsed_ms = self
-                        .fade_start
-                        .map_or(FADE_DURATION_MS, |t| t.elapsed().as_millis() as u64);
-                    if elapsed_ms >= FADE_DURATION_MS {
-                        self.hide(hwnd);
-                    } else {
-                        let alpha = 1.0 - (elapsed_ms as f32 / FADE_DURATION_MS as f32);
-                        render_and_present(hwnd, payload, alpha);
-                    }
-                }
-                _ => {}
+                // Replaces the timer of a notification that is still showing.
+                let _ = SetTimer(Some(hwnd), TIMER_ID_HOLD, visible_ms, None);
             }
         }
 
-        fn hide(&mut self, hwnd: HWND) {
+        fn start_leaving(&mut self, hwnd: HWND) {
             unsafe {
                 let _ = KillTimer(Some(hwnd), TIMER_ID_HOLD);
-                let _ = KillTimer(Some(hwnd), TIMER_ID_FADE);
-                let _ = ShowWindow(hwnd, SW_HIDE);
             }
-            self.active = None;
-            self.fade_start = None;
+            if let Some(toast) = &mut self.active {
+                toast.phase = Phase::Leaving;
+                toast.phase_start = Instant::now();
+            }
+        }
+
+        fn is_moving(&self) -> bool {
+            self.active
+                .as_ref()
+                .is_some_and(|toast| toast.phase != Phase::Holding)
+        }
+
+        /// Draws the current moment of the entrance or exit.
+        fn step(&mut self, hwnd: HWND) {
+            let Some(toast) = &mut self.active else {
+                return;
+            };
+            let ms = toast.phase_start.elapsed().as_secs_f32() * 1_000.0;
+            match toast.phase {
+                Phase::Holding => {}
+                Phase::Entering => {
+                    toast.present(hwnd, Motion::enter(ms, toast.reduced_motion));
+                    if ms >= ENTER_MS {
+                        toast.phase = Phase::Holding;
+                    }
+                }
+                Phase::Leaving if ms < EXIT_MS => {
+                    toast.present(hwnd, Motion::exit(ms, toast.reduced_motion));
+                }
+                Phase::Leaving => {
+                    unsafe {
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                    }
+                    self.active = None;
+                }
+            }
         }
     }
 
-    fn primary_monitor_work_area() -> (i32, i32, i32, i32) {
-        let hmon = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
+    fn primary_monitor() -> HMONITOR {
+        unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) }
+    }
+
+    fn work_area(monitor: HMONITOR) -> (i32, i32, i32, i32) {
         let mut info = MONITORINFO {
             cbSize: size_of::<MONITORINFO>() as u32,
             ..Default::default()
         };
-        if unsafe { GetMonitorInfoW(hmon, &mut info).as_bool() } {
+        if unsafe { GetMonitorInfoW(monitor, &mut info).as_bool() } {
             let r = info.rcWork;
             (r.left, r.top, r.right, r.bottom)
         } else {
@@ -266,176 +255,123 @@ mod win_impl {
         }
     }
 
-    /// Creates a top-down 32-bit DIB section, returning `(HBITMAP, pixel_ptr)`.
-    unsafe fn create_top_down_dib(hdc: HDC, width: i32, height: i32) -> Option<(HBITMAP, *mut u8)> {
-        let bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: width,
-                biHeight: -height, // top-down DIB
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut bits: *mut core::ffi::c_void = ptr::null_mut();
-        let hbmp = unsafe { CreateDIBSection(Some(hdc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) }
-            .ok()?;
-        if bits.is_null() {
-            unsafe {
-                let _ = DeleteObject(HGDIOBJ(hbmp.0));
-            }
-            return None;
+    /// Display scale of `monitor`, `1.0` for 100 %.
+    fn monitor_scale(monitor: HMONITOR) -> f32 {
+        let (mut dpi_x, mut dpi_y) = (96, 96);
+        match unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) } {
+            Ok(()) => dpi_x as f32 / 96.0,
+            Err(_) => 1.0,
         }
-        Some((hbmp, bits.cast::<u8>()))
     }
 
-    fn render_and_present(hwnd: HWND, payload: &ToastPayload, alpha_scale: f32) {
-        let work_area = primary_monitor_work_area();
-        let (x, y) = compute_pill_origin(
-            work_area,
-            PILL_WIDTH,
-            PILL_HEIGHT,
-            PILL_MARGIN,
-            payload.corner,
-        );
+    /// The Windows setting "Animation effects".
+    fn animations_enabled() -> bool {
+        let mut enabled = BOOL(1);
+        let read = unsafe {
+            SystemParametersInfoW(
+                SPI_GETCLIENTAREAANIMATION,
+                0,
+                Some((&raw mut enabled).cast()),
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            )
+        };
+        read.is_err() || enabled.as_bool()
+    }
 
-        let mut pill_bgra = render_pill_bgra_premultiplied(
-            PILL_WIDTH as u32,
-            PILL_HEIGHT as u32,
-            payload.accent.rgb(),
-            alpha_scale,
-        );
+    /// Top-down 32-bit bitmap that is presented through `UpdateLayeredWindow`.
+    struct Surface {
+        dc: HDC,
+        bitmap: HBITMAP,
+        previous: HGDIOBJ,
+        bits: *mut u8,
+        width: i32,
+        height: i32,
+    }
 
-        unsafe {
-            let mem_dc = CreateCompatibleDC(None);
-            if mem_dc.is_invalid() {
-                return;
+    impl Surface {
+        fn new(width: i32, height: i32) -> Option<Self> {
+            let dc = unsafe { CreateCompatibleDC(None) };
+            if dc.is_invalid() {
+                return None;
             }
-
-            // 1. Render crisp white text onto a black scratch DIB to extract exact antialiased
-            //    coverage (since GDI DrawTextW clears alpha bytes on 32-bit DIBs).
-            if let Some((text_bmp, text_bits)) =
-                create_top_down_dib(mem_dc, PILL_WIDTH, PILL_HEIGHT)
-            {
-                let old_bmp = SelectObject(mem_dc, HGDIOBJ(text_bmp.0));
-                let font_face = wide_null("Segoe UI");
-                let hfont: HFONT = CreateFontW(
-                    -15,
-                    0,
-                    0,
-                    0,
-                    FW_SEMIBOLD.0 as i32,
-                    0,
-                    0,
-                    0,
-                    DEFAULT_CHARSET,
-                    OUT_DEFAULT_PRECIS,
-                    CLIP_DEFAULT_PRECIS,
-                    ANTIALIASED_QUALITY,
-                    u32::from(DEFAULT_PITCH.0) | u32::from(FF_DONTCARE.0),
-                    PCWSTR(font_face.as_ptr()),
-                );
-                let old_font = if !hfont.is_invalid() {
-                    Some(SelectObject(mem_dc, HGDIOBJ(hfont.0)))
-                } else {
-                    None
-                };
-
-                let _ = SetBkMode(mem_dc, TRANSPARENT);
-                let _ = SetTextColor(mem_dc, COLORREF(0x00FF_FFFF));
-
-                let mut text_wide: Vec<u16> = OsStr::new(&payload.text).encode_wide().collect();
-                let mut rect = RECT {
-                    left: 46,
-                    top: 0,
-                    right: PILL_WIDTH - 16,
-                    bottom: PILL_HEIGHT,
-                };
-                let _ = DrawTextW(
-                    mem_dc,
-                    &mut text_wide,
-                    &mut rect,
-                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-                );
-                // Flush batched GDI commands before reading the DIB section memory from the CPU.
-                let _ = GdiFlush();
-
-                // Composite white text coverage over the premultiplied pill BGRA buffer.
-                let total_bytes = (PILL_WIDTH as usize) * (PILL_HEIGHT as usize) * 4;
-                let text_slice = std::slice::from_raw_parts(text_bits, total_bytes);
-                for px in (0..total_bytes).step_by(4) {
-                    let cov_u8 = text_slice[px]
-                        .max(text_slice[px + 1])
-                        .max(text_slice[px + 2]);
-                    if cov_u8 == 0 {
-                        continue;
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: width,
+                    biHeight: -height, // top-down DIB
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits: *mut core::ffi::c_void = ptr::null_mut();
+            let bitmap =
+                unsafe { CreateDIBSection(Some(dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) };
+            match bitmap {
+                Ok(bitmap) if !bits.is_null() => Some(Self {
+                    dc,
+                    bitmap,
+                    previous: unsafe { SelectObject(dc, HGDIOBJ(bitmap.0)) },
+                    bits: bits.cast(),
+                    width,
+                    height,
+                }),
+                _ => {
+                    unsafe {
+                        let _ = DeleteDC(dc);
                     }
-                    let text_a = (f32::from(cov_u8) / 255.0) * alpha_scale;
-                    let inv = 1.0 - text_a;
-                    // Near-white (#F3F5FA) premultiplied over existing BGRA pixel.
-                    let dst_b = f32::from(pill_bgra[px]);
-                    let dst_g = f32::from(pill_bgra[px + 1]);
-                    let dst_r = f32::from(pill_bgra[px + 2]);
-                    let dst_a = f32::from(pill_bgra[px + 3]) / 255.0;
-
-                    pill_bgra[px] = (250.0 * text_a + dst_b * inv).round().clamp(0.0, 255.0) as u8;
-                    pill_bgra[px + 1] =
-                        (245.0 * text_a + dst_g * inv).round().clamp(0.0, 255.0) as u8;
-                    pill_bgra[px + 2] =
-                        (243.0 * text_a + dst_r * inv).round().clamp(0.0, 255.0) as u8;
-                    let out_a = (text_a + dst_a * inv).clamp(0.0, 1.0);
-                    pill_bgra[px + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+                    None
                 }
-
-                if let Some(prev) = old_font {
-                    SelectObject(mem_dc, prev);
-                }
-                if !hfont.is_invalid() {
-                    let _ = DeleteObject(HGDIOBJ(hfont.0));
-                }
-                SelectObject(mem_dc, old_bmp);
-                let _ = DeleteObject(HGDIOBJ(text_bmp.0));
             }
+        }
 
-            // 2. Copy final premultiplied BGRA pill into presentation DIB and call UpdateLayeredWindow.
-            if let Some((out_bmp, out_bits)) = create_top_down_dib(mem_dc, PILL_WIDTH, PILL_HEIGHT)
-            {
-                ptr::copy_nonoverlapping(pill_bgra.as_ptr(), out_bits, pill_bgra.len());
-                let old_bmp = SelectObject(mem_dc, HGDIOBJ(out_bmp.0));
+        fn pixels(&mut self) -> &mut [u8] {
+            let len = self.width as usize * self.height as usize * 4;
+            // SAFETY: the DIB section holds `len` bytes and lives as long as `self`. The flush ends
+            // any batched GDI access to it.
+            unsafe {
+                let _ = GdiFlush();
+                std::slice::from_raw_parts_mut(self.bits, len)
+            }
+        }
 
-                let dst_pt = POINT { x, y };
-                let size = SIZE {
-                    cx: PILL_WIDTH,
-                    cy: PILL_HEIGHT,
-                };
-                let src_pt = POINT { x: 0, y: 0 };
-                let blend = BLENDFUNCTION {
-                    BlendOp: AC_SRC_OVER as u8,
-                    BlendFlags: 0,
-                    SourceConstantAlpha: 255,
-                    AlphaFormat: AC_SRC_ALPHA as u8,
-                };
-
+        fn present(&self, hwnd: HWND, origin: POINT) {
+            let size = SIZE {
+                cx: self.width,
+                cy: self.height,
+            };
+            let source = POINT { x: 0, y: 0 };
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+            unsafe {
                 let _ = UpdateLayeredWindow(
                     hwnd,
                     None,
-                    Some(&dst_pt),
+                    Some(&origin),
                     Some(&size),
-                    Some(mem_dc),
-                    Some(&src_pt),
+                    Some(self.dc),
+                    Some(&source),
                     COLORREF(0),
                     Some(&blend),
                     ULW_ALPHA,
                 );
-
-                SelectObject(mem_dc, old_bmp);
-                let _ = DeleteObject(HGDIOBJ(out_bmp.0));
             }
+        }
+    }
 
-            let _ = DeleteDC(mem_dc);
+    impl Drop for Surface {
+        fn drop(&mut self) {
+            unsafe {
+                SelectObject(self.dc, self.previous);
+                let _ = DeleteObject(HGDIOBJ(self.bitmap.0));
+                let _ = DeleteDC(self.dc);
+            }
         }
     }
 
@@ -462,8 +398,8 @@ mod win_impl {
             }
             WM_TIMER => {
                 let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut PillWindowState;
-                if !ptr.is_null() {
-                    unsafe { (*ptr).handle_timer(hwnd, wparam.0) };
+                if !ptr.is_null() && wparam.0 == TIMER_ID_HOLD {
+                    unsafe { (*ptr).start_leaving(hwnd) };
                 }
                 LRESULT(0)
             }
@@ -478,7 +414,6 @@ mod win_impl {
                 if !ptr.is_null() {
                     unsafe {
                         let _ = KillTimer(Some(hwnd), TIMER_ID_HOLD);
-                        let _ = KillTimer(Some(hwnd), TIMER_ID_FADE);
                         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                         drop(Box::from_raw(ptr));
                     }
@@ -535,8 +470,18 @@ mod win_impl {
             corner: NotificationCorner,
             duration_ms: u32,
         ) {
-            let text = format_saved_toast_text(notification.duration_ms, notification.size_bytes);
-            self.show_text(text, PillAccent::Success, corner, duration_ms);
+            let (title, detail) = saved_clip_text(
+                &notification.app_name,
+                notification.duration_ms,
+                notification.size_bytes,
+            );
+            self.show(ToastPayload {
+                title,
+                detail,
+                accent: PillAccent::Success,
+                corner,
+                duration_ms,
+            });
         }
 
         /// Displays a warning or error pill (e.g. hotkey conflict or encoder fallback) without
@@ -549,26 +494,17 @@ mod win_impl {
             corner: NotificationCorner,
             duration_ms: u32,
         ) {
-            let text = format!("{title}: {message}");
-            self.show_text(text, accent, corner, duration_ms);
+            self.show(ToastPayload {
+                title: title.to_string(),
+                detail: message.to_string(),
+                accent,
+                corner,
+                duration_ms,
+            });
         }
 
-        fn show_text(
-            &self,
-            text: String,
-            accent: PillAccent,
-            corner: NotificationCorner,
-            duration_ms: u32,
-        ) {
-            {
-                let mut guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-                *guard = Some(ToastPayload {
-                    text,
-                    accent,
-                    corner,
-                    duration_ms,
-                });
-            }
+        fn show(&self, payload: ToastPayload) {
+            *self.pending.lock().unwrap_or_else(|e| e.into_inner()) = Some(payload);
             let hwnd = HWND(self.hwnd_raw as *mut core::ffi::c_void);
             unsafe {
                 let _ = PostMessageW(Some(hwnd), WM_APP_SHOW, WPARAM(0), LPARAM(0));
@@ -594,6 +530,10 @@ mod win_impl {
         pending: Arc<Mutex<Option<ToastPayload>>>,
         ready_tx: std_mpsc::SyncSender<Result<usize, RetraceError>>,
     ) {
+        // Without this, Windows enlarges the finished bitmap on scaled displays and blurs the text.
+        // Only this thread changes, so capture keeps its own view of the screen.
+        unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+
         let hmodule = match unsafe { GetModuleHandleW(None) } {
             Ok(m) => m,
             Err(err) => {
@@ -627,7 +567,6 @@ mod win_impl {
         let state = Box::new(PillWindowState {
             pending,
             active: None,
-            fade_start: None,
         });
 
         let ex_style =
@@ -641,8 +580,8 @@ mod win_impl {
                 WS_POPUP,
                 0,
                 0,
-                PILL_WIDTH,
-                PILL_HEIGHT,
+                1,
+                1,
                 None,
                 None,
                 Some(hinstance),
@@ -670,20 +609,97 @@ mod win_impl {
 
         let _ = ready_tx.send(Ok(hwnd.0 as usize));
 
-        let mut msg = MSG::default();
-        loop {
-            let rc = unsafe { GetMessageW(&mut msg, None, 0, 0) };
-            if rc.0 <= 0 {
-                break;
-            }
-            unsafe {
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
-        }
+        run_message_loop(hwnd);
 
         unsafe {
             let _ = UnregisterClassW(PCWSTR(class_name.as_ptr()), Some(hinstance));
+        }
+    }
+
+    /// Handles messages until the window is gone, and draws frames while a notification moves.
+    fn run_message_loop(hwnd: HWND) {
+        let mut msg = MSG::default();
+        loop {
+            // Null once the window is destroyed. Never held across a dispatched message, because
+            // the window procedure uses the same state.
+            let moving = {
+                let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut PillWindowState;
+                !ptr.is_null() && unsafe { (*ptr).is_moving() }
+            };
+            if !moving {
+                if unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 <= 0 {
+                    return;
+                }
+                unsafe {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                continue;
+            }
+
+            while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+                if msg.message == WM_QUIT {
+                    return;
+                }
+                unsafe {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut PillWindowState;
+            if !ptr.is_null() {
+                unsafe { (*ptr).step(hwnd) };
+            }
+            // One frame per screen refresh.
+            if unsafe { DwmFlush() }.is_err() {
+                thread::sleep(Duration::from_millis(8));
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+
+        use super::*;
+
+        fn wait_until(what: &str, done: impl Fn() -> bool) {
+            let start = Instant::now();
+            while !done() {
+                assert!(start.elapsed() < Duration::from_secs(10), "{what}");
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        #[test]
+        fn notification_appears_leaves_and_can_be_shown_again() {
+            let overlay = ToastPillOverlay::new().expect("notification window");
+            let hwnd_raw = overlay.hwnd_raw;
+            let visible =
+                || unsafe { IsWindowVisible(HWND(hwnd_raw as *mut core::ffi::c_void)) }.as_bool();
+            for _ in 0..2 {
+                let show = |title| {
+                    overlay.show_alert(
+                        title,
+                        "Detail",
+                        PillAccent::Warning,
+                        NotificationCorner::TopRight,
+                        500,
+                    );
+                };
+                show("First");
+                wait_until("appears", visible);
+                show("Second");
+                wait_until("leaves", || !visible());
+            }
+            overlay.show_alert(
+                "Quit",
+                "",
+                PillAccent::Error,
+                NotificationCorner::TopLeft,
+                500,
+            );
+            drop(overlay);
         }
     }
 }

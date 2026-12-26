@@ -150,7 +150,8 @@ mod win_impl {
         EMBEDDED_CHIME_WAV, ParsedWavPcm, parse_pcm16_wav, pcm16_to_le_bytes, scale_pcm16_volume,
     };
 
-    const PLAYBACK_TIMEOUT: Duration = Duration::from_millis(650);
+    /// Extra time beyond the length of the sound before playback is given up.
+    const PLAYBACK_GRACE: Duration = Duration::from_millis(500);
 
     struct ComMtaGuard {
         should_uninit: bool,
@@ -258,7 +259,7 @@ mod win_impl {
         );
         let mode = StreamMode::PollingShared {
             autoconvert: true,
-            buffer_duration_hns: 2_500_000, // 250 ms buffer (> 180 ms chime)
+            buffer_duration_hns: 2_500_000, // 250 ms
         };
         audio_client
             .initialize_client(&wavefmt, Direction::Render, mode, None)
@@ -271,7 +272,10 @@ mod win_impl {
         let frame_bytes = usize::from(wav.channels) * 2;
         let mut offset = 0usize;
         let mut started = false;
-        let deadline = Instant::now() + PLAYBACK_TIMEOUT;
+        let length = Duration::from_secs_f64(
+            (bytes.len() / frame_bytes) as f64 / f64::from(wav.sample_rate),
+        );
+        let deadline = Instant::now() + length + PLAYBACK_GRACE;
 
         while offset < bytes.len() && Instant::now() < deadline {
             let avail_frames = audio_client.get_available_space_in_frames().unwrap_or(0) as usize;

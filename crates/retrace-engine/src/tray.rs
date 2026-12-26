@@ -88,7 +88,7 @@ pub fn generate_status_icon_rgba(status: TrayStatus, size: u32) -> Vec<u8> {
     for y in 0..dim {
         for x in 0..dim {
             let (x, y) = (x as f32, y as f32);
-            let mark = brand::mark_coverage(x - inset, y - inset, side - inset * 2.0);
+            let mark = brand::mark_coverage(x - inset, y - inset, side - inset * 2.0, 1.0);
             let color = brand::blend(brand::channels(brand::PLATE_RGB), bars_rgb, mark.bars);
             let color = brand::blend(color, status.indicator_rgb(), mark.end);
             let alpha = brand::plate_coverage(x + 0.5, y + 0.5, side, side, side * 0.14);

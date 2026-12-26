@@ -1954,7 +1954,7 @@ fn render_notifications_section(
             .child(setting_switch_row(
                 "notif-chime",
                 "Play a sound",
-                "A short, soft tone.",
+                "Three quick notes.",
                 notif.chime_enabled,
                 cx.listener(|this, checked: &bool, _, cx| {
                     this.settings.draft.notifications.chime_enabled = *checked;

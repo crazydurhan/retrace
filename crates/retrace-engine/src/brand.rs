@@ -31,7 +31,8 @@ pub(crate) struct MarkCoverage {
 }
 
 /// Coverage of the pixel at `(x, y)` when the mark is drawn `size` pixels square at the origin.
-pub(crate) fn mark_coverage(x: f32, y: f32, size: f32) -> MarkCoverage {
+/// `drawn` is the share of the mark that is already written, `1.0` for all of it.
+pub(crate) fn mark_coverage(x: f32, y: f32, size: f32, drawn: f32) -> MarkCoverage {
     let mut bars = 0u32;
     let mut end = 0u32;
     for sy in 0..SAMPLES {
@@ -39,10 +40,11 @@ pub(crate) fn mark_coverage(x: f32, y: f32, size: f32) -> MarkCoverage {
             let offset = |s: usize| (s as f32 + 0.5) / SAMPLES as f32;
             let gx = (x + offset(sx)) * GRID / size;
             let gy = (y + offset(sy)) * GRID / size;
-            if is_end(gx, gy) {
-                end += 1;
-            } else if is_bar(gx, gy) {
-                bars += 1;
+            match beam_position(gx, gy) {
+                Some(at) if at > drawn * BEAM_LENGTH => {}
+                Some(at) if at >= END_START => end += 1,
+                Some(_) => bars += 1,
+                None => {}
             }
         }
     }
@@ -53,19 +55,27 @@ pub(crate) fn mark_coverage(x: f32, y: f32, size: f32) -> MarkCoverage {
     }
 }
 
-fn is_end(x: f32, y: f32) -> bool {
-    (28.0..39.0).contains(&x) && (46.5..55.5).contains(&y)
-}
+/// Grid units the beam covers during one return stroke. Shorter than the stroke itself, because the
+/// beam flies back faster than it writes.
+const FLYBACK: f32 = 18.0;
+/// Where along the beam's way the colored end starts: two full bars, two strokes, a short bar.
+const END_START: f32 = 2.0 * (52.0 + FLYBACK) + 22.0;
+const BEAM_LENGTH: f32 = END_START + 11.0;
 
-fn is_bar(x: f32, y: f32) -> bool {
-    let full_bar =
-        (6.0..58.0).contains(&x) && ((8.5..17.5).contains(&y) || (27.5..36.5).contains(&y));
-    let last_bar = (6.0..28.0).contains(&x) && (46.5..55.5).contains(&y);
-    let stroke = [17.5, 36.5].iter().any(|top| {
-        let t = (y - top) / 10.0;
-        (0.0..1.0).contains(&t) && (50.0 - 44.0 * t..58.0 - 44.0 * t).contains(&x)
-    });
-    full_bar || last_bar || stroke
+/// How far along its way the beam writes the point, or `None` if the mark does not cover it.
+fn beam_position(x: f32, y: f32) -> Option<f32> {
+    for (row, right) in [58.0, 58.0, 39.0].into_iter().enumerate() {
+        let start = row as f32 * (52.0 + FLYBACK);
+        let top = 8.5 + 19.0 * row as f32;
+        if (top..top + 9.0).contains(&y) && (6.0..right).contains(&x) {
+            return Some(start + x - 6.0);
+        }
+        let t = (y - top - 9.0) / 10.0;
+        if row < 2 && (0.0..1.0).contains(&t) && (50.0 - 44.0 * t..58.0 - 44.0 * t).contains(&x) {
+            return Some(start + 52.0 + t * FLYBACK);
+        }
+    }
+    None
 }
 
 /// Blends `over` onto `base` by `amount` (`0.0..=1.0`).
@@ -93,7 +103,7 @@ mod tests {
 
     #[test]
     fn mark_places_bars_end_and_gaps() {
-        let at = |x: f32, y: f32| mark_coverage(x, y, GRID);
+        let at = |x: f32, y: f32| mark_coverage(x, y, GRID, 1.0);
         assert_eq!(
             at(30.0, 12.0),
             MarkCoverage {
@@ -123,5 +133,20 @@ mod tests {
                 end: 0.0
             }
         );
+    }
+
+    #[test]
+    fn beam_writes_the_mark_from_the_first_bar_to_the_colored_end() {
+        let at = |x: f32, y: f32, drawn: f32| mark_coverage(x, y, GRID, drawn);
+        assert_eq!(at(7.0, 12.0, 0.0).bars, 0.0);
+        assert_eq!(at(7.0, 12.0, 0.1).bars, 1.0);
+        assert_eq!(
+            at(50.0, 32.0, 0.5).bars,
+            0.0,
+            "second bar is still being written"
+        );
+        assert_eq!(at(50.0, 32.0, 0.8).bars, 1.0);
+        assert_eq!(at(33.0, 50.0, 0.9).end, 0.0, "the end comes last");
+        assert_eq!(at(33.0, 50.0, 1.0).end, 1.0);
     }
 }

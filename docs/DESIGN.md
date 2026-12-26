@@ -48,7 +48,20 @@ Shared controls are in `crates/retrace-ui/src/views/widgets.rs`.
 - **Option group:** a recessed row in which the selected option is bone.
 - **Settings row:** label and description on the left, control on the right, separated by a line. No cards.
 
-The one animation is the flyback: when a clip is saved, a white line runs across the memory strip from the present to the start of the clip. It follows the system setting for reduced motion.
+The one animation is the flyback: a white line that runs from right to left. When a clip is saved, it crosses the memory strip from the present to the start of the clip. In the corner notification it uncovers the message and then writes the logo, which ends in the status color. Both follow the system setting for reduced motion.
+
+## Notification
+
+The corner notification has the logo in a dark cell, a title, and one line of detail, up to three for errors. It is drawn at the display's scale in `crates/retrace-engine/src/toast_art.rs`. This command plays it without Windows:
+
+```sh
+cargo run -p retrace-engine --example toast_preview -- 2 > toast.bgra
+ffplay -f rawvideo -pixel_format bgra -video_size 540x132 -framerate 60 toast.bgra
+```
+
+## Sound
+
+Three struck notes, G, D, and G: the melody goes back and returns to where it started. Quiet tape noise runs from the right to the left ear with the line on screen. `scripts/make-chime.py` makes the sound file.
 
 ## Writing
 

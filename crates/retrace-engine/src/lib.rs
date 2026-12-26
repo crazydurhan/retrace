@@ -8,6 +8,7 @@ pub mod filename;
 pub mod hotkey;
 pub mod orchestrator;
 pub mod pipeline_health;
+pub mod toast_art;
 pub mod toast_pill;
 pub mod tray;
 
@@ -25,9 +26,7 @@ pub use orchestrator::{
     EngineHandle, EngineHardwareProvider, EngineOrchestrator, EngineOrchestratorOptions,
     HardwareInventory, NullHardwareProvider, SavedReplayInfo,
 };
-pub use toast_pill::{
-    PillAccent, compute_pill_origin, format_saved_toast_text, render_pill_bgra_premultiplied,
-};
+pub use toast_pill::{PillAccent, compute_pill_origin};
 pub use tray::{TrayAction, TrayStatus, format_tray_tooltip, generate_status_icon_rgba};
 
 #[cfg(windows)]

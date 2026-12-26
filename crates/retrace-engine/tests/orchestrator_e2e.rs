@@ -19,9 +19,7 @@ use retrace_engine::orchestrator::{
     EngineHandle, EngineHardwareProvider, EngineOrchestrator, EngineOrchestratorOptions,
     HardwareInventory, NullHardwareProvider,
 };
-use retrace_engine::toast_pill::{
-    compute_pill_origin, format_saved_toast_text, render_pill_bgra_premultiplied,
-};
+use retrace_engine::toast_pill::compute_pill_origin;
 use retrace_engine::tray::{TrayStatus, generate_status_icon_rgba};
 use retrace_gallery::GalleryStore;
 use retrace_ipc::{
@@ -1182,10 +1180,7 @@ fn embedded_chime_wav_parses_cleanly_and_scales_volume() {
 }
 
 #[test]
-fn toast_pill_formatting_positioning_and_tray_status_icons() {
-    let text = format_saved_toast_text(60_000, 40_265_318);
-    assert_eq!(text, "Saved the last 60 s, 38.4 MB");
-
+fn toast_pill_positioning_and_tray_status_icons() {
     let work = (0, 0, 1920, 1080);
     assert_eq!(
         compute_pill_origin(work, 360, 48, 24, NotificationCorner::TopLeft),
@@ -1203,12 +1198,6 @@ fn toast_pill_formatting_positioning_and_tray_status_icons() {
         compute_pill_origin(work, 360, 48, 24, NotificationCorner::BottomRight),
         (1920 - 360 - 24, 1080 - 48 - 24)
     );
-
-    let pill = render_pill_bgra_premultiplied(360, 48, (34, 197, 94), 1.0);
-    assert_eq!(pill.len(), 360 * 48 * 4);
-    // Center pixel must be opaque/semi-opaque dark pill, corner pixel transparent.
-    assert_eq!(pill[3], 0);
-    assert!(pill[(24 * 360 + 180) * 4 + 3] > 180);
 
     let mut tel = EngineTelemetry::default();
     assert_eq!(TrayStatus::from_telemetry(&tel), TrayStatus::Stopped);
