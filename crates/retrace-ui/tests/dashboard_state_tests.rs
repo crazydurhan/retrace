@@ -45,6 +45,8 @@ fn sample_clip(id: i64, app_name: &str, duration_ms: u64, size_bytes: u64) -> Cl
         codec: "av1".to_string(),
         audio_track_names: vec!["Track 1".to_string()],
         thumbnail_path: None,
+        recorded: true,
+        kept: false,
     }
 }
 
@@ -327,6 +329,8 @@ fn status_detail_describes_filling_ready_and_stopped() {
     assert!(st.status_detail().contains("not reachable"));
     st.set_connection_status(ConnectionStatus::Connected);
     assert_eq!(st.status_detail(), "Start recording to save clips.");
+    st.config.general.record_in_games = true;
+    assert_eq!(st.status_detail(), "Recording starts when a game opens.");
 
     let mut tel = sample_rtx5060_telemetry(false, None);
     tel.buffered_secs = 12.0;

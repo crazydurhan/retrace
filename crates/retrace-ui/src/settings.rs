@@ -405,7 +405,7 @@ impl SettingsEditorState {
         let adv = self.is_advanced();
         match section {
             SettingsSection::General => {
-                vec!["start_with_windows", "auto_start_buffer", "start_minimized"]
+                vec!["start_with_windows", "record_when", "start_minimized"]
             }
             SettingsSection::Appearance => vec![
                 "theme_preset",
@@ -463,14 +463,14 @@ impl SettingsEditorState {
                 fields
             }
             SettingsSection::ReplayBuffer => {
-                let mut fields = vec!["duration_secs", "container", "output_dir"];
+                let mut fields = vec!["duration_secs", "container", "output_dir", "max_clips_gb"];
                 if adv {
                     fields.extend(["max_memory_mb", "filename_template"]);
                 }
                 fields
             }
             SettingsSection::Hotkeys => {
-                let mut fields = vec!["save_replay"];
+                let mut fields = vec!["save_replay", "save_last"];
                 if adv {
                     fields.extend(["toggle_buffer", "toggle_mic_mute", "use_raw_input_fallback"]);
                 }
@@ -729,6 +729,10 @@ impl SettingsEditorState {
 pub enum HotkeyCaptureSlot {
     /// Primary clip-save hotkey (`hotkeys.save_replay`).
     SaveReplay,
+    /// Optional hotkeys for a fixed length (`hotkeys.save_last`).
+    SaveLast30,
+    SaveLast60,
+    SaveLast300,
     /// Optional start/stop buffer toggle (`hotkeys.toggle_buffer`).
     ToggleBuffer,
     /// Optional microphone mute toggle (`hotkeys.toggle_mic_mute`).
@@ -736,6 +740,19 @@ pub enum HotkeyCaptureSlot {
 }
 
 impl HotkeyCaptureSlot {
+    /// Slots that save a fixed length, shortest first.
+    pub const SAVE_LAST: [Self; 3] = [Self::SaveLast30, Self::SaveLast60, Self::SaveLast300];
+
+    /// Seconds saved by a fixed-length slot.
+    pub const fn save_last_secs(self) -> Option<u32> {
+        match self {
+            Self::SaveLast30 => Some(30),
+            Self::SaveLast60 => Some(60),
+            Self::SaveLast300 => Some(300),
+            _ => None,
+        }
+    }
+
     /// Whether this hotkey slot may be cleared to `None`.
     #[inline]
     pub const fn is_optional(self) -> bool {
@@ -747,6 +764,9 @@ impl HotkeyCaptureSlot {
     pub const fn field_key(self) -> &'static str {
         match self {
             Self::SaveReplay => "hotkeys.save_replay",
+            Self::SaveLast30 => "hotkeys.save_last.30",
+            Self::SaveLast60 => "hotkeys.save_last.60",
+            Self::SaveLast300 => "hotkeys.save_last.300",
             Self::ToggleBuffer => "hotkeys.toggle_buffer",
             Self::ToggleMicMute => "hotkeys.toggle_mic_mute",
         }

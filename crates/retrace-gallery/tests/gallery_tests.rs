@@ -760,3 +760,80 @@ fn gallery_metadata_persists_identically_across_reopen() {
     let after = reopened.get_clip(before.id).unwrap().unwrap();
     assert_eq!(after, before);
 }
+
+#[cfg(feature = "ffmpeg")]
+#[test]
+fn limit_deletes_only_the_oldest_recorded_clips_that_are_not_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let clips = dir.path().join("clips");
+    std::fs::create_dir_all(&clips).unwrap();
+    let clip = |minute: u32, name: &str| {
+        let name = format!("2026-12-22_20-0{minute}-00_{name}.mp4");
+        ffmpeg_fixtures::write_small_fixture_mp4(&clips, &name)
+    };
+    let own_video = clip(0, "Holiday");
+    let trimmed = clip(1, "Trimmed");
+    let kept = clip(2, "Kept");
+    let recorded: Vec<_> = (3..7).map(|minute| clip(minute, "Game")).collect();
+
+    let mut store =
+        GalleryStore::open(&dir.path().join("gallery.db"), &dir.path().join("thumbs")).unwrap();
+    store.register_clip(&trimmed, "Game").unwrap();
+    let kept_id = store.register_recorded_clip(&kept, "Game").unwrap().id;
+    store.set_kept(kept_id, true).unwrap();
+    for path in &recorded {
+        assert!(store.register_recorded_clip(path, "Game").unwrap().recorded);
+    }
+    // Finds the video that the user put there, and must not forget the marks.
+    store.sync_directory(&clips).unwrap();
+    assert_eq!(store.count().unwrap(), 7);
+
+    let size = std::fs::metadata(&recorded[0]).unwrap().len();
+    let newest = recorded.last().unwrap();
+    assert_eq!(store.delete_oldest_recorded(size * 4, newest).unwrap(), 0);
+    assert_eq!(store.delete_oldest_recorded(size * 3, newest).unwrap(), 1);
+    assert!(!recorded[0].exists() && recorded[1].exists());
+
+    // A file that changed after recording belongs to the user.
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&recorded[1])
+        .and_then(|mut file| std::io::Write::write_all(&mut file, &[0; 8]))
+        .unwrap();
+    store.sync_directory(&clips).unwrap();
+
+    assert_eq!(store.delete_oldest_recorded(0, newest).unwrap(), 1);
+    assert!(recorded[1].exists() && !recorded[2].exists());
+    assert!(newest.exists(), "the clip that was just saved stays");
+    assert!(own_video.exists() && trimmed.exists() && kept.exists());
+    assert_eq!(store.count().unwrap(), 5);
+
+    store.set_kept(kept_id, false).unwrap();
+    assert_eq!(store.delete_oldest_recorded(size, newest).unwrap(), 1);
+    assert!(!kept.exists());
+}
+
+#[test]
+fn databases_from_older_versions_are_upgraded() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("gallery.db");
+    let thumbs = dir.path().join("thumbs");
+    drop(GalleryStore::open(&db, &thumbs).unwrap());
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch(
+            "ALTER TABLE clips DROP COLUMN recorded;
+             ALTER TABLE clips DROP COLUMN kept;
+             INSERT INTO clips (file_path, file_name, app_name, created_at_unix, mtime_secs,
+                 mtime_nanos, duration_ms, size_bytes, width, height, fps, codec, audio_track_names)
+             VALUES ('/old.mp4', 'old.mp4', 'Game', 1, 1, 0, 1, 1, 1, 1, 60, 'h264', '[]');",
+        )
+        .unwrap();
+
+    for _ in 0..2 {
+        let store = GalleryStore::open(&db, &thumbs).unwrap();
+        let clips = store.query(&GalleryFilter::default()).unwrap();
+        assert_eq!(clips.len(), 1);
+        assert!(!clips[0].recorded && !clips[0].kept);
+    }
+}

@@ -347,6 +347,14 @@ impl EngineState {
                 format!("hotkeys.toggle_mic_mute: {err}"),
             ));
         }
+        for entry in &new_cfg.hotkeys.save_last {
+            if let Err(err) = crate::hotkey::parse_hotkey_chord(&entry.hotkey) {
+                return Err((
+                    "INVALID_CONFIG".to_string(),
+                    format!("hotkeys.save_last.{}: {err}", entry.secs),
+                ));
+            }
+        }
 
         if let Err(err) = ConfigStore::save_atomic(&self.config_path, &new_cfg) {
             return Err(("CONFIG_SAVE_FAILED".to_string(), err.to_string()));
@@ -387,6 +395,29 @@ impl EngineState {
                     .notify_error("Clip not saved", &err.to_string());
                 Err(err)
             }
+        }
+    }
+
+    /// Deletes the oldest recorded clips when they take more space than the user allows.
+    async fn enforce_clip_limit(&self, newest: &Path) {
+        let limit_gb = {
+            let cfg = self.config.read().unwrap_or_else(|e| e.into_inner());
+            cfg.replay.max_clips_gb
+        };
+        let Some(limit_gb) = limit_gb else {
+            return;
+        };
+        let gallery = Arc::clone(&self.gallery);
+        let newest = newest.to_path_buf();
+        let result = tokio::task::spawn_blocking(move || {
+            let mut store = gallery.lock().unwrap_or_else(|e| e.into_inner());
+            store.delete_oldest_recorded(u64::from(limit_gb) * 1024 * 1024 * 1024, &newest)
+        })
+        .await;
+        match result {
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => tracing::warn!(error = %err, "could not delete old clips"),
+            Err(err) => tracing::warn!(error = %err, "deleting old clips failed"),
         }
     }
 
@@ -461,7 +492,7 @@ impl EngineState {
                     let mut store = gallery.lock().unwrap_or_else(|e| e.into_inner());
                     // The clip is already safe on disk. The next gallery sync picks it up, so an
                     // indexing problem must not be reported as a failed save.
-                    if let Err(err) = store.register_clip(&meta.path, &app_name) {
+                    if let Err(err) = store.register_recorded_clip(&meta.path, &app_name) {
                         tracing::warn!(
                             path = %meta.path.display(),
                             error = %err,
@@ -490,6 +521,7 @@ impl EngineState {
             size_bytes: saved_meta.size_bytes,
         };
         self.notifier.notify_clip_saved(&notification);
+        self.enforce_clip_limit(&saved_meta.path).await;
 
         let _ = self.event_tx.send(EngineEvent::ClipSaved {
             path: saved_meta.path.clone(),

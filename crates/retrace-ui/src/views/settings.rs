@@ -420,6 +420,31 @@ fn render_appearance_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> 
 fn render_general_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoElement {
     let cfg = &app.settings.draft.general;
 
+    let record_options = [
+        ("Always", true, false),
+        ("While a game runs", true, true),
+        ("Only when I start it", false, false),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(idx, (label, auto_start, in_games))| {
+        let selected =
+            cfg.record_in_games == in_games && (in_games || cfg.auto_start_buffer == auto_start);
+        option(
+            ("gen-record-when", idx),
+            label,
+            selected,
+            cx.listener(move |this, _, _, cx| {
+                let general = &mut this.settings.draft.general;
+                general.record_in_games = in_games;
+                general.auto_start_buffer = auto_start;
+                this.settings.refresh_validation();
+                cx.notify();
+            }),
+        )
+    })
+    .collect::<Vec<_>>();
+
     let card = section("Startup")
         .child(setting_switch_row(
             "gen-start-with-windows",
@@ -432,16 +457,14 @@ fn render_general_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> imp
                 cx.notify();
             }),
         ))
-        .child(setting_switch_row(
-            "gen-auto-start-buffer",
-            "Start recording when the engine starts",
-            "Recording to memory begins right away, on the desktop and in games.",
-            cfg.auto_start_buffer,
-            cx.listener(|this, checked: &bool, _, cx| {
-                this.settings.draft.general.auto_start_buffer = *checked;
-                this.settings.refresh_validation();
-                cx.notify();
-            }),
+        .child(field_row(
+            "Record",
+            Some(
+                "With games, recording to memory starts when a game opens and ends a minute after \
+                 it closes.",
+            ),
+            None,
+            option_group(record_options),
         ))
         .child(setting_switch_row(
             "gen-start-minimized",
@@ -1599,6 +1622,29 @@ fn render_replay_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl
         })
         .collect::<Vec<_>>();
 
+    let space_chips = [None, Some(10), Some(25), Some(50), Some(100), Some(250)]
+        .into_iter()
+        // A value written into the config file by hand.
+        .chain(
+            replay
+                .max_clips_gb
+                .filter(|gb| ![10, 25, 50, 100, 250].contains(gb))
+                .map(Some),
+        )
+        .map(|limit: Option<u32>| {
+            option(
+                ("rep-space-chip", limit.unwrap_or(0) as usize),
+                limit.map_or("No limit".to_string(), |gb| format!("{gb} GB")),
+                replay.max_clips_gb == limit,
+                cx.listener(move |this, _, _, cx| {
+                    this.settings.draft.replay.max_clips_gb = limit;
+                    this.settings.refresh_validation();
+                    cx.notify();
+                }),
+            )
+        })
+        .collect::<Vec<_>>();
+
     let container_chips = [
         (ContainerFormat::Fmp4, "MP4, crash-safe"),
         (ContainerFormat::Mkv, "MKV"),
@@ -1648,6 +1694,16 @@ fn render_replay_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl
                 &app.settings_output_dir_input,
                 app.settings.field_error("replay.output_dir"),
                 460.0,
+            ))
+            .child(field_row(
+                "Space for clips",
+                Some(
+                    "Over the limit, saving a clip deletes the oldest ones for good, not to the \
+                     Recycle Bin. Clips you keep, trimmed copies, and clips from older versions \
+                     stay.",
+                ),
+                app.settings.field_error("replay.max_clips_gb"),
+                option_group(space_chips),
             )),
     );
 
@@ -1858,6 +1914,31 @@ fn render_hotkeys_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> imp
             option_group(recommended_chips),
         ));
 
+    let replay_secs = app.settings.draft.replay.duration_secs;
+    let mut save_last = section("Save a fixed length");
+    for (slot, label) in
+        HotkeyCaptureSlot::SAVE_LAST
+            .into_iter()
+            .zip(["Last 30 s", "Last minute", "Last 5 min"])
+    {
+        let description = if slot.save_last_secs().is_some_and(|secs| secs > replay_secs) {
+            "Longer than your replay length, so it saves the whole replay."
+        } else {
+            "Optional. Backspace removes it."
+        };
+        let current = slot
+            .save_last_secs()
+            .and_then(|secs| hk.save_last_hotkey(secs));
+        save_last = save_last.child(hotkey_recorder_row(
+            app,
+            slot,
+            label,
+            description,
+            current,
+            cx,
+        ));
+    }
+
     if let Some(conflict) = app.state.hotkey_conflict_banner() {
         card = card.child(notice(
             "hotkey-section-conflict",
@@ -1870,7 +1951,8 @@ fn render_hotkeys_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> imp
         .flex()
         .flex_col()
         .gap(px(theme::space_lg()))
-        .child(card);
+        .child(card)
+        .child(save_last);
 
     if adv {
         out = out.child(

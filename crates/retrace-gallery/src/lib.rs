@@ -49,6 +49,11 @@ pub struct ClipRecord {
     pub audio_track_names: Vec<String>,
     /// Path to the cached JPEG thumbnail, if one was extracted.
     pub thumbnail_path: Option<PathBuf>,
+    /// Whether the recorder wrote this file. `false` for trimmed copies, other videos in the
+    /// folder, and clips saved by older versions. Only recorded clips are ever deleted automatically.
+    pub recorded: bool,
+    /// Whether the user protected this clip from automatic deletion.
+    pub kept: bool,
 }
 
 /// Persistent SQLite-backed clip gallery index and thumbnail cache manager.
@@ -121,6 +126,63 @@ impl GalleryStore {
         }
 
         Ok(params.into_clip_record(id))
+    }
+
+    /// Registers a clip that the recorder just wrote. Unlike clips added with
+    /// [`Self::register_clip`], it counts toward the limit of [`Self::delete_oldest_recorded`].
+    pub fn register_recorded_clip(
+        &mut self,
+        path: &Path,
+        app_name: &str,
+    ) -> Result<ClipRecord, RetraceError> {
+        let record = self.register_clip(path, app_name)?;
+        db::mark_recorded(&self.conn, record.id)?;
+        Ok(ClipRecord {
+            recorded: true,
+            ..record
+        })
+    }
+
+    /// Protects a clip from [`Self::delete_oldest_recorded`], or stops protecting it.
+    pub fn set_kept(&self, id: i64, kept: bool) -> Result<(), RetraceError> {
+        db::set_kept(&self.conn, id, kept)
+    }
+
+    /// Permanently deletes the oldest recorded clips until the rest fit in `max_bytes`, and
+    /// returns how many. Kept clips and files that the recorder did not write are neither counted
+    /// nor deleted, and `newest` always stays.
+    ///
+    /// Stops at the first file that cannot be deleted, so that one stuck file does not cost the
+    /// user every newer clip.
+    pub fn delete_oldest_recorded(
+        &mut self,
+        max_bytes: u64,
+        newest: &Path,
+    ) -> Result<usize, RetraceError> {
+        let newest = scanner::canonicalize_clean(newest);
+        // Files on a disconnected drive take no space here, and a file with another size has been
+        // replaced since it was indexed.
+        let clips: Vec<_> = db::oldest_recorded(&self.conn)?
+            .into_iter()
+            .filter(|(_, path, size)| {
+                std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() == *size)
+            })
+            .collect();
+        let mut total: u64 = clips.iter().map(|(_, _, size)| size).sum();
+        let mut deleted = 0;
+        for (id, path, size) in clips {
+            if total <= max_bytes {
+                break;
+            }
+            if path == newest {
+                continue;
+            }
+            self.delete_clip(id, true)?;
+            tracing::info!(path = %path.display(), "deleted an old clip to stay within the limit");
+            total -= size;
+            deleted += 1;
+        }
+        Ok(deleted)
     }
 
     /// Queries indexed clips matching `filter`, ordered newest-first (`created_at_unix DESC, id DESC`).

@@ -5,6 +5,7 @@ pub mod autostart;
 mod brand;
 pub mod chime;
 pub mod filename;
+pub mod game_watch;
 pub mod hotkey;
 pub mod orchestrator;
 pub mod pipeline_health;

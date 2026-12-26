@@ -636,6 +636,24 @@ fn render_actions(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoEl
                     text_key("reveal-clip-btn", "Show in folder")
                         .disabled(!has_clip)
                         .on_click(cx.listener(|this, _, _, cx| this.reveal_selected_clip(cx))),
+                )
+                .children(
+                    // Only meaningful for clips that could be deleted automatically.
+                    selected
+                        .filter(|clip| {
+                            clip.kept
+                                || (clip.recorded && app.state.config.replay.max_clips_gb.is_some())
+                        })
+                        .map(|clip| {
+                            let label = if clip.kept {
+                                "Stop keeping"
+                            } else {
+                                "Always keep"
+                            };
+                            text_key("keep-clip-btn", label).on_click(
+                                cx.listener(|this, _, _, cx| this.toggle_keep_selected_clip(cx)),
+                            )
+                        }),
                 ),
         )
         .child(delete)

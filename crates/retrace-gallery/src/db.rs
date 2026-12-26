@@ -12,7 +12,7 @@ use crate::ClipRecord;
 /// Canonical column projection shared across all `SELECT` queries returning [`ClipRecord`].
 pub(crate) const CLIP_SELECT_COLUMNS: &str = "id, file_path, file_name, app_name, \
     created_at_unix, duration_ms, size_bytes, width, height, fps, codec, \
-    audio_track_names, thumbnail_path";
+    audio_track_names, thumbnail_path, recorded, kept";
 
 /// Busy timeout applied to SQLite connections so concurrent `retrace-engine` writes and
 /// `retrace-ui` reads wait briefly instead of failing immediately with `SQLITE_BUSY`.
@@ -65,6 +65,8 @@ impl UpsertClipParams {
             codec: self.codec,
             audio_track_names: self.audio_track_names,
             thumbnail_path: self.thumbnail_path.map(PathBuf::from),
+            recorded: false,
+            kept: false,
         }
     }
 }
@@ -132,7 +134,9 @@ pub(crate) fn init_schema(conn: &Connection) -> Result<(), RetraceError> {
             fps REAL NOT NULL,
             codec TEXT NOT NULL,
             audio_track_names TEXT NOT NULL,
-            thumbnail_path TEXT
+            thumbnail_path TEXT,
+            recorded INTEGER NOT NULL DEFAULT 0,
+            kept INTEGER NOT NULL DEFAULT 0
         );
 
         CREATE INDEX IF NOT EXISTS idx_clips_created_at
@@ -141,7 +145,71 @@ pub(crate) fn init_schema(conn: &Connection) -> Result<(), RetraceError> {
         CREATE INDEX IF NOT EXISTS idx_clips_app_name
             ON clips (app_name COLLATE NOCASE);",
     )
-    .map_err(|err| sqlite_err("failed to initialize gallery schema", err))
+    .map_err(|err| sqlite_err("failed to initialize gallery schema", err))?;
+
+    // Databases from older versions lack these.
+    for column in ["recorded", "kept"] {
+        if has_column(conn, column)? {
+            continue;
+        }
+        let added = conn.execute_batch(&format!(
+            "ALTER TABLE clips ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0"
+        ));
+        // The engine and the window can both get here at once. Only one of them adds it.
+        if let Err(err) = added
+            && !has_column(conn, column)?
+        {
+            return Err(sqlite_err("failed to upgrade gallery schema", err));
+        }
+    }
+    Ok(())
+}
+
+fn has_column(conn: &Connection, column: &str) -> Result<bool, RetraceError> {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('clips') WHERE name = ?1)",
+        params![column],
+        |row| row.get(0),
+    )
+    .map_err(|err| sqlite_err("failed to read gallery schema", err))
+}
+
+/// Marks a clip as written by the recorder, which allows [`oldest_recorded`] to offer it.
+pub(crate) fn mark_recorded(conn: &Connection, id: i64) -> Result<(), RetraceError> {
+    conn.execute("UPDATE clips SET recorded = 1 WHERE id = ?1", params![id])
+        .map_err(|err| sqlite_err("failed to mark clip as recorded", err))?;
+    Ok(())
+}
+
+/// Protects a clip from automatic deletion, or stops protecting it.
+pub(crate) fn set_kept(conn: &Connection, id: i64, kept: bool) -> Result<(), RetraceError> {
+    conn.execute(
+        "UPDATE clips SET kept = ?1 WHERE id = ?2",
+        params![kept, id],
+    )
+    .map_err(|err| sqlite_err("failed to update kept clip", err))?;
+    Ok(())
+}
+
+/// Returns `(id, file_path, size_bytes)` of recorded clips that are not kept, oldest first.
+pub(crate) fn oldest_recorded(conn: &Connection) -> Result<Vec<(i64, PathBuf, u64)>, RetraceError> {
+    let context = "failed to list recorded clips";
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, file_path, size_bytes FROM clips
+             WHERE recorded = 1 AND kept = 0
+             ORDER BY created_at_unix ASC, id ASC",
+        )
+        .map_err(|err| sqlite_err(context, err))?;
+    let rows = stmt
+        .query_map([], |row| {
+            let path: String = row.get(1)?;
+            let size: i64 = row.get(2)?;
+            Ok((row.get(0)?, PathBuf::from(path), size.max(0) as u64))
+        })
+        .map_err(|err| sqlite_err(context, err))?;
+    rows.collect::<Result<_, _>>()
+        .map_err(|err| sqlite_err(context, err))
 }
 
 /// Queries the currently active SQLite `journal_mode`.
@@ -179,7 +247,10 @@ pub(crate) fn upsert_clip(conn: &Connection, p: &UpsertClipParams) -> Result<i64
             fps = excluded.fps,
             codec = excluded.codec,
             audio_track_names = excluded.audio_track_names,
-            thumbnail_path = excluded.thumbnail_path
+            thumbnail_path = excluded.thumbnail_path,
+            -- A file that changed since it was recorded is now the user's own.
+            recorded = recorded AND size_bytes = excluded.size_bytes
+                AND mtime_secs = excluded.mtime_secs AND mtime_nanos = excluded.mtime_nanos
         RETURNING id",
         params![
             p.file_path,
@@ -400,5 +471,7 @@ pub(crate) fn row_to_clip_record(row: &Row<'_>) -> rusqlite::Result<ClipRecord> 
         codec,
         audio_track_names,
         thumbnail_path: thumbnail_path.map(PathBuf::from),
+        recorded: row.get(13)?,
+        kept: row.get(14)?,
     })
 }

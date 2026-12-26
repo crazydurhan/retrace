@@ -10,6 +10,12 @@ use crate::schema::{AudioSourceConfig, CURRENT_CONFIG_VERSION, RetraceConfig};
 pub const DURATION_SECS_RANGE: RangeInclusive<u32> = 15..=600;
 /// Permitted replay ring buffer RAM ceiling in MiB.
 pub const MAX_MEMORY_MB_RANGE: RangeInclusive<u32> = 128..=8192;
+/// Permitted length of a [`crate::SaveLastHotkey`] in seconds.
+pub const SAVE_LAST_SECS_RANGE: RangeInclusive<u32> = 5..=600;
+/// Maximum number of [`crate::SaveLastHotkey`] entries.
+pub const MAX_SAVE_LAST_HOTKEYS: usize = 8;
+/// Permitted space for recorded clips in GiB.
+pub const MAX_CLIPS_GB_RANGE: RangeInclusive<u32> = 1..=100_000;
 /// Permitted capture frame rate range in FPS.
 pub const FPS_RANGE: RangeInclusive<u32> = 15..=240;
 /// Permitted IDR keyframe interval in seconds.
@@ -412,6 +418,19 @@ fn validate_replay(cfg: &RetraceConfig, errors: &mut Vec<ConfigValidationError>)
         ));
     }
 
+    if let Some(gb) = cfg.replay.max_clips_gb
+        && !MAX_CLIPS_GB_RANGE.contains(&gb)
+    {
+        errors.push(ConfigValidationError::new(
+            "replay.max_clips_gb",
+            format!(
+                "max_clips_gb {gb} must be within {}..={}",
+                MAX_CLIPS_GB_RANGE.start(),
+                MAX_CLIPS_GB_RANGE.end()
+            ),
+        ));
+    }
+
     let output_dir_str = cfg.replay.output_dir.to_string_lossy();
     if cfg.replay.output_dir.as_os_str().is_empty()
         || output_dir_str.trim().is_empty()
@@ -477,6 +496,7 @@ fn validate_hotkeys(cfg: &RetraceConfig, errors: &mut Vec<ConfigValidationError>
         }
     }
 
+    let mut mute_norm = None;
     if let Some(ref mute) = cfg.hotkeys.toggle_mic_mute {
         match parse_and_canonicalize_hotkey(mute) {
             Ok(norm) => {
@@ -487,11 +507,54 @@ fn validate_hotkeys(cfg: &RetraceConfig, errors: &mut Vec<ConfigValidationError>
                         "hotkeys.toggle_mic_mute",
                         "toggle_mic_mute hotkey conflicts with another bound hotkey",
                     ));
+                } else {
+                    mute_norm = Some(norm);
                 }
             }
             Err(msg) => {
                 errors.push(ConfigValidationError::new("hotkeys.toggle_mic_mute", msg));
             }
+        }
+    }
+
+    if cfg.hotkeys.save_last.len() > MAX_SAVE_LAST_HOTKEYS {
+        errors.push(ConfigValidationError::new(
+            "hotkeys.save_last",
+            format!("at most {MAX_SAVE_LAST_HOTKEYS} save_last hotkeys are supported"),
+        ));
+    }
+    let mut taken: Vec<String> = [save_norm, toggle_buf_norm, mute_norm]
+        .into_iter()
+        .flatten()
+        .collect();
+    let mut lengths = Vec::new();
+    for entry in &cfg.hotkeys.save_last {
+        let field = format!("hotkeys.save_last.{}", entry.secs);
+        if !SAVE_LAST_SECS_RANGE.contains(&entry.secs) {
+            errors.push(ConfigValidationError::new(
+                field.as_str(),
+                format!(
+                    "{} seconds must be within {}..={}",
+                    entry.secs,
+                    SAVE_LAST_SECS_RANGE.start(),
+                    SAVE_LAST_SECS_RANGE.end()
+                ),
+            ));
+        }
+        if lengths.contains(&entry.secs) {
+            errors.push(ConfigValidationError::new(
+                field.as_str(),
+                format!("{} seconds has more than one hotkey", entry.secs),
+            ));
+        }
+        lengths.push(entry.secs);
+        match parse_and_canonicalize_hotkey(&entry.hotkey) {
+            Ok(norm) if taken.contains(&norm) => errors.push(ConfigValidationError::new(
+                field,
+                format!("{} is already used by another hotkey", entry.hotkey.trim()),
+            )),
+            Ok(norm) => taken.push(norm),
+            Err(msg) => errors.push(ConfigValidationError::new(field, msg)),
         }
     }
 }

@@ -112,7 +112,7 @@ async fn main() {
 #[cfg(not(windows))]
 mod unix_main {
     use std::sync::Arc;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use retrace_core::{RetraceError, TracingNotifier};
     use retrace_engine::{EngineOrchestrator, EngineOrchestratorOptions, NullHardwareProvider};
@@ -174,7 +174,7 @@ mod win_main {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, RwLock};
     use std::thread::{self, JoinHandle};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use retrace_audio_win::{
         WasapiCaptureManager, enumerate_audio_devices, supports_process_loopback,
@@ -196,6 +196,7 @@ mod win_main {
     use retrace_engine::autostart;
     use retrace_engine::chime::ChimePlayer;
     use retrace_engine::filename::is_retrace_process;
+    use retrace_engine::game_watch::{self, GameFinder, GameWatch, WatchAction};
     use retrace_engine::hotkey::{GlobalHotkeyService, HotkeyAction, HotkeyEvent};
     use retrace_engine::orchestrator::{
         EngineHandle, EngineHardwareProvider, EngineOrchestrator, EngineOrchestratorOptions,
@@ -685,7 +686,8 @@ mod win_main {
                 current_cfg.toggle_buffer.as_deref(),
                 current_cfg.toggle_mic_mute.as_deref(),
             ];
-            for bound in own_bindings.into_iter().flatten() {
+            let save_last = current_cfg.save_last.iter().map(|e| e.hotkey.as_str());
+            for bound in own_bindings.into_iter().flatten().chain(save_last) {
                 if let Ok(existing) = retrace_engine::hotkey::parse_hotkey_chord(bound)
                     && existing.modifiers == candidate.modifiers
                     && existing.vk_code == candidate.vk_code
@@ -1321,6 +1323,52 @@ mod win_main {
         None
     }
 
+    /// Starts and stops recording with games while the user wants that.
+    async fn record_in_games(handle: EngineHandle) {
+        let mut shutdown = handle.subscribe_shutdown();
+        let mut ticks = tokio::time::interval(game_watch::POLL_INTERVAL);
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut watch = GameWatch::default();
+        let mut finder = Some(GameFinder::default());
+        loop {
+            tokio::select! {
+                _ = shutdown.changed() => return,
+                _ = ticks.tick() => {}
+            }
+            if !handle.get_config().general.record_in_games {
+                watch = GameWatch::default();
+                continue;
+            }
+            let mut looking = finder.take().unwrap_or_default();
+            let Ok((looked, running)) = tokio::task::spawn_blocking(move || {
+                let running = looking.running_game();
+                (looking, running)
+            })
+            .await
+            else {
+                continue;
+            };
+            finder = Some(looked);
+            // Checked after the lookup, so a manual start or stop in the meantime counts.
+            let recording = handle.get_status().state != ReplayState::Stopped;
+            let result = match watch.update(Instant::now(), running, recording) {
+                Some(WatchAction::Start) => {
+                    tracing::info!("a game started, recording");
+                    handle.start_buffer_async().await
+                }
+                Some(WatchAction::Stop) => {
+                    tracing::info!("no game is running, recording stopped");
+                    handle.stop_buffer_async().await
+                }
+                None => Ok(()),
+            };
+            if let Err(err) = result {
+                tracing::warn!(error = %err, "could not follow the game");
+                handle.notify_error("Could not start recording", &err.to_string());
+            }
+        }
+    }
+
     pub async fn run() -> Result<(), RetraceError> {
         let Some(singleton_guard) = SingleInstanceMutex::try_acquire()? else {
             tracing::info!("retrace-engine is already running; exiting cleanly");
@@ -1335,7 +1383,7 @@ mod win_main {
         // The installer and Task Manager change this setting too, so show what Windows will do.
         config.general.start_with_windows = autostart::is_enabled();
         let open_window = !config.general.start_minimized;
-        let auto_start = config.general.auto_start_buffer;
+        let auto_start = config.general.auto_start_buffer && !config.general.record_in_games;
         let save_hotkey = config.hotkeys.save_replay.clone();
         let hotkey_cfg = config.hotkeys.clone();
 
@@ -1420,10 +1468,16 @@ mod win_main {
                                     break;
                                 };
                                 match evt {
-                                    HotkeyEvent::Triggered(HotkeyAction::SaveReplay) => {
+                                    HotkeyEvent::Triggered(
+                                        action @ (HotkeyAction::SaveReplay | HotkeyAction::SaveLast(_)),
+                                    ) => {
+                                        let secs = match action {
+                                            HotkeyAction::SaveLast(secs) => Some(secs),
+                                            _ => None,
+                                        };
                                         let save_h = hk_handle.clone();
                                         tokio::spawn(async move {
-                                            if let Err(err) = save_h.trigger_save_replay(None).await {
+                                            if let Err(err) = save_h.trigger_save_replay(secs).await {
                                                 tracing::warn!(error = %err, "hotkey SaveReplay failed");
                                             }
                                         });
@@ -1651,6 +1705,8 @@ mod win_main {
         if auto_start && let Err(err) = handle.start_buffer_async().await {
             tracing::error!(error = %err, "failed to auto-start replay buffer");
         }
+
+        background_tasks.push(tokio::spawn(record_in_games(handle.clone())));
 
         tracing::info!(endpoint = %endpoint, "retrace-engine listening");
         let run_result = orchestrator.run().await;

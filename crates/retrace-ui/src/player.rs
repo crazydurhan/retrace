@@ -1652,6 +1652,12 @@ pub fn delete_clip_from_store(data_dir: &Path, clip_id: i64) -> Result<(), Retra
     store.delete_clip_with(clip_id, move_to_trash)
 }
 
+/// Protects a clip from automatic deletion, or stops protecting it.
+pub fn set_clip_kept(data_dir: &Path, clip_id: i64, kept: bool) -> Result<(), RetraceError> {
+    let store = GalleryStore::open(&data_dir.join("gallery.db"), &data_dir.join("thumbs"))?;
+    store.set_kept(clip_id, kept)
+}
+
 /// Moves a clip to the Recycle Bin. Windows asks first when the drive has none and the file would
 /// be deleted for good. Other systems delete the file directly.
 fn move_to_trash(path: &Path) -> Result<(), RetraceError> {

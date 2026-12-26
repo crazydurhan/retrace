@@ -771,3 +771,52 @@ fn settings_removed_in_later_versions_do_not_break_old_files() {
     assert_eq!(cfg.video.fps, 120);
     assert!(!cfg.notifications.chime_enabled);
 }
+
+#[test]
+fn save_last_hotkeys_roundtrip_and_reject_duplicates() {
+    let mut cfg = RetraceConfig::default();
+    cfg.hotkeys
+        .set_save_last_hotkey(300, Some("Ctrl+Alt+3".to_string()));
+    cfg.hotkeys
+        .set_save_last_hotkey(30, Some("Ctrl+Alt+9".to_string()));
+    cfg.hotkeys
+        .set_save_last_hotkey(30, Some("Ctrl+Alt+1".to_string()));
+    let lengths: Vec<_> = cfg.hotkeys.save_last.iter().map(|e| e.secs).collect();
+    assert_eq!(lengths, [30, 300]);
+    assert_eq!(cfg.hotkeys.save_last_hotkey(30), Some("Ctrl+Alt+1"));
+    assert!(validate_config(&cfg).is_ok());
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    ConfigStore::save_atomic(&path, &cfg).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(toml::from_str::<RetraceConfig>(&text).unwrap(), cfg);
+
+    // The same keys as the main hotkey, and as another length.
+    for (secs, hotkey) in [(300, "Alt+Ctrl+R"), (300, "Alt+Ctrl+1")] {
+        let mut bad = cfg.clone();
+        bad.hotkeys
+            .set_save_last_hotkey(secs, Some(hotkey.to_string()));
+        let errs = validate_config(&bad).unwrap_err();
+        assert_eq!(errs.len(), 1, "{errs:?}");
+        assert_eq!(errs[0].field, "hotkeys.save_last.300");
+    }
+    let mut bad = cfg.clone();
+    bad.hotkeys
+        .set_save_last_hotkey(4, Some("Ctrl+Alt+4".to_string()));
+    assert!(validate_config(&bad).is_err());
+
+    cfg.hotkeys.set_save_last_hotkey(30, None);
+    assert_eq!(cfg.hotkeys.save_last_hotkey(30), None);
+}
+
+#[test]
+fn clip_space_limit_must_not_be_zero() {
+    let mut cfg = RetraceConfig::default();
+    assert_eq!(cfg.replay.max_clips_gb, None);
+    cfg.replay.max_clips_gb = Some(50);
+    assert!(validate_config(&cfg).is_ok());
+    cfg.replay.max_clips_gb = Some(0);
+    let errs = validate_config(&cfg).unwrap_err();
+    assert_eq!(errs[0].field, "replay.max_clips_gb");
+}

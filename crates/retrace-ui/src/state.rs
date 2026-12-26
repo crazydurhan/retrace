@@ -328,7 +328,13 @@ impl UiAppState {
             return detail.to_string();
         }
         if !self.is_buffering() {
-            return "Start recording to save clips.".to_string();
+            return if self.config.general.record_in_games
+                && self.telemetry.state == ReplayState::Stopped
+            {
+                "Recording starts when a game opens.".to_string()
+            } else {
+                "Start recording to save clips.".to_string()
+            };
         }
         let target = self.telemetry.target_secs;
         let held = self.buffered_secs();
@@ -572,9 +578,10 @@ pub const fn short_backend_label(backend: EncoderBackendKind) -> &'static str {
 /// Formats a clip card's duration and size subtitle (e.g. `"01:00, 42 MB"`).
 pub fn format_clip_subtitle(clip: &ClipRecord) -> String {
     format!(
-        "{}, {}",
+        "{}, {}{}",
         format_duration_ms(clip.duration_ms),
-        format_bytes(clip.size_bytes)
+        format_bytes(clip.size_bytes),
+        if clip.kept { ", kept" } else { "" }
     )
 }
 

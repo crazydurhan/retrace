@@ -21,7 +21,7 @@ use retrace_ui::ipc_client::{IpcBridge, IpcIncoming};
 use retrace_ui::player::{
     ClipPlayerController, ClipsFilterState, PlayerSnapshot, PlayerStatus, TrimRangeState,
     copy_file_to_clipboard, decoded_frame_to_render_image, delete_clip_from_store,
-    load_gallery_snapshot, reveal_in_file_manager, trim_and_register_clip,
+    load_gallery_snapshot, reveal_in_file_manager, set_clip_kept, trim_and_register_clip,
 };
 use retrace_ui::settings::{
     HardwareInventory, HotkeyAvailabilityState, HotkeyCaptureOutcome, HotkeyCaptureSlot,
@@ -896,6 +896,26 @@ impl RetraceApp {
         }
     }
 
+    /// Protects the selected clip from automatic deletion, or stops protecting it.
+    pub(crate) fn toggle_keep_selected_clip(&mut self, cx: &mut Context<Self>) {
+        let Some(clip) = &mut self.selected_clip else {
+            return;
+        };
+        match set_clip_kept(&self.data_dir, clip.id, !clip.kept) {
+            Ok(()) => {
+                clip.kept = !clip.kept;
+                let (id, kept) = (clip.id, clip.kept);
+                for listed in self.clips_list.iter_mut().filter(|c| c.id == id) {
+                    listed.kept = kept;
+                }
+            }
+            Err(err) => {
+                self.clips_status_banner = Some((true, format!("Could not keep the clip: {err}")));
+            }
+        }
+        cx.notify();
+    }
+
     pub(crate) fn confirm_delete_selected_clip(&mut self, cx: &mut Context<Self>) {
         let Some(clip) = self.selected_clip.clone() else {
             return;
@@ -1091,6 +1111,16 @@ impl RetraceApp {
             HotkeyCaptureSlot::SaveReplay => {
                 if let Some(c) = chord.clone() {
                     self.settings.draft.hotkeys.save_replay = c;
+                }
+            }
+            HotkeyCaptureSlot::SaveLast30
+            | HotkeyCaptureSlot::SaveLast60
+            | HotkeyCaptureSlot::SaveLast300 => {
+                if let Some(secs) = slot.save_last_secs() {
+                    self.settings
+                        .draft
+                        .hotkeys
+                        .set_save_last_hotkey(secs, chord.clone());
                 }
             }
             HotkeyCaptureSlot::ToggleBuffer => {

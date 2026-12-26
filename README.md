@@ -20,6 +20,8 @@ The yellow strip is the recording held in memory, with the present at the right 
 **Recording**
 
 - Captures the monitor you choose, in a game, a browser, or on the desktop.
+- Can record only while a game runs.
+- Has separate hotkeys for the last 30 seconds, minute, and 5 minutes.
 - Keeps video and audio in memory. Nothing is written to disk until you save a clip.
 - Encodes on the graphics card in H.264, HEVC, or AV1, depending on what the card supports.
 - Works on laptops that combine integrated and dedicated graphics.
@@ -31,6 +33,7 @@ The yellow strip is the recording held in memory, with the present at the right 
 - Search, play, and trim clips in the app. Trimming does not re-encode the video.
 - Choose which audio tracks to export, combined or separate.
 - Copy a clip and paste it into a chat.
+- Set a space limit, and the oldest clips are deleted as new ones arrive. It is off by default, and clips you keep are never deleted.
 
 **Background use**
 

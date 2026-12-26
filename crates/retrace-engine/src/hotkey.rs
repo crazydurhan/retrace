@@ -15,6 +15,8 @@ use retrace_core::RetraceError;
 pub enum HotkeyAction {
     /// Save the active replay ring buffer to disk.
     SaveReplay,
+    /// Save only the given number of seconds.
+    SaveLast(u32),
     /// Toggle background capture and replay buffering on/off.
     ToggleBuffer,
     /// Toggle microphone mute state.
@@ -25,6 +27,7 @@ impl fmt::Display for HotkeyAction {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::SaveReplay => write!(f, "save_replay"),
+            Self::SaveLast(secs) => write!(f, "save_last_{secs}"),
             Self::ToggleBuffer => write!(f, "toggle_buffer"),
             Self::ToggleMicMute => write!(f, "toggle_mic_mute"),
         }
@@ -284,6 +287,8 @@ mod win_impl {
     const HOTKEY_ID_SAVE_REPLAY: i32 = 1;
     const HOTKEY_ID_TOGGLE_BUFFER: i32 = 2;
     const HOTKEY_ID_TOGGLE_MIC_MUTE: i32 = 3;
+    /// IDs of the `save_last` hotkeys start here.
+    const HOTKEY_ID_SAVE_LAST: i32 = 100;
 
     const WM_APP_RELOAD: u32 = WM_USER + 101;
     const WM_APP_QUIT: u32 = WM_USER + 102;
@@ -325,7 +330,7 @@ mod win_impl {
 
             self.raw_input_enabled = cfg.use_raw_input_fallback;
 
-            let entries: [(i32, HotkeyAction, Option<&str>); 3] = [
+            let mut entries: Vec<(i32, HotkeyAction, Option<&str>)> = vec![
                 (
                     HOTKEY_ID_SAVE_REPLAY,
                     HotkeyAction::SaveReplay,
@@ -342,6 +347,17 @@ mod win_impl {
                     cfg.toggle_mic_mute.as_deref(),
                 ),
             ];
+            entries.extend(
+                (HOTKEY_ID_SAVE_LAST..)
+                    .zip(&cfg.save_last)
+                    .map(|(id, entry)| {
+                        (
+                            id,
+                            HotkeyAction::SaveLast(entry.secs),
+                            Some(entry.hotkey.as_str()),
+                        )
+                    }),
+            );
 
             for (id, action, maybe_raw) in entries {
                 let Some(raw) = maybe_raw.map(str::trim).filter(|s| !s.is_empty()) else {

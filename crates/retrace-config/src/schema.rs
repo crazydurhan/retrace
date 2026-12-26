@@ -83,6 +83,8 @@ pub struct GeneralConfig {
     pub start_with_windows: bool,
     /// Automatically start the background replay buffer when `retrace-engine` launches.
     pub auto_start_buffer: bool,
+    /// Record only while a game runs. Takes precedence over `auto_start_buffer`.
+    pub record_in_games: bool,
     /// Start silently into the system tray without opening the UI window.
     pub start_minimized: bool,
     /// Preferred UI language code (`"auto"`, `"tr"`, `"en"`).
@@ -94,6 +96,7 @@ impl Default for GeneralConfig {
         Self {
             start_with_windows: false,
             auto_start_buffer: true,
+            record_in_games: false,
             start_minimized: true,
             language: "auto".to_string(),
         }
@@ -708,6 +711,9 @@ pub struct ReplayConfig {
     pub output_dir: PathBuf,
     /// Output filename template (without extension), e.g. `"{date}_{time}_{app}"`.
     pub filename_template: String,
+    /// Space for recorded clips in GiB. Above it, saving a clip deletes the oldest ones for good.
+    /// `None` keeps everything.
+    pub max_clips_gb: Option<u32>,
 }
 
 impl Default for ReplayConfig {
@@ -718,8 +724,18 @@ impl Default for ReplayConfig {
             container: ContainerFormat::Fmp4,
             output_dir: default_output_dir(),
             filename_template: "{date}_{time}_{app}".to_string(),
+            max_clips_gb: None,
         }
     }
+}
+
+/// Hotkey that saves a fixed length instead of the whole replay.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SaveLastHotkey {
+    /// Seconds to save. Limited to what the replay holds.
+    pub secs: u32,
+    /// Hotkey chord, e.g. `"Ctrl+Alt+1"`.
+    pub hotkey: String,
 }
 
 /// Global hotkey bindings for replay actions.
@@ -734,6 +750,27 @@ pub struct HotkeyConfig {
     pub toggle_mic_mute: Option<String>,
     /// Enable `WM_INPUT` raw-input fallback alongside `RegisterHotKey` on Windows.
     pub use_raw_input_fallback: bool,
+    /// Extra hotkeys that save a fixed length, shortest first.
+    pub save_last: Vec<SaveLastHotkey>,
+}
+
+impl HotkeyConfig {
+    /// Hotkey that saves the last `secs` seconds, if one is set.
+    pub fn save_last_hotkey(&self, secs: u32) -> Option<&str> {
+        self.save_last
+            .iter()
+            .find(|entry| entry.secs == secs)
+            .map(|entry| entry.hotkey.as_str())
+    }
+
+    /// Sets or, with `None`, removes the hotkey that saves the last `secs` seconds.
+    pub fn set_save_last_hotkey(&mut self, secs: u32, hotkey: Option<String>) {
+        self.save_last.retain(|entry| entry.secs != secs);
+        if let Some(hotkey) = hotkey {
+            self.save_last.push(SaveLastHotkey { secs, hotkey });
+            self.save_last.sort_by_key(|entry| entry.secs);
+        }
+    }
 }
 
 impl Default for HotkeyConfig {
@@ -743,6 +780,7 @@ impl Default for HotkeyConfig {
             toggle_buffer: None,
             toggle_mic_mute: None,
             use_raw_input_fallback: true,
+            save_last: Vec::new(),
         }
     }
 }
