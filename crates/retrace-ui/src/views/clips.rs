@@ -324,22 +324,35 @@ fn render_video(
         )
         .children(app.playback_mark.and_then(PlaybackMark::render))
         .children(app.player_frame.is_some().then(|| {
+            // In the corner of the video, which can be narrower than its area.
+            let video = app.video_bounds.get().size;
             div()
                 .absolute()
-                .right(px(theme::space_md()))
-                .bottom(px(theme::space_md()))
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
                 .invisible()
                 .group_hover("clip-video", |s| s.visible())
                 .child(
-                    key("player-fullscreen-btn", tr("Full screen", "Tam ekran"))
-                        .tooltip(tr(
-                            "F, or double-click the video",
-                            "F ya da videoya çift tıkla",
-                        ))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.toggle_player_fullscreen(window, cx);
-                        })),
+                    div()
+                        .w(video.width)
+                        .h(video.height)
+                        .flex()
+                        .items_end()
+                        .justify_end()
+                        .p(px(theme::space_md()))
+                        .child(
+                            key("player-fullscreen-btn", tr("Full screen", "Tam ekran"))
+                                .tooltip(tr(
+                                    "F, or double-click the video",
+                                    "F ya da videoya çift tıkla",
+                                ))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_player_fullscreen(window, cx);
+                                })),
+                        ),
                 )
         }))
 }
