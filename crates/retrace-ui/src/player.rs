@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use gpui_kit::RenderImage;
 use image::{Frame, RgbaImage};
 use retrace_core::{ClockUs, RetraceError};
-use retrace_gallery::{ClipRecord, DEFAULT_QUERY_LIMIT, GalleryFilter, GalleryStore};
+use retrace_gallery::{ClipRecord, GalleryFilter, GalleryStore};
 use retrace_media::{
     AudioExportMode, ClipDecoder, DecodedVideoFrame, LosslessTrimmer, ProbedAudioTrack, TrimResult,
 };
@@ -45,8 +45,8 @@ const FRAME_RESYNC_ORIGIN_US: i64 = 250_000;
 pub struct GallerySnapshot {
     /// Filtered clips ordered newest-first.
     pub clips: Vec<ClipRecord>,
-    /// Distinct sorted application names present in the gallery index.
-    pub app_names: Vec<String>,
+    /// Every app with clips and how many it has, sorted by name and regardless of the filter.
+    pub apps: Vec<(String, u64)>,
 }
 
 /// Decoupled sidebar search and application filter state for the Clip Gallery.
@@ -103,7 +103,7 @@ impl ClipsFilterState {
         GalleryFilter {
             search,
             app_name,
-            limit: DEFAULT_QUERY_LIMIT,
+            limit: usize::MAX,
             offset: 0,
         }
     }
@@ -1624,8 +1624,8 @@ pub fn load_gallery_snapshot(
         tracing::warn!(dir = %dir.display(), error = %err, "gallery directory sync failed");
     }
     let clips = store.query(filter)?;
-    let app_names = store.list_app_names()?;
-    Ok(GallerySnapshot { clips, app_names })
+    let apps = store.list_apps()?;
+    Ok(GallerySnapshot { clips, apps })
 }
 
 /// Runs [`LosslessTrimmer::trim_clip`], or its exact variant, to a non-clobbering sibling path and registers the new

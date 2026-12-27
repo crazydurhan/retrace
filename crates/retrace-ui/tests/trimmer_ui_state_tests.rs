@@ -3,7 +3,6 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use retrace_core::ClockUs;
-use retrace_gallery::DEFAULT_QUERY_LIMIT;
 use retrace_media::AudioExportMode;
 use retrace_ui::player::{
     AudioSampleQueue, ClipPlayerController, ClipsFilterState, MIN_TRIM_WINDOW_MS, PlayerSnapshot,
@@ -157,7 +156,8 @@ fn clips_filter_state_maps_to_gallery_filter_cleanly() {
     let gf = filter.to_gallery_filter();
     assert_eq!(gf.search, None);
     assert_eq!(gf.app_name, None);
-    assert_eq!(gf.limit, DEFAULT_QUERY_LIMIT);
+    // The clip list shows every clip and builds only the rows on screen.
+    assert_eq!(gf.limit, usize::MAX);
     assert_eq!(gf.offset, 0);
 
     filter.set_search_query("  Valorant  ");

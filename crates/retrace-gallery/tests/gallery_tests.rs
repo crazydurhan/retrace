@@ -270,7 +270,7 @@ fn open_enables_wal_mode_and_empty_query_works() {
     assert_eq!(GalleryFilter::default().limit, DEFAULT_QUERY_LIMIT);
     assert_eq!(GalleryFilter::default().offset, 0);
     assert!(store.query(&GalleryFilter::default()).unwrap().is_empty());
-    assert!(store.list_app_names().unwrap().is_empty());
+    assert!(store.list_apps().unwrap().is_empty());
     assert_eq!(store.count().unwrap(), 0);
 
     // Syncing a non-existent directory and registering a directory must return errors cleanly.
@@ -474,8 +474,8 @@ fn query_orders_newest_first_filters_case_insensitively_escapes_like_and_paginat
 
     // Distinct sorted app names for UI dropdown.
     assert_eq!(
-        store.list_app_names().unwrap(),
-        vec!["100%_Speedrun", "Apex", "Counter_Strike_2", "Valorant"]
+        store.list_apps().unwrap(),
+        ["100%_Speedrun", "Apex", "Counter_Strike_2", "Valorant"].map(|app| (app.to_string(), 1))
     );
 
     // Case-insensitive search across app_name and file_name.

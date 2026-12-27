@@ -9,11 +9,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::select::{SelectEvent, SelectState};
 use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::{
     AppContext, Bounds, Context, Entity, FocusHandle, InteractiveElement, IntoElement,
-    KeyDownEvent, ParentElement, Pixels, Render, RenderImage, StatefulInteractiveElement, Styled,
-    Subscription, Task, Window, div, px,
+    KeyDownEvent, ParentElement, Pixels, Render, RenderImage, ScrollStrategy,
+    StatefulInteractiveElement, Styled, Subscription, Task, UniformListScrollHandle, Window, div,
+    px,
 };
 use retrace_gallery::ClipRecord;
 use retrace_ipc::{IpcRequest, IpcResponse};
@@ -33,7 +35,7 @@ use retrace_ui::state::{
 };
 use retrace_ui::theme;
 
-use crate::views::clips::render_clips;
+use crate::views::clips::{AppChoices, app_choices, render_clips};
 use crate::views::dashboard::render_dashboard;
 use crate::views::settings::render_settings;
 use crate::views::widgets::mark;
@@ -78,7 +80,12 @@ pub struct RetraceApp {
     // Clip Gallery, D3D11VA Player & Trimmer state
     pub(crate) clips_filter: ClipsFilterState,
     pub(crate) clips_list: Vec<ClipRecord>,
-    pub(crate) clips_app_names: Vec<String>,
+    /// Every app with clips and how many it has.
+    pub(crate) clips_apps: Vec<(String, u64)>,
+    pub(crate) clips_app_select: Entity<SelectState<AppChoices>>,
+    /// Whether [`Self::clips_app_select`] still has to take over the apps or the filter.
+    clips_app_select_stale: bool,
+    pub(crate) clips_scroll: UniformListScrollHandle,
     pub(crate) clips_loading: bool,
     pub(crate) selected_clip: Option<ClipRecord>,
     pub(crate) trim_state: Option<TrimRangeState>,
@@ -153,10 +160,21 @@ impl RetraceApp {
                 if matches!(event, InputEvent::Change) {
                     let query = input.read(cx).value().to_string();
                     if query != this.clips_filter.search_query {
+                        this.clips_scroll.scroll_to_item(0, ScrollStrategy::Top);
                         this.clips_filter.set_search_query(query);
                         this.refresh_gallery(false, cx);
                     }
                 }
+            },
+        );
+
+        let clips_app_select =
+            cx.new(|cx| SelectState::new(app_choices(&[]), None, window, cx).searchable(true));
+        let app_select_sub = cx.subscribe(
+            &clips_app_select,
+            |this, _, event: &SelectEvent<AppChoices>, cx| {
+                let SelectEvent::Confirm(app) = event;
+                this.set_clips_app_filter(app.clone().flatten(), cx);
             },
         );
 
@@ -195,7 +213,7 @@ impl RetraceApp {
             cx.new(|cx| InputState::new(window, cx).placeholder("e.g. Music.exe"));
         let hotkey_focus_handle = cx.focus_handle();
 
-        let mut subscriptions = vec![search_sub, vol_sub];
+        let mut subscriptions = vec![search_sub, app_select_sub, vol_sub];
         subscriptions.push(subscribe_setting_change(
             cx,
             &settings_output_dir_input,
@@ -264,7 +282,10 @@ impl RetraceApp {
             _subscriptions: subscriptions,
             clips_filter: ClipsFilterState::default(),
             clips_list: Vec::new(),
-            clips_app_names: Vec::new(),
+            clips_apps: Vec::new(),
+            clips_app_select,
+            clips_app_select_stale: false,
+            clips_scroll: UniformListScrollHandle::new(),
             clips_loading: false,
             selected_clip: None,
             trim_state: None,
@@ -682,7 +703,7 @@ impl RetraceApp {
                 match result {
                     Ok(snapshot) => {
                         app.clips_list = snapshot.clips;
-                        app.clips_app_names = snapshot.app_names;
+                        app.set_clips_apps(snapshot.apps, cx);
                         if sync_dir {
                             app.refresh_recent_clips(cx);
                         }
@@ -731,12 +752,35 @@ impl RetraceApp {
         cx.notify();
     }
 
+    /// Takes over the apps in the gallery and drops the app filter if its last clip is gone.
+    fn set_clips_apps(&mut self, apps: Vec<(String, u64)>, cx: &mut Context<Self>) {
+        if self.clips_apps == apps {
+            return;
+        }
+        self.clips_apps = apps;
+        self.clips_app_select_stale = true;
+        let gone = self.clips_filter.selected_app.as_ref().is_some_and(|app| {
+            !self
+                .clips_apps
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case(app))
+        });
+        if gone {
+            self.set_clips_app_filter(None, cx);
+        }
+    }
+
     pub(crate) fn set_clips_app_filter(
         &mut self,
         app_name: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        if self.clips_filter.selected_app == app_name {
+            return;
+        }
         self.clips_filter.set_selected_app(app_name);
+        self.clips_app_select_stale = true;
+        self.clips_scroll.scroll_to_item(0, ScrollStrategy::Top);
         self.refresh_gallery(false, cx);
     }
 
@@ -1441,6 +1485,14 @@ impl Render for RetraceApp {
         }
         if self.state.active_tab == AppTab::Settings {
             self.sync_settings_inputs(window, cx);
+        }
+        if std::mem::take(&mut self.clips_app_select_stale) {
+            let choices = app_choices(&self.clips_apps);
+            let chosen = self.clips_filter.selected_app.clone();
+            self.clips_app_select.update(cx, |select, cx| {
+                select.set_items(choices, window, cx);
+                select.set_selected_value(&chosen, window, cx);
+            });
         }
 
         let content = match self.state.active_tab {

@@ -3,12 +3,14 @@
 use gpui_kit::component::Disableable;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::Input;
-use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::scroll::{ScrollableElement, Scrollbar};
+use gpui_kit::component::select::{SearchableVec, Select, SelectItem};
 use gpui_kit::component::slider::Slider;
 use gpui_kit::{
-    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
-    MouseMoveEvent, ObjectFit, ParentElement, StatefulInteractiveElement, Styled, StyledImage,
-    canvas, div, img, px, relative,
+    AnyElement, App, Context, FontWeight, InteractiveElement, IntoElement, MouseButton,
+    MouseDownEvent, MouseMoveEvent, ObjectFit, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, StyledImage, Window, canvas, div, img, px, relative,
+    uniform_list,
 };
 use retrace_gallery::ClipRecord;
 use retrace_ui::player::{PlayerStatus, format_clip_created_time, format_timestamp_ms};
@@ -26,9 +28,62 @@ use crate::views::widgets::{
 /// scrolling cleanly inside the 920×620 minimum window size.
 const VIEWPORT_HEIGHT_PX: f32 = 336.0;
 const SIDEBAR_WIDTH_PX: f32 = 270.0;
+/// Every row has the same height, as [`uniform_list`] requires. Includes the gap below.
+const CLIP_ROW_HEIGHT_PX: f32 = 76.0;
+const CLIP_ROW_GAP_PX: f32 = 4.0;
 const LABEL_WIDTH_PX: f32 = 110.0;
 const HANDLE_WIDTH_PX: f32 = 14.0;
 const TRIM_STEP_MS: i64 = 1_000;
+
+/// Choices of the app filter.
+pub type AppChoices = SearchableVec<AppChoice>;
+
+/// One app in the filter, or all of them.
+#[derive(Clone)]
+pub struct AppChoice {
+    app: Option<String>,
+    clips: u64,
+}
+
+impl SelectItem for AppChoice {
+    type Value = Option<String>;
+
+    fn title(&self) -> SharedString {
+        self.app.clone().unwrap_or("All apps".to_string()).into()
+    }
+
+    fn render(&self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        div()
+            .flex()
+            .w_full()
+            .min_w_0()
+            .gap(px(theme::space_md()))
+            .child(div().flex_1().min_w_0().truncate().child(self.title()))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_color(theme::text_secondary())
+                    .child(self.clips.to_string()),
+            )
+    }
+
+    fn value(&self) -> &Self::Value {
+        &self.app
+    }
+}
+
+/// Builds the filter's choices from every app and its number of clips.
+pub fn app_choices(apps: &[(String, u64)]) -> AppChoices {
+    let all = AppChoice {
+        app: None,
+        clips: apps.iter().map(|(_, clips)| clips).sum(),
+    };
+    let each = apps.iter().map(|(name, clips)| AppChoice {
+        app: Some(name.clone()),
+        clips: *clips,
+    });
+    SearchableVec::new(std::iter::once(all).chain(each).collect::<Vec<_>>())
+}
 
 /// Renders the clip list next to the player and trimmer.
 pub fn render_clips(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoElement {
@@ -59,29 +114,13 @@ pub fn render_clips(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl Into
 }
 
 fn render_sidebar(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoElement {
-    let selected_id = app.selected_clip.as_ref().map(|c| c.id);
-    let active_app = app.clips_filter.selected_app.as_deref();
-
     // One app needs no filter.
-    let filter = (app.clips_app_names.len() > 1).then(|| {
-        let mut options = vec![option(
-            "filter-app-all",
-            "All",
-            active_app.is_none(),
-            cx.listener(|this, _, _, cx| this.set_clips_app_filter(None, cx)),
-        )];
-        options.extend(app.clips_app_names.iter().enumerate().map(|(idx, name)| {
-            let target = name.clone();
-            option(
-                ("filter-app", idx),
-                name.clone(),
-                active_app.is_some_and(|a| a.eq_ignore_ascii_case(name)),
-                cx.listener(move |this, _, _, cx| {
-                    this.set_clips_app_filter(Some(target.clone()), cx);
-                }),
-            )
-        }));
-        option_group(options)
+    let filter = (app.clips_apps.len() > 1).then(|| {
+        Select::new(&app.clips_app_select)
+            .accessibility_label("App")
+            .search_placeholder("Search apps")
+            .menu_width(px(320.0))
+            .empty(|_, _| note("No app with this name.").p(px(theme::space_md())))
     });
 
     let list_body = if app.clips_loading && app.clips_list.is_empty() {
@@ -95,20 +134,27 @@ fn render_sidebar(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoEl
             sidebar_empty_message("No clips yet. Saved clips appear here.")
         }
     } else {
-        let rows = app
-            .clips_list
-            .iter()
-            .map(|clip| render_clip_row(clip, selected_id == Some(clip.id), cx))
-            .collect::<Vec<_>>();
+        // Only the rows on screen are built, so the list stays fast with thousands of clips.
+        let rows = uniform_list(
+            "clips-list",
+            app.clips_list.len(),
+            cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
+                let selected_id = this.selected_clip.as_ref().map(|clip| clip.id);
+                this.clips_list[range]
+                    .iter()
+                    .map(|clip| render_clip_row(clip, selected_id == Some(clip.id), cx))
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .track_scroll(&app.clips_scroll)
+        .absolute()
+        .inset_0();
         div()
-            .id("clips-sidebar-scroll")
-            .flex()
-            .flex_col()
+            .relative()
             .flex_1()
             .min_h_0()
-            .gap(px(theme::space_xs()))
-            .overflow_y_scrollbar()
-            .children(rows)
+            .child(rows)
+            .child(Scrollbar::vertical(&app.clips_scroll))
             .into_any_element()
     };
 
@@ -138,7 +184,8 @@ fn render_sidebar(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoEl
                 ),
         )
         .child(Input::new(&app.clips_search_input).cleanable(true))
-        .children(filter)
+        // A select fills its parent, so it needs one of its own next to the list.
+        .children(filter.map(|select| div().flex_shrink_0().child(select)))
         .child(list_body)
 }
 
@@ -154,14 +201,13 @@ fn render_clip_row(
     let clip_clone = clip.clone();
     let created = format_clip_created_time(&clip.file_name);
 
-    div()
+    let row = div()
         .id(("gallery-clip-row", clip.id as usize))
         .flex()
-        .flex_shrink_0()
         .items_center()
         .gap(px(12.0))
-        .w_full()
-        .p(px(theme::space_sm()))
+        .size_full()
+        .px(px(theme::space_sm()))
         .rounded(px(theme::radius()))
         .cursor_pointer()
         .bg(if selected {
@@ -198,7 +244,13 @@ fn render_clip_row(
                 )
                 .children((!created.is_empty()).then(|| note(created).truncate()))
                 .child(note(format_clip_subtitle(clip)).truncate()),
-        )
+        );
+
+    div()
+        .w_full()
+        .h(px(CLIP_ROW_HEIGHT_PX))
+        .pb(px(CLIP_ROW_GAP_PX))
+        .child(row)
 }
 
 fn render_main_pane(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoElement {
@@ -675,4 +727,29 @@ fn render_actions(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoEl
                 ),
         )
         .child(delete)
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::component::IndexPath;
+    use gpui_kit::component::searchable_list::SearchableListDelegate;
+
+    use super::*;
+
+    #[test]
+    fn all_apps_come_first_with_the_total() {
+        let choices = app_choices(&[("Apex".to_string(), 3), ("Valorant".to_string(), 4)]);
+        let rows: Vec<_> = (0..choices.items_count(0))
+            .filter_map(|row| choices.item(IndexPath::default().row(row)))
+            .map(|choice| (choice.title().to_string(), choice.app.clone(), choice.clips))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("All apps".to_string(), None, 7),
+                ("Apex".to_string(), Some("Apex".to_string()), 3),
+                ("Valorant".to_string(), Some("Valorant".to_string()), 4),
+            ]
+        );
+    }
 }

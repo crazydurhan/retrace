@@ -396,26 +396,27 @@ pub(crate) fn count_clips(conn: &Connection) -> Result<usize, RetraceError> {
     })
 }
 
-/// Returns distinct non-empty `app_name` values sorted case-insensitively.
-pub(crate) fn list_distinct_app_names(conn: &Connection) -> Result<Vec<String>, RetraceError> {
+/// Returns every non-empty app name with its number of clips, sorted by name. Names that differ
+/// only in case count as one, as they do in the app filter.
+pub(crate) fn list_apps(conn: &Connection) -> Result<Vec<(String, u64)>, RetraceError> {
+    let context = "failed to list apps";
     let mut stmt = conn
         .prepare(
-            "SELECT DISTINCT app_name
+            "SELECT MIN(app_name), COUNT(*)
              FROM clips
              WHERE TRIM(app_name) != ''
-             ORDER BY app_name COLLATE NOCASE ASC, app_name ASC",
+             GROUP BY app_name COLLATE NOCASE
+             ORDER BY app_name COLLATE NOCASE",
         )
-        .map_err(|err| sqlite_err("failed to prepare distinct app_name query", err))?;
-
+        .map_err(|err| sqlite_err(context, err))?;
     let rows = stmt
-        .query_map([], |row| row.get::<_, String>(0))
-        .map_err(|err| sqlite_err("failed to query distinct app names", err))?;
-
-    let mut names = Vec::new();
-    for item in rows {
-        names.push(item.map_err(|err| sqlite_err("failed to decode app_name row", err))?);
-    }
-    Ok(names)
+        .query_map([], |row| {
+            let clips: i64 = row.get(1)?;
+            Ok((row.get(0)?, clips.max(0) as u64))
+        })
+        .map_err(|err| sqlite_err(context, err))?;
+    rows.collect::<Result<_, _>>()
+        .map_err(|err| sqlite_err(context, err))
 }
 
 /// Decodes a SQLite row selected with [`CLIP_SELECT_COLUMNS`] into a [`ClipRecord`].

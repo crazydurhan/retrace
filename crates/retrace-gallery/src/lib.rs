@@ -202,10 +202,9 @@ impl GalleryStore {
         db::get_clip_by_path(&self.conn, &canon_path_str)
     }
 
-    /// Returns distinct sorted application names present in the gallery index (useful for UI
-    /// filter dropdowns).
-    pub fn list_app_names(&self) -> Result<Vec<String>, RetraceError> {
-        db::list_distinct_app_names(&self.conn)
+    /// Returns every app that has clips with the number of its clips, sorted by name.
+    pub fn list_apps(&self) -> Result<Vec<(String, u64)>, RetraceError> {
+        db::list_apps(&self.conn)
     }
 
     /// Removes the database row and cached thumbnail for `id`.
