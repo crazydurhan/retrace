@@ -32,7 +32,7 @@ fn parse(version: &str) -> Option<[u32; 3]> {
 }
 
 /// Whether `version` is newer than `current`.
-fn is_newer(version: &str, current: &str) -> bool {
+pub(crate) fn is_newer(version: &str, current: &str) -> bool {
     match (parse(version), parse(current)) {
         (Some(version), Some(current)) => version > current,
         _ => false,

@@ -147,7 +147,15 @@ jobs:
           if ((Get-FileHash $old).Hash -ne "c9250c0d9679cd70686ee81cab002ceb09535fd83c82b1df3dd58aa19a96811b") {
             throw "This is not the installer of 0.2.0"
           }
-          ./installer/smoke-test.ps1 -Setup installer/Output/Retrace-Setup-0.3.0-x64.exe -OldSetup $old
+          ./installer/smoke-test.ps1 -Setup installer/Output/Retrace-Setup-0.3.0-x64.exe -OldSetup $old -Pictures setup-pictures
+
+      - name: Upload pictures of the setup window
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: setup-pictures
+          path: setup-pictures
+          if-no-files-found: ignore
 
       - name: Upload Windows setup installer artifact
         uses: actions/upload-artifact@v4

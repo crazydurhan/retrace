@@ -87,6 +87,8 @@ Sizes follow the window. The rules are in `crates/retrace-ui/src/layout.rs`.
 
 ## Setup
 
+The installer opens a window of its own with the mark beside one main key. While Retrace is being installed, the mark is drawn stroke by stroke, and its yellow end appears last.
+
 The first window shows three things on one page: the shortcut, the folder, and a test clip. The memory strip above them is already recording. Nothing has to be filled in, and the settings can open the page again.
 
 ## Notification

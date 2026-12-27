@@ -71,7 +71,7 @@ The yellow strip is the recording held in memory, with the present at the right 
 ## Installation
 
 1. Download the installer from the [latest release](https://github.com/crazydurhan/retrace/releases/latest).
-2. Run it. Administrator rights are not required.
+2. Run it and choose **Install**. Administrator rights are not required. If its window does not open correctly, run it with `/CLASSIC=1` for the plain installer.
 3. Open **Retrace** from the Start menu or system tray.
 4. Press the save shortcut to save a clip. The default is `Ctrl+Alt+R` (`Alt+F10` in v0.1.0), and you can change it in the settings.
 

@@ -7,7 +7,9 @@
 param(
     [Parameter(Mandatory)][string]$Setup,
     # An older release to update from.
-    [Parameter(Mandatory)][string]$OldSetup
+    [Parameter(Mandatory)][string]$OldSetup,
+    # Folder for pictures of the setup window.
+    [string]$Pictures = $env:TEMP
 )
 
 Set-StrictMode -Version Latest
@@ -72,7 +74,100 @@ function Get-Hashes {
     return (Get-ChildItem -Path $App -File | Where-Object Name -NotLike "unins*" | Sort-Object Name | Get-FileHash).Hash -join " "
 }
 
+Add-Type -AssemblyName System.Drawing
+Add-Type -Namespace Win32 -Name Windows -MemberDefinition @"
+[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindow(string cls, string name);
+[DllImport("user32.dll")] public static extern bool PostMessage(IntPtr wnd, uint msg, IntPtr w, IntPtr l);
+[DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr wnd);
+[DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr wnd, [Out] int[] rect);
+[DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+"@
+[Win32.Windows]::SetProcessDPIAware() | Out-Null
+
+# The window that Retrace shows in place of the installer's pages. Windows here are in English.
+function Get-SetupWindow {
+    return [Win32.Windows]::FindWindow("Zed::Window", "Retrace Setup")
+}
+
+function Save-Picture([IntPtr]$Window, [string]$Name) {
+    $r = [int[]]::new(4)
+    if (-not [Win32.Windows]::GetWindowRect($Window, $r)) { return }
+    $picture = [Drawing.Bitmap]::new($r[2] - $r[0], $r[3] - $r[1])
+    $canvas = [Drawing.Graphics]::FromImage($picture)
+    $canvas.CopyFromScreen($r[0], $r[1], 0, 0, $picture.Size)
+    $picture.Save((Join-Path $Pictures "$Name.png"))
+    $canvas.Dispose()
+    $picture.Dispose()
+}
+
+# Clicks at a place of the window's content, in the units of its layout.
+function Invoke-Click([IntPtr]$Window, [int]$X, [int]$Y) {
+    $scale = [Win32.Windows]::GetDpiForWindow($Window) / 96
+    $at = [IntPtr](([int]($Y * $scale) -shl 16) -bor [int]($X * $scale))
+    [Win32.Windows]::PostMessage($Window, 0x200, [IntPtr]0, $at) | Out-Null
+    Start-Sleep -Milliseconds 200
+    [Win32.Windows]::PostMessage($Window, 0x201, [IntPtr]1, $at) | Out-Null
+    Start-Sleep -Milliseconds 100
+    [Win32.Windows]::PostMessage($Window, 0x202, [IntPtr]0, $at) | Out-Null
+}
+
+# Opens the installer as a double click does and returns it once its window is there.
+function Open-Setup {
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    $p = Start-Process -FilePath $Setup -PassThru
+    Assert (Wait-Until { (Get-SetupWindow) -ne 0 }) "the installer opens Retrace's window" | Out-Host
+    Write-Host "the window took $($watch.ElapsedMilliseconds) ms"
+    Start-Sleep -Seconds 1
+    return $p
+}
+
+function Test-Wizard {
+    return $null -ne (Get-Process | Where-Object { $_.ProcessName -like "Retrace-Setup*" -and $_.MainWindowTitle -like "Setup*Retrace*" })
+}
+
+function Close-Setup {
+    Get-Process | Where-Object ProcessName -Like "Retrace-Setup*" | Stop-Process -Force
+    Assert (Wait-Until { -not (Test-Wizard) }) "the installer is closed"
+}
+
+# Installs in Retrace's window. The key is the main one of its first page.
+function Install-InWindow([int]$KeyY, [string]$Name) {
+    $p = Open-Setup
+    $window = Get-SetupWindow
+    Save-Picture $window "$Name-1"
+    Invoke-Click $window 600 $KeyY
+    Start-Sleep -Milliseconds 1200
+    Save-Picture $window "$Name-2"
+    Assert ($p.WaitForExit(120000)) "the installer ends"
+    Assert (Test-Path -LiteralPath (Join-Path $App "retrace-engine.exe")) "Retrace is installed"
+    Assert (Wait-Until { (Test-Running "retrace-ui") -and (Test-Running "retrace-engine") }) "Retrace opens and records"
+    Assert ((Get-SetupWindow) -eq 0) "the setup window is gone"
+}
+
 try {
+    New-Item -ItemType Directory -Force -Path $Pictures | Out-Null
+
+    # The setup window: closed again, opened twice, and broken.
+    $p = Open-Setup
+    $second = Start-Process -FilePath $Setup -PassThru
+    Assert ($second.WaitForExit(20000)) "a second installer leaves the first one alone"
+    [Win32.Windows]::PostMessage((Get-SetupWindow), 0x10, [IntPtr]0, [IntPtr]0) | Out-Null
+    Assert ($p.WaitForExit(20000)) "closing the window ends the installer"
+    Assert (-not (Test-Path -LiteralPath $App)) "nothing is installed then"
+
+    Open-Setup | Out-Null
+    Get-Process -Name "retrace-setup" | Stop-Process -Force
+    Assert (Wait-Until { Test-Wizard }) "the installer's own pages appear if the window fails"
+    Close-Setup
+
+    Install-InWindow 389 "install"
+    Assert (Test-Autostart) "installing in the window registers autostart"
+    Install-InWindow 415 "again"
+    Get-Process -Name "retrace-ui" | Stop-Process -Force
+    Invoke-Setup (Join-Path $App "unins000.exe")
+    Assert (Wait-Until { -not (Test-Path -LiteralPath (Join-Path $App "retrace-engine.exe")) }) "it can be uninstalled"
+    Get-ChildItem -Path $Logs -Filter "retrace-engine.*.log" | Remove-Item
+
     # From the last release to this version, by the code that the window runs.
     Invoke-Setup $OldSetup
     $config = Join-Path $env:APPDATA "Retrace\config.toml"
@@ -144,6 +239,7 @@ try {
     Assert ($engine.WaitForExit(5000)) "uninstalling closes the engine"
     Assert (-not (Test-Autostart)) "uninstalling removes autostart"
 } catch {
+    Get-ChildItem -Path $Logs -Filter "retrace-setup.*.log" -ErrorAction SilentlyContinue | Get-Content -Tail 40
     Get-ChildItem -Path $Logs -Filter "retrace-engine.*.log" -ErrorAction SilentlyContinue | Get-Content -Tail 40
     throw
 }

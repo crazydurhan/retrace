@@ -6,6 +6,7 @@
 //! display server or GPU.
 
 pub mod drag;
+pub mod installation;
 pub mod ipc_client;
 pub mod layout;
 pub mod library;

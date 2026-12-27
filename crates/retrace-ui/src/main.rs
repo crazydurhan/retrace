@@ -8,6 +8,7 @@
 
 mod app;
 mod clip_actions;
+mod installer;
 mod settings_actions;
 mod trimming;
 mod updating;
@@ -21,6 +22,7 @@ use gpui_kit::{
 };
 use retrace_config::{ConfigStore, default_config_path};
 use retrace_core::{LOG_DIR_NAME, Language, init_logging, set_language};
+use retrace_ui::installation;
 use retrace_ui::state::default_data_dir;
 use retrace_ui::theme;
 use retrace_ui::updates;
@@ -260,7 +262,13 @@ fn opening_place(cx: &App) -> (WindowBounds, Option<DisplayId>) {
 }
 
 fn main() {
-    init_logging("retrace-ui", &default_data_dir().join(LOG_DIR_NAME));
+    let setup = installation::setup_request(std::env::args_os());
+    let name = setup.as_ref().map_or("retrace-ui", |_| "retrace-setup");
+    init_logging(name, &default_data_dir().join(LOG_DIR_NAME));
+    if let Some(request) = setup {
+        installer::run(request);
+        return;
+    }
 
     let args = std::env::args_os().map(|arg| arg.to_string_lossy().into_owned());
     if let Some(after) = updates::install_request(args) {
