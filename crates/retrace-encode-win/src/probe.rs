@@ -8,7 +8,43 @@
 //! Pure vendor-ID and MFT-to-adapter matching helpers compile on all platforms for native
 //! Linux unit tests.
 
+#[cfg(any(windows, test))]
+use std::sync::Mutex;
+
+#[cfg(any(windows, test))]
+use retrace_core::EncoderCapability;
 use retrace_core::{GpuAdapterInfo, GpuVendor};
+
+/// GPUs and the encoders that were found on them.
+#[cfg(any(windows, test))]
+type KnownEncoders = (Vec<GpuAdapterInfo>, Vec<EncoderCapability>);
+
+/// Returns the encoders found earlier on the same `adapters`, or those that `probe` finds.
+///
+/// Probing starts a device and an encoder on every GPU. A driver restart gives the GPUs new
+/// LUIDs, so nothing outdated is returned. `probe` also returns whether it could ask every GPU;
+/// if not, the result is not kept, since the best encoder may only be missing for the moment.
+#[cfg(any(windows, test))]
+fn known_or_probed(
+    known: &Mutex<Option<KnownEncoders>>,
+    adapters: &[GpuAdapterInfo],
+    probe: impl FnOnce() -> (Vec<EncoderCapability>, bool),
+) -> Vec<EncoderCapability> {
+    if let Some((_, encoders)) = known
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .filter(|(seen, _)| seen == adapters)
+    {
+        return encoders.clone();
+    }
+    let (encoders, complete) = probe();
+    if complete {
+        *known.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((adapters.to_vec(), encoders.clone()));
+    }
+    encoders
+}
 
 /// Parses a Media Foundation `MFT_ENUM_HARDWARE_VENDOR_ID_Attribute` string (such as
 /// `"VEN_10DE"`, `"VEN_1002"`, `"VEN_8086"`, or a PCI PnP ID containing `VEN_XXXX`) into a
@@ -79,6 +115,7 @@ pub fn match_mft_to_adapters(mft_vendor: GpuVendor, adapters: &[GpuAdapterInfo])
 #[cfg(windows)]
 mod win_impl {
     use std::collections::HashSet;
+    use std::sync::Mutex;
 
     use retrace_core::{
         EncoderBackendKind, EncoderCapability, GpuAdapterInfo, GpuVendor, RetraceError, VideoCodec,
@@ -107,7 +144,10 @@ mod win_impl {
         NV_ENC_CAPS_HEIGHT_MAX, NV_ENC_CAPS_NUM_MAX_BFRAMES, NV_ENC_CAPS_SUPPORT_LOOKAHEAD,
         NV_ENC_CAPS_WIDTH_MAX, NvencApi,
     };
-    use crate::probe::{infer_vendor_from_mft_name, match_mft_to_adapters, parse_hmft_vendor_id};
+    use crate::probe::{
+        KnownEncoders, infer_vendor_from_mft_name, known_or_probed, match_mft_to_adapters,
+        parse_hmft_vendor_id,
+    };
 
     const ALL_CODECS: [VideoCodec; 3] = [VideoCodec::H264, VideoCodec::Hevc, VideoCodec::Av1];
 
@@ -161,13 +201,32 @@ mod win_impl {
     /// HMFT across NVIDIA, AMD, and Intel for H.264, HEVC, and AV1).
     pub fn probe_gpu_encoders_with_adapters()
     -> Result<(Vec<GpuAdapterInfo>, Vec<EncoderCapability>), RetraceError> {
-        let _com = ComInitGuard::init_mta()?;
-        let _mf = MfStartupGuard::new()?;
+        static KNOWN: Mutex<Option<KnownEncoders>> = Mutex::new(None);
 
+        let _com = ComInitGuard::init_mta()?;
         let hw_adapters = enumerate_dxgi_hardware_adapters()?;
         let adapter_infos: Vec<GpuAdapterInfo> =
             hw_adapters.iter().map(|(info, _)| info.clone()).collect();
+        let mut failure = None;
+        let capabilities = known_or_probed(&KNOWN, &adapter_infos, || {
+            probe_adapters(&hw_adapters, &adapter_infos).unwrap_or_else(|err| {
+                failure = Some(err);
+                (Vec::new(), false)
+            })
+        });
+        match failure {
+            Some(err) => Err(err),
+            None => Ok((adapter_infos, capabilities)),
+        }
+    }
 
+    /// Asks every GPU for its encoders, and returns whether all of them answered.
+    fn probe_adapters(
+        hw_adapters: &[(GpuAdapterInfo, IDXGIAdapter1)],
+        adapter_infos: &[GpuAdapterInfo],
+    ) -> Result<(Vec<EncoderCapability>, bool), RetraceError> {
+        let _mf = MfStartupGuard::new()?;
+        let mut complete = true;
         let mut capabilities = Vec::new();
         let mut seen: HashSet<(u64, EncoderBackendKind, VideoCodec)> = HashSet::new();
 
@@ -178,11 +237,11 @@ mod win_impl {
         {
             match NvencApi::load() {
                 Ok(api) => {
-                    for (info, dxgi_adapter) in &hw_adapters {
+                    for (info, dxgi_adapter) in hw_adapters {
                         if info.vendor != GpuVendor::Nvidia {
                             continue;
                         }
-                        probe_nvenc_for_adapter(
+                        complete &= probe_nvenc_for_adapter(
                             &api,
                             info,
                             dxgi_adapter,
@@ -192,6 +251,7 @@ mod win_impl {
                     }
                 }
                 Err(err) => {
+                    complete = false;
                     tracing::debug!(%err, "nvEncodeAPI64.dll unavailable during GPU probe; relying on HMFT");
                 }
             }
@@ -223,7 +283,7 @@ mod win_impl {
                             })
                             .unwrap_or(GpuVendor::Unknown);
 
-                        let target_luids = match_mft_to_adapters(mft_vendor, &adapter_infos);
+                        let target_luids = match_mft_to_adapters(mft_vendor, adapter_infos);
                         let (max_width, max_height) = match codec {
                             VideoCodec::H264 => (4096, 2160),
                             VideoCodec::Hevc | VideoCodec::Av1 => (7680, 4320),
@@ -246,12 +306,13 @@ mod win_impl {
                     }
                 }
                 Err(err) => {
+                    complete = false;
                     tracing::debug!(%codec, %err, "MFTEnumEx hardware enumeration skipped for codec");
                 }
             }
         }
 
-        Ok((adapter_infos, capabilities))
+        Ok((capabilities, complete))
     }
 
     /// Probes all available V1 hardware video encoder capabilities across hardware DXGI
@@ -266,18 +327,19 @@ mod win_impl {
         probe_gpu_encoders()
     }
 
+    /// Adds the NVENC encoders of one GPU, and returns whether it answered.
     fn probe_nvenc_for_adapter(
         api: &NvencApi,
         info: &GpuAdapterInfo,
         adapter: &IDXGIAdapter1,
         capabilities: &mut Vec<EncoderCapability>,
         seen: &mut HashSet<(u64, EncoderBackendKind, VideoCodec)>,
-    ) {
+    ) -> bool {
         let d3d_device = match create_probe_d3d11_device(adapter) {
             Ok(dev) => dev,
             Err(err) => {
                 tracing::warn!(adapter = %info.name, %err, "failed to create D3D11 device for NVENC probe");
-                return;
+                return false;
             }
         };
 
@@ -285,7 +347,7 @@ mod win_impl {
             Ok(sess) => sess,
             Err(err) => {
                 tracing::warn!(adapter = %info.name, %err, "failed to open NVENC probe session");
-                return;
+                return false;
             }
         };
 
@@ -293,7 +355,7 @@ mod win_impl {
             Ok(g) => g,
             Err(err) => {
                 tracing::warn!(adapter = %info.name, %err, "failed to query NVENC encode GUIDs");
-                return;
+                return false;
             }
         };
 
@@ -332,6 +394,7 @@ mod win_impl {
                 });
             }
         }
+        true
     }
 
     fn enumerate_dxgi_hardware_adapters()
@@ -475,5 +538,43 @@ mod tests {
             match_mft_to_adapters(GpuVendor::Unknown, &[]),
             Vec::<u64>::new()
         );
+    }
+
+    #[test]
+    fn encoders_are_probed_once_per_set_of_gpus() {
+        let gpu = |luid| GpuAdapterInfo {
+            luid,
+            name: "GPU".into(),
+            vendor: GpuVendor::Nvidia,
+            dedicated_vram_mb: 8192,
+        };
+        let found = |luid| EncoderCapability {
+            adapter_luid: luid,
+            backend: retrace_core::EncoderBackendKind::NvencNative,
+            codec: retrace_core::VideoCodec::H264,
+            max_width: 4096,
+            max_height: 4096,
+            supports_b_frames: true,
+            supports_lookahead: true,
+        };
+        let known = Mutex::new(None);
+        let ask = |luid: u64, complete: bool| {
+            let mut probed = false;
+            let caps = known_or_probed(&known, &[gpu(luid)], || {
+                probed = true;
+                (vec![found(luid)], complete)
+            });
+            assert_eq!(caps, [found(luid)]);
+            probed
+        };
+
+        assert!(ask(1, false), "nothing is known yet");
+        assert!(ask(1, true), "an incomplete result must not be kept");
+        assert!(!ask(1, true));
+        assert!(
+            ask(2, true),
+            "another GPU, or the same after a driver restart"
+        );
+        assert!(!ask(2, true));
     }
 }
