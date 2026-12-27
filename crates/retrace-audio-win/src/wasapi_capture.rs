@@ -258,6 +258,9 @@ mod win_impl {
     /// Sleep interval used when falling back to `StreamMode::PollingShared`.
     const WASAPI_POLLING_SLEEP_MS: u32 = 5;
 
+    /// Blocks in a row (about a second) an encoder may reject before the pipeline gives up.
+    const MAX_FAILED_BLOCKS: u32 = 47;
+
     /// Backoff interval between device/process reconnect attempts.
     const RECONNECT_BACKOFF: Duration = Duration::from_millis(250);
 
@@ -820,14 +823,8 @@ mod win_impl {
         channel: Arc<SourceChannel>,
         gens: Arc<DeviceGenerations>,
         stop_flag: Arc<AtomicBool>,
-    ) {
-        let _com = match ComMtaGuard::enter() {
-            Ok(g) => g,
-            Err(err) => {
-                tracing::error!(source_index, %err, "WASAPI worker COM initialization failed");
-                return;
-            }
-        };
+    ) -> Result<(), RetraceError> {
+        let _com = ComMtaGuard::enter()?;
 
         let process_loopback_ok = supports_process_loopback();
         if !process_loopback_ok && matches!(source, AudioSourceConfig::AppProcessInclude { .. }) {
@@ -836,17 +833,11 @@ mod win_impl {
                 "AppProcessInclude source disabled: host OS is below Windows 10 Build 20348"
             );
             channel.set_connected(false);
-            return;
+            return Ok(());
         }
 
-        let enumerator = match DeviceEnumerator::new() {
-            Ok(e) => e,
-            Err(err) => {
-                tracing::error!(source_index, %err, "DeviceEnumerator::new failed in audio worker");
-                channel.set_connected(false);
-                return;
-            }
-        };
+        let enumerator = DeviceEnumerator::new()
+            .map_err(|e| RetraceError::Audio(format!("DeviceEnumerator::new failed: {e}")))?;
 
         let mut raw_buf = Vec::<u8>::new();
 
@@ -1117,6 +1108,7 @@ mod win_impl {
                 );
             }
         }
+        Ok(())
     }
 
     fn run_mixer_encode_thread(
@@ -1127,12 +1119,12 @@ mod win_impl {
         gens: Arc<DeviceGenerations>,
         stop_flag: Arc<AtomicBool>,
         ready_tx: mpsc::SyncSender<Result<Vec<AudioTrackMetadata>, RetraceError>>,
-    ) {
+    ) -> Result<(), RetraceError> {
         let _com = match ComMtaGuard::enter() {
             Ok(g) => g,
             Err(err) => {
                 let _ = ready_tx.send(Err(err));
-                return;
+                return Ok(());
             }
         };
 
@@ -1177,17 +1169,18 @@ mod win_impl {
                 }
                 Err(err) => {
                     let _ = ready_tx.send(Err(err));
-                    return;
+                    return Ok(());
                 }
             }
         }
 
         if ready_tx.send(Ok(metadata)).is_err() {
-            return;
+            return Ok(());
         }
 
         let mut clock = BlockClock::new(qpc_now_us(), mixer.block_frames(), mixer.sample_rate());
         let mut source_blocks = Vec::with_capacity(source_channels.len());
+        let mut failed_blocks = 0u32;
 
         while !stop_flag.load(Ordering::Acquire) {
             // Pace cleanly on monotonic QPC so emitted audio matches real-time 48 kHz cadence.
@@ -1200,7 +1193,7 @@ mod win_impl {
             };
             if after_gap {
                 tracing::info!("sound goes on after a long stall");
-                restart_encoders(&mut encoders, &mixer.active_track_metadata());
+                restart_encoders(&mut encoders, &mixer.active_track_metadata())?;
             }
 
             let mic_override = mic_mute_override.load(Ordering::Acquire);
@@ -1216,20 +1209,26 @@ mod win_impl {
             }
 
             let mixed_tracks = mixer.mix_block(&source_blocks, block_pts_us);
+            let mut failure = None;
             for (mixed, encoder) in mixed_tracks.iter().zip(encoders.iter_mut()) {
                 match encoder.encode_block(mixed) {
                     Ok(packets) if !packets.is_empty() => {
                         push_encoded_packets(&packet_queue, packets);
                     }
                     Ok(_) => {}
-                    Err(err) => {
-                        tracing::error!(
-                            track_index = mixed.track_index,
-                            %err,
-                            "AAC track encoding failed"
-                        );
-                    }
+                    Err(err) => failure = Some((mixed.track_index, err)),
                 }
+            }
+            let Some((track_index, err)) = failure else {
+                failed_blocks = 0;
+                continue;
+            };
+            failed_blocks += 1;
+            if failed_blocks == 1 {
+                tracing::warn!(track_index, %err, "AAC track encoding failed");
+            }
+            if failed_blocks >= MAX_FAILED_BLOCKS {
+                return Err(err);
             }
         }
 
@@ -1249,21 +1248,20 @@ mod win_impl {
                 }
             }
         }
+        Ok(())
     }
 
     /// An encoder may count time by its samples, and then its packets would stay in the past
     /// after a gap. A new one starts at the time of its first block.
-    fn restart_encoders(encoders: &mut [AacTrackEncoder], tracks: &[AudioTrackMetadata]) {
+    fn restart_encoders(
+        encoders: &mut [AacTrackEncoder],
+        tracks: &[AudioTrackMetadata],
+    ) -> Result<(), RetraceError> {
         for (encoder, track) in encoders.iter_mut().zip(tracks) {
-            match AacTrackEncoder::new(track.track_index, track.sample_rate, track.bitrate_kbps) {
-                Ok(restarted) => *encoder = restarted,
-                Err(err) => tracing::warn!(
-                    track_index = track.track_index,
-                    %err,
-                    "AAC encoder not restarted"
-                ),
-            }
+            *encoder =
+                AacTrackEncoder::new(track.track_index, track.sample_rate, track.bitrate_kbps)?;
         }
+        Ok(())
     }
 
     fn push_encoded_packets(
@@ -1279,10 +1277,31 @@ mod win_impl {
         }
     }
 
+    type Worker = JoinHandle<Result<(), RetraceError>>;
+
     struct RunningWorkers {
         stop_flag: Arc<AtomicBool>,
-        mixer_thread: Option<JoinHandle<()>>,
-        capture_threads: Vec<JoinHandle<()>>,
+        mixer_thread: Option<Worker>,
+        capture_threads: Vec<Worker>,
+    }
+
+    impl RunningWorkers {
+        /// Returns the error of a thread that ended by itself, which leaves its sound silent.
+        fn failure(&mut self) -> Option<RetraceError> {
+            let ended = self
+                .mixer_thread
+                .take_if(|t| t.is_finished())
+                .into_iter()
+                .chain(self.capture_threads.extract_if(.., |t| t.is_finished()));
+            ended
+                .filter_map(|thread| match thread.join() {
+                    Ok(result) => result.err(),
+                    Err(_) => Some(RetraceError::Audio(
+                        "a sound thread stopped unexpectedly".to_string(),
+                    )),
+                })
+                .last()
+        }
     }
 
     /// Multi-source Windows WASAPI audio capture, 6-track mixer, and Media Foundation AAC-LC
@@ -1367,7 +1386,7 @@ mod win_impl {
                         mixer_gens,
                         mixer_stop,
                         ready_tx,
-                    );
+                    )
                 })
                 .map_err(|e| {
                     RetraceError::Audio(format!("failed to spawn audio mixer thread: {e}"))
@@ -1408,7 +1427,7 @@ mod win_impl {
                             chan,
                             worker_gens,
                             worker_stop,
-                        );
+                        )
                     }) {
                     Ok(handle) => capture_threads.push(handle),
                     Err(e) => {
@@ -1447,6 +1466,9 @@ mod win_impl {
         }
 
         fn drain_packets(&mut self) -> Result<Vec<EncodedAudioPacket>, RetraceError> {
+            if let Some(err) = self.running.as_mut().and_then(RunningWorkers::failure) {
+                return Err(err);
+            }
             let mut guard = self.packet_queue.lock().unwrap_or_else(|e| e.into_inner());
             let mut out = Vec::with_capacity(guard.len());
             while let Some(pkt) = guard.pop_front() {

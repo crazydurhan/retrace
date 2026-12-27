@@ -71,6 +71,12 @@ pub trait CaptureBackend {
     fn is_hdr_active(&self) -> bool {
         false
     }
+
+    /// Reports whether Windows shows a screen that no program may record, such as the lock
+    /// screen or a UAC prompt. Asked only while capture is lost.
+    fn is_screen_withheld(&self) -> bool {
+        false
+    }
 }
 
 /// Result of a single [`CaptureSupervisor::poll_next`] step.
@@ -90,9 +96,14 @@ pub struct SupervisorStep<F> {
     pub request_idr_keyframe: bool,
     /// Structured recovery action for the downstream encoder / engine loop.
     pub action: RecoveryAction,
+    /// `true` while capture waits for a screen that may be recorded again.
+    pub screen_withheld: bool,
     /// Most recent [`CaptureError`] observed on this step, if any.
     pub last_error: Option<CaptureError>,
 }
+
+/// Longest wait for a withheld screen before capture is tried anyway.
+const MAX_WITHHELD_WAIT_MS: u64 = 30_000;
 
 /// Resilient recovery state machine wrapping any [`CaptureBackend`].
 ///
@@ -101,7 +112,8 @@ pub struct SupervisorStep<F> {
 /// 2. Attempts backend reinitialization (retrying on subsequent polls if reinit fails).
 /// 3. Escalates backoff exponentially from `initial_backoff_ms` up to `max_backoff_ms`
 ///    (e.g. `100 -> 200 -> 400 -> 500 -> 500ms`).
-/// 4. On the first frame acquired after recovery, resets backoff to zero, transitions back to
+/// 4. Does not touch the backend while Windows withholds the screen (lock screen, UAC prompt).
+/// 5. On the first frame acquired after recovery, resets backoff to zero, transitions back to
 ///    [`ReplayState::Buffering`], and sets `request_idr_keyframe = true` alongside
 ///    [`RecoveryAction::RequestIdrKeyframe`].
 #[derive(Debug, Clone)]
@@ -116,6 +128,7 @@ pub struct CaptureSupervisor {
     pending_idr: bool,
     needs_reinit: bool,
     pending_hdr_hint: Option<bool>,
+    withheld_for_ms: u64,
     total_recoveries: u64,
 }
 
@@ -134,6 +147,7 @@ impl CaptureSupervisor {
             pending_idr: false,
             needs_reinit: false,
             pending_hdr_hint: None,
+            withheld_for_ms: 0,
             total_recoveries: 0,
         }
     }
@@ -165,46 +179,17 @@ impl CaptureSupervisor {
 
         let mut reconfigured_hdr = false;
 
-        // If a previous reinitialization attempt failed, complete reinitialization first
+        // If a previous reinitialization attempt failed or had to wait, complete it first
         // before attempting to acquire frames from an uninitialized backend.
         if self.needs_reinit {
-            let hdr_hint = self.pending_hdr_hint;
-            let prev_hdr = self.is_hdr_active;
-            match backend.reinitialize(hdr_hint) {
-                Ok(()) => {
-                    self.needs_reinit = false;
-                    self.pending_hdr_hint = None;
-                    if let Some(now_hdr) = hdr_hint {
-                        self.is_hdr_active = now_hdr;
-                        reconfigured_hdr = true;
-                    } else {
-                        let new_hdr = backend.is_hdr_active();
-                        self.is_hdr_active = new_hdr;
-                        if new_hdr != prev_hdr {
-                            reconfigured_hdr = true;
-                        }
-                    }
-                }
+            if self.has_to_wait_for_screen(backend) {
+                return self.waiting_step(None);
+            }
+            match self.reinitialize(backend) {
+                Ok(reconfigured) => reconfigured_hdr = reconfigured,
                 Err(reinit_err) => {
                     let backoff_ms = self.advance_backoff();
-                    self.state = ReplayState::Recovering;
-                    self.pending_idr = true;
-                    tracing::warn!(
-                        error = %reinit_err,
-                        backoff_ms,
-                        consecutive_failures = self.consecutive_failures,
-                        "capture backend reinitialization retry failed; remaining in Recovering"
-                    );
-                    return SupervisorStep {
-                        state: ReplayState::Recovering,
-                        frame: None,
-                        backoff_ms,
-                        reconfigured_hdr: false,
-                        is_hdr_active: self.is_hdr_active,
-                        request_idr_keyframe: false,
-                        action: RecoveryAction::BackoffAndRetry { backoff_ms },
-                        last_error: Some(reinit_err),
-                    };
+                    return self.recovering_step(backoff_ms, false, reinit_err);
                 }
             }
         }
@@ -238,6 +223,7 @@ impl CaptureSupervisor {
                     } else {
                         RecoveryAction::None
                     },
+                    screen_withheld: false,
                     last_error: None,
                 }
             }
@@ -249,65 +235,100 @@ impl CaptureSupervisor {
                 is_hdr_active: self.is_hdr_active,
                 request_idr_keyframe: false,
                 action: RecoveryAction::None,
+                screen_withheld: false,
                 last_error: Some(CaptureError::Timeout),
             },
             Err(err) => {
-                let backoff_ms = self.advance_backoff();
                 self.state = ReplayState::Recovering;
                 self.pending_idr = true;
+                self.needs_reinit = true;
                 self.total_recoveries = self.total_recoveries.saturating_add(1);
-
-                let hdr_hint = match &err {
+                self.pending_hdr_hint = match &err {
                     CaptureError::ModeOrHdrChanged { now_hdr } => Some(*now_hdr),
                     _ => None,
                 };
-                let prev_hdr = self.is_hdr_active;
-
-                tracing::warn!(
-                    error = %err,
-                    backoff_ms,
-                    consecutive_failures = self.consecutive_failures,
-                    "capture interrupted; reinitializing backend without stopping replay"
-                );
-
-                match backend.reinitialize(hdr_hint) {
-                    Ok(()) => {
-                        self.needs_reinit = false;
-                        self.pending_hdr_hint = None;
-                        if let Some(now_hdr) = hdr_hint {
-                            self.is_hdr_active = now_hdr;
-                            reconfigured_hdr = true;
-                        } else {
-                            let new_hdr = backend.is_hdr_active();
-                            self.is_hdr_active = new_hdr;
-                            if new_hdr != prev_hdr {
-                                reconfigured_hdr = true;
-                            }
-                        }
-                    }
-                    Err(reinit_err) => {
-                        self.needs_reinit = true;
-                        self.pending_hdr_hint = hdr_hint;
-                        reconfigured_hdr = false;
-                        tracing::warn!(
-                            error = %reinit_err,
-                            backoff_ms,
-                            "capture reinitialization deferred to next retry slot"
-                        );
-                    }
+                if self.has_to_wait_for_screen(backend) {
+                    return self.waiting_step(Some(err));
                 }
-
-                SupervisorStep {
-                    state: ReplayState::Recovering,
-                    frame: None,
-                    backoff_ms,
-                    reconfigured_hdr,
-                    is_hdr_active: self.is_hdr_active,
-                    request_idr_keyframe: false,
-                    action: RecoveryAction::BackoffAndRetry { backoff_ms },
-                    last_error: Some(err),
-                }
+                let backoff_ms = self.advance_backoff();
+                self.log_failure(&err, "capture interrupted; reopening it");
+                let reconfigured_hdr = self.reinitialize(backend).unwrap_or(false);
+                self.recovering_step(backoff_ms, reconfigured_hdr, err)
             }
+        }
+    }
+
+    /// Reopens the capture session. Returns whether the HDR state changed with it.
+    fn reinitialize<B: CaptureBackend>(&mut self, backend: &mut B) -> Result<bool, CaptureError> {
+        let hdr_hint = self.pending_hdr_hint;
+        if let Err(err) = backend.reinitialize(hdr_hint) {
+            self.log_failure(&err, "capture could not be reopened; trying again");
+            return Err(err);
+        }
+        self.needs_reinit = false;
+        self.pending_hdr_hint = None;
+        let previous = self.is_hdr_active;
+        self.is_hdr_active = hdr_hint.unwrap_or_else(|| backend.is_hdr_active());
+        Ok(hdr_hint.is_some() || self.is_hdr_active != previous)
+    }
+
+    /// Opening a withheld screen fails for certain and costs far more than asking for it. In
+    /// case the answer is wrong, one attempt is let through every [`MAX_WITHHELD_WAIT_MS`].
+    fn has_to_wait_for_screen<B: CaptureBackend>(&mut self, backend: &B) -> bool {
+        if self.withheld_for_ms >= MAX_WITHHELD_WAIT_MS || !backend.is_screen_withheld() {
+            self.withheld_for_ms = 0;
+            return false;
+        }
+        if self.withheld_for_ms == 0 {
+            tracing::info!("the screen is locked or off; capture waits for it");
+        }
+        self.withheld_for_ms += self.max_backoff_ms.max(1);
+        true
+    }
+
+    fn waiting_step<F>(&self, last_error: Option<CaptureError>) -> SupervisorStep<F> {
+        SupervisorStep {
+            state: ReplayState::Recovering,
+            frame: None,
+            backoff_ms: self.max_backoff_ms,
+            reconfigured_hdr: false,
+            is_hdr_active: self.is_hdr_active,
+            request_idr_keyframe: false,
+            action: RecoveryAction::BackoffAndRetry {
+                backoff_ms: self.max_backoff_ms,
+            },
+            screen_withheld: true,
+            last_error,
+        }
+    }
+
+    fn recovering_step<F>(
+        &self,
+        backoff_ms: u64,
+        reconfigured_hdr: bool,
+        err: CaptureError,
+    ) -> SupervisorStep<F> {
+        SupervisorStep {
+            state: ReplayState::Recovering,
+            frame: None,
+            backoff_ms,
+            reconfigured_hdr,
+            is_hdr_active: self.is_hdr_active,
+            request_idr_keyframe: false,
+            action: RecoveryAction::BackoffAndRetry { backoff_ms },
+            screen_withheld: false,
+            last_error: Some(err),
+        }
+    }
+
+    /// Logs the 1st, 2nd, 4th, 8th... failure in a row, since an outage can last for hours.
+    fn log_failure(&self, err: &CaptureError, what: &str) {
+        if self.consecutive_failures.max(1).is_power_of_two() {
+            tracing::warn!(
+                error = %err,
+                consecutive_failures = self.consecutive_failures,
+                "{what}"
+            );
         }
     }
 

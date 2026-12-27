@@ -9,6 +9,7 @@ pub mod game_watch;
 pub mod hotkey;
 pub mod orchestrator;
 pub mod pipeline_health;
+pub mod sound_keeper;
 pub mod toast_art;
 pub mod toast_pill;
 pub mod tray;

@@ -170,7 +170,8 @@ pub trait AudioCapturePipeline: Send {
     /// Stops capturing audio cleanly.
     fn stop(&mut self) -> Result<(), RetraceError>;
 
-    /// Drains encoded audio packets available since the previous call without blocking.
+    /// Drains encoded audio packets available since the previous call without blocking. An error
+    /// means that the pipeline has stopped working and has to be opened again.
     fn drain_packets(&mut self) -> Result<Vec<EncodedAudioPacket>, RetraceError>;
 
     /// Toggles microphone mute state for the global mute hotkey and UI controls.
@@ -184,6 +185,11 @@ pub trait Notifier: Send + Sync {
 
     /// Notifies the user of a non-fatal warning or error.
     fn notify_error(&self, title: &str, message: &str);
+
+    /// Tells the user something that is not a problem, such as that recording is back.
+    fn notify_info(&self, title: &str, message: &str) {
+        tracing::info!(title, message, "retrace notification");
+    }
 
     /// Notifies the user that a global hotkey is already owned by another application.
     fn notify_hotkey_conflict(&self, hotkey: &str, reason: &str) {

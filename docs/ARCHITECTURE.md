@@ -26,7 +26,7 @@ flowchart LR
 
 ## Recording pipeline
 
-1. **Capture:** The engine records one monitor through DXGI Desktop Duplication, with Windows Graphics Capture as a fallback. It restarts capture after display changes and similar interruptions.
+1. **Capture:** The engine records one monitor through DXGI Desktop Duplication, with Windows Graphics Capture as a fallback. While the chosen monitor is not connected, it records the primary one.
 2. **Processing:** HDR frames are tone-mapped to SDR, the mouse cursor is drawn if enabled, and the result is scaled and converted to NV12 on the GPU. The recording keeps its size when a game lowers the screen resolution, and a screen of another shape is centered on black. On hybrid graphics systems, frames are transferred between adapters when capture and encoding use different ones.
 3. **Encoding:** Retrace detects the available hardware encoders. It uses a native backend where one is available and otherwise falls back to the universal Windows Media Foundation backend.
 4. **Audio:** WASAPI sources are mixed into one to six tracks and encoded as AAC.
@@ -35,7 +35,13 @@ flowchart LR
 
 ## Recovery
 
-If the encoder keeps rejecting frames for a second, does not answer for two, or produces nothing for five, the engine rebuilds the capture and encoding pipeline. Compatible recording already in memory is kept. The status stays at "Recovering" until new video arrives, and the user is alerted when several attempts in a row fail.
+If the encoder keeps rejecting frames for a second, does not answer for two, or produces nothing for five, the engine rebuilds the capture and encoding pipeline. Compatible recording already in memory is kept. The status stays at "Recovering" until new video arrives.
+
+After a display change, only the capture is opened again. While Windows is locked or shows a UAC prompt, no program may record the screen, so the engine does not try. It asks Windows twice a second whether the screen is available, which costs next to nothing.
+
+Sound is kept apart from the video (`sound_keeper.rs`). When it fails, or when its settings change, only the sound is opened again, and the video goes on.
+
+The user is told when nothing could be recorded for ten seconds or several attempts in a row have failed, and again when recording is back. The same goes for sound, and for a change to the primary monitor and back. Time with a locked screen does not count.
 
 Both processes write daily log files to `%AppData%\Retrace\logs`.
 

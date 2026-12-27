@@ -25,9 +25,14 @@ use windows::Win32::Graphics::Gdi::{
     DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW, HMONITOR, MONITORINFO,
 };
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+use windows::Win32::System::StationsAndDesktops::{
+    CloseDesktop, DESKTOP_CONTROL_FLAGS, DESKTOP_READOBJECTS, OpenInputDesktop,
+};
+use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CMONITORS};
 use windows::core::{Error as WinError, Interface, PCWSTR};
 
 use crate::hdr_tonemap::{SCRGB_REFERENCE_WHITE_NITS, sdr_white_level_nits_from_raw};
+use crate::select_monitor;
 
 /// Win32 `MONITORINFOF_PRIMARY` flag value (`0x00000001`).
 const MONITORINFOF_PRIMARY_FLAG: u32 = 1;
@@ -58,6 +63,23 @@ pub fn qpc_now_us() -> ClockUs {
     }
     let micros = (i128::from(count) * i128::from(ClockUs::MICROS_PER_SEC)) / i128::from(freq);
     ClockUs(micros.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64)
+}
+
+/// Returns the number of screens Windows shows its desktop on.
+pub fn connected_screens() -> i32 {
+    unsafe { GetSystemMetrics(SM_CMONITORS) }
+}
+
+/// Returns `true` while no program of the user may record the screen: Windows is locked, asks for
+/// permission (UAC), or has no screen. Such a desktop cannot be opened by a normal process.
+pub fn is_screen_withheld() -> bool {
+    match unsafe { OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS) } {
+        Ok(desktop) => {
+            let _ = unsafe { CloseDesktop(desktop) };
+            connected_screens() == 0
+        }
+        Err(_) => true,
+    }
 }
 
 /// Enumerates all hardware DXGI graphics adapters on the system (excluding software/WARP).
@@ -282,7 +304,7 @@ pub fn resolve_dxgi_output(target: &CaptureTarget) -> Result<ResolvedMonitorOutp
             .map_err(|e| RetraceError::Capture(format!("CreateDXGIFactory1 failed: {e}")))?
     };
 
-    let mut first_attached: Option<ResolvedMonitorOutput> = None;
+    let mut attached = Vec::new();
     let mut adapter_idx = 0u32;
 
     loop {
@@ -333,35 +355,23 @@ pub fn resolve_dxgi_output(target: &CaptureTarget) -> Result<ResolvedMonitorOutp
                 continue;
             };
 
-            let matched = match target {
-                CaptureTarget::PrimaryMonitor => info.is_primary,
-                CaptureTarget::MonitorId(wanted_id) => info.id == *wanted_id,
-            };
-
-            let candidate = ResolvedMonitorOutput {
+            attached.push(ResolvedMonitorOutput {
                 info,
                 factory: factory.clone(),
                 adapter: adapter.clone(),
                 output,
                 hmonitor: desc.Monitor,
-            };
-
-            if matched {
-                return Ok(candidate);
-            }
-            if matches!(target, CaptureTarget::PrimaryMonitor) && first_attached.is_none() {
-                first_attached = Some(candidate);
-            }
+            });
         }
     }
 
-    if let Some(fallback) = first_attached {
-        return Ok(fallback);
+    let monitors: Vec<MonitorInfo> = attached.iter().map(|m| m.info.clone()).collect();
+    let selected = select_monitor(&monitors, target)
+        .and_then(|chosen| monitors.iter().position(|m| m.id == chosen.id));
+    match selected {
+        Some(index) => Ok(attached.swap_remove(index)),
+        None => Err(RetraceError::Capture("no screen is connected".to_string())),
     }
-
-    Err(RetraceError::Capture(format!(
-        "no attached monitor matched capture target {target:?}"
-    )))
 }
 
 fn monitor_info_from_output(

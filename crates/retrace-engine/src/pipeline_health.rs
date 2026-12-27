@@ -76,11 +76,11 @@ impl EncodeWatchdog {
 pub struct RebuildStep {
     /// Delay before the next rebuild attempt.
     pub backoff: Duration,
-    /// `true` exactly once per outage, when retries alone are not fixing it.
-    pub notify_user: bool,
+    /// `true` when retries alone are not fixing it.
+    pub keeps_failing: bool,
 }
 
-/// Backoff and user alert policy across consecutive pipeline rebuilds.
+/// Backoff across consecutive pipeline rebuilds.
 #[derive(Debug, Clone, Default)]
 pub struct RebuildPolicy {
     consecutive_failures: u32,
@@ -88,8 +88,8 @@ pub struct RebuildPolicy {
 
 impl RebuildPolicy {
     const INITIAL_BACKOFF_MS: u64 = 150;
-    const MAX_BACKOFF_MS: u64 = 2_000;
-    const NOTIFY_AFTER_FAILURES: u32 = 3;
+    const MAX_BACKOFF_MS: u64 = 5_000;
+    const MAX_QUIET_FAILURES: u32 = 3;
 
     /// Seconds of video a session must record before its failure counts as a new outage. A
     /// pipeline that keeps dying after a few frames is still the same one.
@@ -106,8 +106,72 @@ impl RebuildPolicy {
         let backoff_ms = (Self::INITIAL_BACKOFF_MS << doublings).min(Self::MAX_BACKOFF_MS);
         RebuildStep {
             backoff: Duration::from_millis(backoff_ms),
-            notify_user: self.consecutive_failures == Self::NOTIFY_AFTER_FAILURES,
+            keeps_failing: self.consecutive_failures >= Self::MAX_QUIET_FAILURES,
         }
+    }
+}
+
+/// Decides when the user hears that recording has stopped by itself, and that it is back.
+///
+/// Counts the waits between attempts and the recorded packets, not the clock, so the time the
+/// computer slept does not count.
+#[derive(Debug, Clone)]
+pub struct OutageAlert {
+    fps: u32,
+    waited: Duration,
+    packets: u32,
+    told: bool,
+}
+
+impl OutageAlert {
+    /// A game that changes its screen mode or a driver that restarts takes less than this.
+    const PATIENCE: Duration = Duration::from_secs(10);
+    /// Seconds of video after which the recording counts as back.
+    const STEADY_SECS: u32 = 5;
+
+    /// Creates an alert for a recording of `fps` packets per second.
+    pub fn new(fps: u32) -> Self {
+        Self {
+            fps: fps.max(1),
+            waited: Duration::ZERO,
+            packets: 0,
+            told: false,
+        }
+    }
+
+    /// Registers a pause of `wait` before the next attempt. Returns `true` when the user should
+    /// hear that nothing is recorded.
+    pub fn on_waiting(&mut self, wait: Duration) -> bool {
+        self.packets = 0;
+        self.waited = self.waited.saturating_add(wait);
+        self.waited >= Self::PATIENCE && self.tell()
+    }
+
+    /// The same when waiting has already proved useless.
+    pub fn on_hopeless(&mut self) -> bool {
+        self.packets = 0;
+        self.tell()
+    }
+
+    /// Registers that the screen is locked: nothing can be recorded, and nobody expects it.
+    pub fn on_locked(&mut self) {
+        self.packets = 0;
+        self.waited = Duration::ZERO;
+    }
+
+    /// Registers a recorded packet. Returns `true` when the user, having heard of the outage,
+    /// should hear that it is over.
+    pub fn on_packet(&mut self) -> bool {
+        self.packets = self.packets.saturating_add(1);
+        if self.packets < self.fps.saturating_mul(Self::STEADY_SECS) {
+            return false;
+        }
+        self.waited = Duration::ZERO;
+        std::mem::take(&mut self.told)
+    }
+
+    fn tell(&mut self) -> bool {
+        !std::mem::replace(&mut self.told, true)
     }
 }
 
@@ -186,20 +250,63 @@ mod tests {
     }
 
     #[test]
-    fn rebuilds_back_off_and_alert_once_per_outage() {
+    fn rebuilds_back_off_until_recording_lasts() {
         let mut policy = RebuildPolicy::default();
         let steps: Vec<RebuildStep> = (0..7).map(|n| policy.on_failure(n * 10, 60)).collect();
         let backoffs: Vec<u128> = steps.iter().map(|s| s.backoff.as_millis()).collect();
-        assert_eq!(backoffs, [150, 300, 600, 1_200, 2_000, 2_000, 2_000]);
-        let alerts: Vec<bool> = steps.iter().map(|s| s.notify_user).collect();
-        assert_eq!(alerts, [false, false, true, false, false, false, false]);
+        assert_eq!(backoffs, [150, 300, 600, 1_200, 2_400, 4_800, 5_000]);
+        let failing: Vec<bool> = steps.iter().map(|s| s.keeps_failing).collect();
+        assert_eq!(failing, [false, false, true, true, true, true, true]);
 
-        // A session that recorded for a while ends the outage: retries are quick again, and a new
-        // lasting failure alerts again.
+        // A session that recorded for a while ends the outage, and retries are quick again.
         let first = policy.on_failure(300, 60);
         assert_eq!(first.backoff, Duration::from_millis(150));
-        assert!(!first.notify_user);
-        assert!(!policy.on_failure(0, 60).notify_user);
-        assert!(policy.on_failure(0, 60).notify_user);
+        assert!(!first.keeps_failing);
+    }
+
+    fn told_after(alert: &mut OutageAlert, waits: usize) -> usize {
+        (0..waits)
+            .filter(|_| alert.on_waiting(Duration::from_millis(500)))
+            .count()
+    }
+
+    #[test]
+    fn a_short_interruption_is_not_reported() {
+        let mut alert = OutageAlert::new(60);
+        for _ in 0..50 {
+            assert_eq!(told_after(&mut alert, 19), 0);
+            assert!((0..300).all(|_| !alert.on_packet()));
+        }
+    }
+
+    #[test]
+    fn a_lasting_outage_and_its_end_are_each_reported_once() {
+        let mut alert = OutageAlert::new(60);
+        for _ in 0..2 {
+            assert_eq!(told_after(&mut alert, 19), 0);
+            assert_eq!(told_after(&mut alert, 1), 1);
+            assert_eq!(told_after(&mut alert, 100), 0);
+            assert_eq!((0..1_000).filter(|_| alert.on_packet()).count(), 1);
+        }
+    }
+
+    #[test]
+    fn a_recording_that_breaks_again_at_once_is_not_reported_as_back() {
+        let mut alert = OutageAlert::new(60);
+        assert!(alert.on_hopeless());
+        for _ in 0..10 {
+            assert!((0..299).all(|_| !alert.on_packet()));
+            assert!(!alert.on_hopeless(), "told twice about one outage");
+        }
+        assert!((0..300).any(|_| alert.on_packet()));
+    }
+
+    #[test]
+    fn nothing_is_reported_while_the_screen_is_locked() {
+        let mut alert = OutageAlert::new(60);
+        for _ in 0..1_000 {
+            assert_eq!(told_after(&mut alert, 1), 0);
+            alert.on_locked();
+        }
     }
 }

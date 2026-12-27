@@ -689,6 +689,11 @@ impl EngineHandle {
         self.state.notifier.notify_error(title, message);
     }
 
+    /// Delivers good or neutral news to the configured [`Notifier`].
+    pub fn notify_info(&self, title: &str, message: &str) {
+        self.state.notifier.notify_info(title, message);
+    }
+
     /// Starts background capture and buffering synchronously.
     pub fn start_buffer(&self) -> Result<(), RetraceError> {
         self.state.start_buffer()

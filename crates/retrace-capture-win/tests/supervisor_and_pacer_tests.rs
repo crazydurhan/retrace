@@ -22,6 +22,7 @@ struct MockCaptureBackend {
     reinit_hdr_states: VecDeque<bool>,
     reinit_calls: Vec<Option<bool>>,
     hdr_active: bool,
+    screen_withheld: bool,
 }
 
 impl MockCaptureBackend {
@@ -32,6 +33,7 @@ impl MockCaptureBackend {
             reinit_hdr_states: VecDeque::new(),
             reinit_calls: Vec::new(),
             hdr_active: false,
+            screen_withheld: false,
         }
     }
 
@@ -75,6 +77,10 @@ impl CaptureBackend for MockCaptureBackend {
 
     fn is_hdr_active(&self) -> bool {
         self.hdr_active
+    }
+
+    fn is_screen_withheld(&self) -> bool {
+        self.screen_withheld
     }
 }
 
@@ -209,6 +215,52 @@ fn supervisor_retries_failed_reinitialize_before_acquiring_again() {
         })
     );
     assert_eq!(mock.reinit_calls, vec![Some(true), Some(true)]);
+}
+
+#[test]
+fn a_locked_screen_is_waited_for_and_not_reopened() {
+    let mut mock = MockCaptureBackend::scripted(vec![
+        Err(CaptureError::AccessLost),
+        Ok(FakeFrame { pts_us: ClockUs(1) }),
+    ]);
+    let mut sup = CaptureSupervisor::new(100, 500);
+    mock.screen_withheld = true;
+
+    for _ in 0..20 {
+        let step = sup.poll_next(&mut mock);
+        assert_eq!(step.state, ReplayState::Recovering);
+        assert!(step.screen_withheld);
+        assert_eq!(step.backoff_ms, 500);
+    }
+    assert_eq!(mock.reinit_calls, vec![], "opened behind the lock screen");
+
+    mock.screen_withheld = false;
+    let step = sup.poll_next(&mut mock);
+    assert_eq!(step.state, ReplayState::Buffering);
+    assert!(!step.screen_withheld);
+    assert!(step.request_idr_keyframe);
+    assert!(step.frame.is_some());
+    assert_eq!(mock.reinit_calls, vec![None]);
+}
+
+/// Recording must not depend on Windows telling the truth about the lock.
+#[test]
+fn a_screen_that_always_looks_locked_is_still_tried_now_and_then() {
+    let mut mock = MockCaptureBackend::scripted(vec![
+        Err(CaptureError::AccessLost),
+        Ok(FakeFrame { pts_us: ClockUs(1) }),
+    ]);
+    let mut sup = CaptureSupervisor::new(100, 500);
+    mock.screen_withheld = true;
+
+    let waited: u64 = std::iter::from_fn(|| {
+        let step = sup.poll_next(&mut mock);
+        step.frame.is_none().then_some(step.backoff_ms)
+    })
+    .take(1_000)
+    .sum();
+    assert_eq!(waited, 30_000);
+    assert_eq!(sup.state(), ReplayState::Buffering);
 }
 
 #[test]
@@ -402,7 +454,10 @@ fn monitor_selection_resolves_primary_and_explicit_id() {
         select_monitor(&monitors, &CaptureTarget::MonitorId(r"\\.\DISPLAY2".into())).unwrap();
     assert_eq!(secondary.adapter_luid, 0x2002);
 
-    assert!(select_monitor(&monitors, &CaptureTarget::MonitorId("missing".into())).is_none());
+    let unplugged = CaptureTarget::MonitorId(r"\\.\DISPLAY3".into());
+    let stand_in = select_monitor(&monitors, &unplugged).unwrap();
+    assert!(stand_in.is_primary, "the primary monitor stands in");
+    assert!(select_monitor(&[], &unplugged).is_none());
 }
 
 #[test]

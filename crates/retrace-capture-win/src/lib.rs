@@ -43,9 +43,10 @@ pub use dda::{DxgiDda1Capture, EncodeDeviceTarget, create_capture_d3d11_device};
 pub use hdr_tonemap::HdrToneMapper;
 #[cfg(windows)]
 pub use monitor::{
-    ResolvedMonitorOutput, enumerate_adapters, enumerate_monitors, is_hdr_color_space, luid_to_u64,
-    qpc_now_us, query_monitor_is_hdr_fresh, query_monitor_is_hdr_with_factory, query_output_is_hdr,
-    query_sdr_white_level_nits, resolve_dxgi_output,
+    ResolvedMonitorOutput, connected_screens, enumerate_adapters, enumerate_monitors,
+    is_hdr_color_space, is_screen_withheld, luid_to_u64, qpc_now_us, query_monitor_is_hdr_fresh,
+    query_monitor_is_hdr_with_factory, query_output_is_hdr, query_sdr_white_level_nits,
+    resolve_dxgi_output,
 };
 #[cfg(windows)]
 pub use optimus::{OptimusBridge, enable_d3d11_multithread, wrap_d3d11_texture};
@@ -101,16 +102,17 @@ impl CaptureSessionConfig {
 ///
 /// For [`CaptureTarget::PrimaryMonitor`], returns the monitor marked `is_primary` (falling
 /// back to the first monitor if none carries the primary flag). For
-/// [`CaptureTarget::MonitorId`], returns the monitor whose `id` matches exactly.
+/// [`CaptureTarget::MonitorId`], returns the monitor whose `id` matches exactly, or the primary
+/// one while that monitor is not connected.
 pub fn select_monitor<'a>(
     monitors: &'a [MonitorInfo],
     target: &CaptureTarget,
 ) -> Option<&'a MonitorInfo> {
-    match target {
-        CaptureTarget::PrimaryMonitor => monitors
-            .iter()
-            .find(|m| m.is_primary)
-            .or_else(|| monitors.first()),
+    let chosen = match target {
+        CaptureTarget::PrimaryMonitor => None,
         CaptureTarget::MonitorId(id) => monitors.iter().find(|m| m.id == *id),
-    }
+    };
+    chosen
+        .or_else(|| monitors.iter().find(|m| m.is_primary))
+        .or_else(|| monitors.first())
 }
