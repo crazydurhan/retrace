@@ -1,9 +1,18 @@
 //! Looks for a newer release on GitHub.
 //!
 //! The release page redirects to the newest version, so a single request that sends nothing about
-//! the user is enough. Nothing is downloaded or installed.
+//! the user is enough. [`package`] downloads its installer.
+
+mod github;
+pub mod package;
+
+use std::path::PathBuf;
 
 use retrace_core::tr;
+
+use crate::state::default_data_dir;
+
+use self::package::{DownloadError, Package, PublicKey, Transfer};
 
 /// Opens the newest release in a browser.
 pub const RELEASE_PAGE: &str = "https://github.com/crazydurhan/retrace/releases/latest";
@@ -94,86 +103,30 @@ pub fn notes_of_this_version() -> String {
 
 /// Asks for the newest version. Blocks until GitHub answers.
 pub fn look() -> UpdateCheck {
-    UpdateCheck::from_answer(newest_release_address(), env!("CARGO_PKG_VERSION"))
+    let found =
+        UpdateCheck::from_answer(github::newest_release_address(), env!("CARGO_PKG_VERSION"));
+    if found == UpdateCheck::UpToDate {
+        // The installer of this version has done its work.
+        package::remove_others(&download_dir(), None);
+    }
+    found
 }
 
-#[cfg(not(windows))]
-fn newest_release_address() -> std::io::Result<String> {
-    Err(std::io::ErrorKind::Unsupported.into())
+/// Installers are large, so they stay out of the profile that Windows may copy between computers.
+fn download_dir() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .filter(|dir| !dir.is_empty())
+        .map_or_else(default_data_dir, |dir| PathBuf::from(dir).join("Retrace"))
+        .join("updates")
 }
 
-#[cfg(windows)]
-fn newest_release_address() -> std::io::Result<String> {
-    use std::ffi::c_void;
-    use std::io;
-
-    use windows::Win32::Networking::WinHttp::{
-        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_OPTION_REDIRECT_POLICY,
-        WINHTTP_OPTION_REDIRECT_POLICY_NEVER, WINHTTP_QUERY_LOCATION, WinHttpCloseHandle,
-        WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders,
-        WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
-    };
-    use windows::core::{PCWSTR, w};
-
-    struct Handle(*mut c_void);
-
-    impl Handle {
-        fn new(raw: *mut c_void) -> io::Result<Self> {
-            if raw.is_null() {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(Self(raw))
-        }
-    }
-
-    impl Drop for Handle {
-        fn drop(&mut self) {
-            unsafe {
-                let _ = WinHttpCloseHandle(self.0);
-            }
-        }
-    }
-
-    const TIMEOUT_MS: i32 = 10_000;
-
-    unsafe {
-        let session = Handle::new(WinHttpOpen(
-            w!("Retrace"),
-            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-            PCWSTR::null(),
-            PCWSTR::null(),
-            0,
-        ))?;
-        WinHttpSetTimeouts(session.0, TIMEOUT_MS, TIMEOUT_MS, TIMEOUT_MS, TIMEOUT_MS)?;
-        let server = Handle::new(WinHttpConnect(session.0, w!("github.com"), 443, 0))?;
-        let request = Handle::new(WinHttpOpenRequest(
-            server.0,
-            w!("HEAD"),
-            w!("/crazydurhan/retrace/releases/latest"),
-            PCWSTR::null(),
-            PCWSTR::null(),
-            std::ptr::null(),
-            WINHTTP_FLAG_SECURE,
-        ))?;
-        WinHttpSetOption(
-            Some(request.0),
-            WINHTTP_OPTION_REDIRECT_POLICY,
-            Some(&WINHTTP_OPTION_REDIRECT_POLICY_NEVER.to_ne_bytes()),
-        )?;
-        WinHttpSendRequest(request.0, None, None, 0, 0, 0)?;
-        WinHttpReceiveResponse(request.0, std::ptr::null_mut())?;
-        let mut address = [0u16; 1024];
-        let mut bytes = size_of_val(&address) as u32;
-        WinHttpQueryHeaders(
-            request.0,
-            WINHTTP_QUERY_LOCATION,
-            PCWSTR::null(),
-            Some(address.as_mut_ptr().cast()),
-            &mut bytes,
-            std::ptr::null_mut(),
-        )?;
-        Ok(String::from_utf16_lossy(&address[..bytes as usize / 2]))
-    }
+/// Downloads the installer of `version` from GitHub. Blocks until it is there.
+pub fn download(
+    version: &str,
+    key: &PublicKey,
+    transfer: &Transfer,
+) -> Result<Package, DownloadError> {
+    package::download(&github::fetch, &download_dir(), version, key, transfer)
 }
 
 #[cfg(test)]
@@ -219,15 +172,5 @@ mod tests {
         assert!(!is_newer("0.1.9", "0.2.0"));
         assert!(!is_newer("0.2", "0.1.0"));
         assert!(!is_newer("0.2.0.1", "0.1.0"));
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn github_names_the_newest_release() {
-        match newest_release_address() {
-            Ok(address) => assert!(version_in(&address).is_some(), "{address}"),
-            // Only CI is sure to be online.
-            Err(err) => assert!(std::env::var_os("CI").is_none(), "{err}"),
-        }
     }
 }

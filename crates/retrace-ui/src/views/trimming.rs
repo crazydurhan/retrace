@@ -20,7 +20,7 @@ fn trimming_label(done: u32) -> String {
     tr!("Trimming {done}", "Kırpılıyor {done}")
 }
 
-fn progress_bar(id: &'static str, done: u32, label: Option<String>) -> Div {
+pub fn progress_bar(id: &'static str, done: u32, label: Option<String>) -> Div {
     // A label has to stay legible on both sides of the edge.
     let fill = match label {
         Some(_) => theme::key(),

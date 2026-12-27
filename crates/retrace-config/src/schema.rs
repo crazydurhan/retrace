@@ -89,6 +89,8 @@ pub struct GeneralConfig {
     pub start_minimized: bool,
     /// Ask GitHub for a newer version when the window opens.
     pub check_for_updates: bool,
+    /// Download a newer version that was found, without installing it.
+    pub download_updates: bool,
     /// Preferred UI language code (`"auto"`, `"tr"`, `"en"`).
     pub language: String,
     /// Whether the window has shown its first setup. A file without this value comes from a
@@ -109,6 +111,7 @@ impl Default for GeneralConfig {
             record_in_games: false,
             start_minimized: true,
             check_for_updates: true,
+            download_updates: true,
             language: "auto".to_string(),
             setup_done: false,
         }

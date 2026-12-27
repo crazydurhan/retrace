@@ -2,6 +2,7 @@
 //! description on the left and its control on the right.
 
 use gpui_kit::component::Disableable;
+use gpui_kit::component::button::Button;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::switch::Switch;
@@ -26,12 +27,14 @@ use retrace_ui::settings::{
 use retrace_ui::state::{ConnectionStatus, format_span, track_label};
 use retrace_ui::theme;
 use retrace_ui::trouble::{Problem, Remedy};
+use retrace_ui::updates::package::built_in_key;
 use retrace_ui::updates::{self, UpdateCheck};
 
 use crate::app::RetraceApp;
 use crate::views::motion::{self, Glide};
 use crate::views::notices::{Notice, NoticeKind, notice, problem_notices};
 use crate::views::scroll::scroll_area;
+use crate::views::trimming::progress_bar;
 use crate::views::widgets::{
     KeyExt, group_title, heading, key, note, option, option_group, text_key, unavailable_option,
 };
@@ -2345,27 +2348,58 @@ fn render_notifications_section(
 fn render_updates_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoElement {
     let check = &app.state.update_check;
     let version = env!("CARGO_PKG_VERSION");
+    let general = &app.settings.draft.general;
 
-    let mut keys = div()
+    let newer = match check {
+        UpdateCheck::Newer(version) => Some(version.as_str()),
+        _ => None,
+    };
+    let download = &app.update_download;
+    let status = newer
+        .and_then(|version| download.describe(version))
+        .unwrap_or_else(|| check.describe());
+    let offers_page = newer.is_some() && !download.is_ready() && download.percent().is_none();
+
+    let keys = div()
         .flex()
         .flex_wrap()
         .items_center()
-        .gap(px(theme::space_sm()));
-    if matches!(check, UpdateCheck::Newer(_)) {
-        keys = keys.child(
+        .gap(px(theme::space_sm()))
+        .children(download.percent().map(|done| {
+            let label = percent(done);
+            progress_bar(
+                "upd-progress",
+                done,
+                Some(tr!("Downloading {label}", "İndiriliyor {label}")),
+            )
+            .w(px(190.0))
+            .h(px(36.0))
+        }))
+        .children(download.percent().map(|_| {
+            text_key("upd-cancel", tr("Cancel", "İptal"))
+                .on_click(cx.listener(|this, _, _, cx| this.cancel_update_download(cx)))
+        }))
+        .children(
+            download
+                .is_ready()
+                .then(|| start_installer_key("upd-install", app, cx)),
+        )
+        .children((newer.is_some() && download.can_start()).then(|| {
+            key("upd-download", tr("Download", "İndir"))
+                .on_click(cx.listener(|this, _, _, cx| this.download_update(cx)))
+        }))
+        .children(offers_page.then(|| {
             key(
                 "upd-open-release",
                 tr("Open download page", "İndirme sayfasını aç"),
             )
-            .on_click(|_, _, cx| cx.open_url(updates::RELEASE_PAGE)),
-        );
-    }
-    let keys = keys
-        .child(
+            .on_click(|_, _, cx| cx.open_url(updates::RELEASE_PAGE))
+        }))
+        .children(newer.is_none().then(|| {
             key("upd-check-now", tr("Check now", "Şimdi denetle"))
                 .disabled(*check == UpdateCheck::Running)
-                .on_click(cx.listener(|this, _, _, cx| this.look_for_update_now(cx))),
-        )
+                .on_click(cx.listener(|this, _, _, cx| this.look_for_update(cx)))
+        }))
         .child(
             text_key("upd-notes", tr("What's new", "Yenilikler"))
                 .on_click(|_, _, cx| cx.open_url(&updates::notes_of_this_version())),
@@ -2396,24 +2430,49 @@ fn render_updates_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> imp
                                     .font_weight(FontWeight::MEDIUM)
                                     .child(format!("Retrace {version}")),
                             )
-                            .child(note(check.describe())),
+                            .child(note(status)),
                     )
                     .child(keys),
             )),
         )
         .child(
-            section(tr("Automatic", "Otomatik")).child(setting_switch_row(
-                "upd-check-for-updates",
-                tr("Look for new versions", "Yeni sürümleri denetle"),
-                tr(
-                    "Asks GitHub when this window opens, and tells you on the dashboard. Nothing is downloaded by itself.",
-                    "Bu pencere açılınca GitHub'a sorar ve ana sayfada haber verir. Kendiliğinden bir şey indirmez.",
-                ),
-                app.settings.draft.general.check_for_updates,
-                cx,
-                |config| &mut config.general.check_for_updates,
-            )),
+            section(tr("Automatic", "Otomatik"))
+                .child(setting_switch_row(
+                    "upd-check-for-updates",
+                    tr("Look for new versions", "Yeni sürümleri denetle"),
+                    tr(
+                        "Asks GitHub when this window opens, and tells you on the dashboard.",
+                        "Bu pencere açılınca GitHub'a sorar ve ana sayfada haber verir.",
+                    ),
+                    general.check_for_updates,
+                    cx,
+                    |config| &mut config.general.check_for_updates,
+                ))
+                .children(built_in_key().is_some().then(|| {
+                    switch_row(
+                        tr("Download new versions", "Yeni sürümleri indir"),
+                        tr(
+                            "About 50 MB, in the background. Nothing is installed until you say so.",
+                            "Yaklaşık 50 MB, arka planda. Sen istemeden kurulmaz.",
+                        ),
+                        Switch::new("upd-download-updates")
+                            .checked(general.check_for_updates && general.download_updates)
+                            .disabled(!general.check_for_updates)
+                            .on_click(switch(cx, |config| &mut config.general.download_updates)),
+                    )
+                })),
         )
+}
+
+/// Opens the installer of a new version that has been downloaded.
+pub fn start_installer_key(
+    id: &'static str,
+    app: &RetraceApp,
+    cx: &mut Context<RetraceApp>,
+) -> Button {
+    key(id, tr("Start the installer", "Kurulumu başlat"))
+        .disabled(app.trim_job.is_some())
+        .on_click(cx.listener(|this, _, _, cx| this.start_update_installer(cx)))
 }
 
 /// A titled group of settings rows.

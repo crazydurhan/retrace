@@ -10,6 +10,7 @@ mod app;
 mod clip_actions;
 mod settings_actions;
 mod trimming;
+mod updating;
 mod views;
 
 use std::rc::Rc;

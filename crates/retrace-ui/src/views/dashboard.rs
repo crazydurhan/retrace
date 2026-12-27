@@ -20,6 +20,7 @@ use crate::views::library::clip_source;
 use crate::views::motion::{self, arrival, thumbnail};
 use crate::views::notices::{Notice, NoticeKind, dismiss_key, notice, problem_notices};
 use crate::views::scroll::scroll_area;
+use crate::views::settings::start_installer_key;
 use crate::views::widgets::{KeyExt, group_title, heading, key, main_key, note, text_key};
 
 const FLYBACK: Duration = Duration::from_millis(720);
@@ -114,20 +115,30 @@ fn notices(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> Vec<Notice> {
         );
     }
 
-    if let Some(version) = state.available_update.as_deref() {
-        let text = tr!(
-            "Retrace {version} is available.",
-            "Retrace {version} çıktı.",
-        );
+    // While it is downloaded, there is nothing to do yet.
+    if let Some(version) = state.available_update.as_deref()
+        && app.update_download.percent().is_none()
+    {
+        let ready = app.update_download.is_ready();
+        let text = match app.update_download.describe(version) {
+            Some(text) if ready => text,
+            _ => tr!(
+                "Retrace {version} is available.",
+                "Retrace {version} çıktı.",
+            ),
+        };
+        let action = if ready {
+            start_installer_key("install-update-btn", app, cx)
+        } else {
+            key(
+                "open-release-btn",
+                tr("Open download page", "İndirme sayfasını aç"),
+            )
+            .on_click(|_, _, cx| cx.open_url(retrace_ui::updates::RELEASE_PAGE))
+        };
         notices.push(
             notice("update-notice", NoticeKind::Info, text)
-                .child(
-                    key(
-                        "open-release-btn",
-                        tr("Open download page", "İndirme sayfasını aç"),
-                    )
-                    .on_click(|_, _, cx| cx.open_url(retrace_ui::updates::RELEASE_PAGE)),
-                )
+                .child(action)
                 .child(dismiss_key(
                     "dismiss-update",
                     |app| app.state.available_update = None,

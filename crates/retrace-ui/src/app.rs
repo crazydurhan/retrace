@@ -34,12 +34,12 @@ use retrace_ui::settings::{
 use retrace_ui::state::{AppTab, ConnectionStatus, UiAppState, default_data_dir};
 use retrace_ui::theme;
 use retrace_ui::trouble::{Problem, Remedy};
-use retrace_ui::updates::UpdateCheck;
 use retrace_ui::window_state::WindowState;
 
 use crate::clip_actions::{Trash, UNDO_TIME, Undo};
 use crate::settings_actions::{ReplacedSettings, SettingsInputs};
 use crate::trimming::TrimJob;
+use crate::updating::UpdateDownload;
 use crate::views::clips::{render_clips, render_fullscreen_player};
 use crate::views::dashboard::render_dashboard;
 use crate::views::library::{AppChoices, Browser, DragOut, SortChoice, app_choices, render_grid};
@@ -108,7 +108,8 @@ pub struct RetraceApp {
     pub(crate) _gallery_task: Option<Task<()>>,
     pub(crate) _clips_query_task: Option<Task<()>>,
     /// Set once this window has looked for a new version.
-    _update_task: Option<Task<()>>,
+    pub(crate) update_task: Option<Task<()>>,
+    pub(crate) update_download: UpdateDownload,
     _subscriptions: Vec<Subscription>,
 
     // Clip Gallery, D3D11VA Player & Trimmer state
@@ -325,7 +326,8 @@ impl RetraceApp {
             _player_poller: None,
             _gallery_task: None,
             _clips_query_task: None,
-            _update_task: None,
+            update_task: None,
+            update_download: UpdateDownload::default(),
             _subscriptions: subscriptions,
             clips_filter: ClipsFilterState::default(),
             library: Browser::new(view, sort_select),
@@ -426,7 +428,7 @@ impl RetraceApp {
                         let output_dir_changed =
                             prev_output_dir != app.state.config.replay.output_dir;
                         if app.state.config_loaded {
-                            app.look_for_update(cx);
+                            app.keep_up_to_date(cx);
                         }
                         if output_dir_changed {
                             app.clips_synced_once = false;
@@ -923,34 +925,6 @@ impl RetraceApp {
             trim.set_downmix_to_stereo(downmix);
             cx.notify();
         }
-    }
-
-    /// Looks for a new version once per window, if the user allows it.
-    fn look_for_update(&mut self, cx: &mut Context<Self>) {
-        if self._update_task.is_none() && self.state.config.general.check_for_updates {
-            self.look_for_update_now(cx);
-        }
-    }
-
-    pub(crate) fn look_for_update_now(&mut self, cx: &mut Context<Self>) {
-        if self.state.update_check == UpdateCheck::Running {
-            return;
-        }
-        self.state.update_check = UpdateCheck::Running;
-        cx.notify();
-        self._update_task = Some(cx.spawn(async move |this, cx| {
-            let found = cx
-                .background_executor()
-                .spawn(async { retrace_ui::updates::look() })
-                .await;
-            let _ = this.update(cx, |app, cx| {
-                if let UpdateCheck::Newer(version) = &found {
-                    app.state.available_update = Some(version.clone());
-                }
-                app.state.update_check = found;
-                cx.notify();
-            });
-        }));
     }
 
     pub(crate) fn set_trim_exact(&mut self, exact: bool, cx: &mut Context<Self>) {

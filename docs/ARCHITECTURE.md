@@ -65,6 +65,10 @@ Every text for the user is written next to its Turkish translation, with `tr("Un
 
 The interface trims in the background and writes to a temporary file, which gets its name when it is complete. Cancelling deletes it. Closing the window during a trim keeps it open until the clip is complete, unless the user discards the clip.
 
+## Updates
+
+The window asks GitHub for the newest release and downloads its installer in the background. Each release has a short description with the version, size, and checksum of the installer. The release workflow signs it with a key that only the workflow has, and `installer/update-key.pub` is the other half, built into the app. An installer that does not fit a signed description of the offered version is deleted. The file is checked again right before it runs.
+
 ## Workspace
 
 | Crate | Responsibility |
