@@ -610,7 +610,9 @@ impl SettingsEditorState {
                 }
                 fields
             }
-            SettingsSection::Updates => vec!["check_for_updates", "download_updates"],
+            SettingsSection::Updates => {
+                vec!["check_for_updates", "download_updates", "install_updates"]
+            }
             SettingsSection::Notifications => {
                 let mut fields = vec!["overlay_enabled", "corner", "chime_enabled"];
                 if adv {

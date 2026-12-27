@@ -11,9 +11,12 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use ed25519_compact::Signature;
+use retrace_core::update::{described_version, description_name};
 use sha2::{Digest, Sha256};
 
 pub use ed25519_compact::PublicKey;
+
+use super::is_newer;
 
 /// A description takes far less. A longer answer is something else.
 const MAX_DESCRIPTION_BYTES: usize = 4096;
@@ -59,7 +62,7 @@ pub fn installer_address(version: &str) -> String {
 }
 
 pub fn description_address(version: &str) -> String {
-    asset_address(version, &format!("Retrace-{version}-update.txt"))
+    asset_address(version, &description_name(version))
 }
 
 /// Why there is no installer.
@@ -102,6 +105,7 @@ impl Transfer {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Package {
     pub path: PathBuf,
+    pub version: String,
     size: u64,
     sha256: [u8; 32],
 }
@@ -110,6 +114,11 @@ impl Package {
     /// Whether the file is still the signed one. Takes a moment, as it reads all of it.
     pub fn is_intact(&self) -> bool {
         self.matches_file().unwrap_or(false)
+    }
+
+    /// Makes sure that the installer is not started again without the user.
+    pub fn forget(&self) {
+        let _ = fs::remove_file(self.path.with_file_name(description_name(&self.version)));
     }
 
     fn matches_file(&self) -> io::Result<bool> {
@@ -143,6 +152,7 @@ fn verify(description: &[u8], key: &PublicKey, version: &str, dir: &Path) -> Opt
     }
     Some(Package {
         path: dir.join(installer_name(version)),
+        version: version.to_string(),
         size: value("size")?.parse().ok()?,
         sha256: parse_hex(value("sha256")?)?,
     })
@@ -190,8 +200,20 @@ pub fn download(
         }
         fs::rename(&part, &package.path).map_err(DownloadError::Disk)?;
     }
+    fs::write(dir.join(description_name(version)), &description).map_err(DownloadError::Disk)?;
     transfer.percent.store(100, Ordering::Relaxed);
     Ok(package)
+}
+
+/// Finds an installer in `dir` that was downloaded and is for a newer version than `current`.
+pub fn downloaded(dir: &Path, key: &PublicKey, current: &str) -> Option<Package> {
+    fs::read_dir(dir).ok()?.flatten().find_map(|entry| {
+        let name = entry.file_name();
+        let version = described_version(name.to_str()?)?;
+        let description = fs::read(entry.path()).ok()?;
+        let package = verify(&description, key, version, dir)?;
+        (is_newer(version, current) && package.is_intact()).then_some(package)
+    })
 }
 
 fn fetch_installer(
@@ -236,11 +258,12 @@ fn fetch_installer(
     file.sync_all().map_err(DownloadError::Disk)
 }
 
-/// Removes installers of other versions and downloads that were cut off.
+/// Removes installers of other versions, all descriptions, and downloads that were cut off.
 pub(super) fn remove_others(dir: &Path, keep: Option<&PathBuf>) {
     for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
         let name = entry.file_name();
-        let ours = name.to_string_lossy().starts_with("Retrace-Setup-");
+        let name = name.to_string_lossy();
+        let ours = name.starts_with("Retrace-Setup-") || described_version(&name).is_some();
         if ours && Some(&entry.path()) != keep {
             let _ = fs::remove_file(entry.path());
         }

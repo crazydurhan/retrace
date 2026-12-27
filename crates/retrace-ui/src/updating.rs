@@ -3,10 +3,10 @@
 use std::sync::Arc;
 
 use gpui_kit::{Context, Task};
-use retrace_core::{RetraceError, tr};
+use retrace_core::{ReplayState, RetraceError, tr};
 use retrace_ui::trouble::Problem;
 use retrace_ui::updates::package::{DownloadError, Package, Transfer, built_in_key};
-use retrace_ui::updates::{self, UpdateCheck};
+use retrace_ui::updates::{self, After, UpdateCheck};
 
 use crate::app::RetraceApp;
 
@@ -172,9 +172,9 @@ impl RetraceApp {
         }
     }
 
-    /// Opens the installer. It closes Retrace itself, once a clip that is being saved is complete.
-    pub(crate) fn start_update_installer(&mut self, cx: &mut Context<Self>) {
-        // It would close the window in the middle of the trim.
+    /// Installs the update that was downloaded. Retrace closes and comes back as it was.
+    pub(crate) fn restart_and_update(&mut self, cx: &mut Context<Self>) {
+        // The window could not close in the middle of the trim.
         if self.trim_job.is_some() {
             return;
         }
@@ -182,26 +182,27 @@ impl RetraceApp {
             return;
         };
         let package = package.clone();
+        let recording = self
+            .state
+            .connection_status
+            .is_connected()
+            .then(|| self.state.telemetry.state != ReplayState::Stopped);
         cx.spawn(async move |this, cx| {
             let started = cx
                 .background_executor()
-                .spawn(async move {
-                    // Days may have passed since the download.
-                    if !package.is_intact() {
-                        return Ok(false);
-                    }
-                    std::process::Command::new(&package.path)
-                        .spawn()
-                        .map(|_| true)
-                })
+                .spawn(async move { updates::install(&package, After::Reopen { recording }) })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 match started {
-                    Ok(true) => return,
+                    Ok(true) => {
+                        if app.may_close(cx) {
+                            app.remove_window(cx);
+                        }
+                    }
                     Ok(false) => app.update_download = UpdateDownload::None,
                     Err(err) => {
                         tracing::warn!(error = %err, "the installer did not start");
-                        app.report(Problem::new(
+                        app.state.problem = Some(Problem::new(
                             tr(
                                 "The installer did not start. Download it from the release page.",
                                 "Kurulum başlatılamadı. İndirme sayfasından indirip dene.",

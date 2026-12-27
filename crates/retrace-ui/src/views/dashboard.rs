@@ -20,7 +20,7 @@ use crate::views::library::clip_source;
 use crate::views::motion::{self, arrival, thumbnail};
 use crate::views::notices::{Notice, NoticeKind, dismiss_key, notice, problem_notices};
 use crate::views::scroll::scroll_area;
-use crate::views::settings::start_installer_key;
+use crate::views::settings::update_key;
 use crate::views::widgets::{KeyExt, group_title, heading, key, main_key, note, text_key};
 
 const FLYBACK: Duration = Duration::from_millis(720);
@@ -128,7 +128,7 @@ fn notices(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> Vec<Notice> {
             ),
         };
         let action = if ready {
-            start_installer_key("install-update-btn", app, cx)
+            update_key("install-update-btn", app, cx)
         } else {
             key(
                 "open-release-btn",

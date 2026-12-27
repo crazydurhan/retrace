@@ -11,6 +11,8 @@ use std::time::Duration;
 pub const MIN_UPTIME: Duration = Duration::from_secs(60);
 
 const AFTER_CRASH: &str = "--after-crash";
+/// The installer passes this one. See `installer/retrace.iss`.
+const AFTER_UPDATE: &str = "--after-update";
 
 /// Arguments for an engine that takes over from a crashed one.
 pub fn restart_args(was_recording: bool) -> [&'static str; 2] {
@@ -20,12 +22,33 @@ pub fn restart_args(was_recording: bool) -> [&'static str; 2] {
     ]
 }
 
-/// Returns whether the crashed engine was recording when this one takes over from it, and `None`
-/// for a normal start.
-pub fn started_after_crash<S: AsRef<str>>(args: impl IntoIterator<Item = S>) -> Option<bool> {
+/// Why an engine takes over from another one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cause {
+    Crash,
+    /// The installer closed the old engine and replaced its files.
+    Update,
+}
+
+/// What an engine learns about the one it takes over from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Takeover {
+    pub cause: Cause,
+    pub was_recording: bool,
+}
+
+/// Returns what the arguments say about the engine before this one, and `None` for a normal start.
+pub fn takeover<S: AsRef<str>>(args: impl IntoIterator<Item = S>) -> Option<Takeover> {
     let mut args = args.into_iter();
-    args.find(|arg| arg.as_ref() == AFTER_CRASH)?;
-    Some(args.next().is_some_and(|arg| arg.as_ref() == "recording"))
+    let cause = args.find_map(|arg| match arg.as_ref() {
+        AFTER_CRASH => Some(Cause::Crash),
+        AFTER_UPDATE => Some(Cause::Update),
+        _ => None,
+    })?;
+    Some(Takeover {
+        cause,
+        was_recording: args.next().is_some_and(|arg| arg.as_ref() == "recording"),
+    })
 }
 
 #[cfg(windows)]
@@ -232,9 +255,19 @@ mod tests {
 
     #[test]
     fn the_next_engine_learns_whether_to_record() {
-        assert_eq!(started_after_crash(restart_args(true)), Some(true));
-        assert_eq!(started_after_crash(restart_args(false)), Some(false));
-        assert_eq!(started_after_crash(["--after-crash"]), Some(false));
-        assert_eq!(started_after_crash(Vec::<String>::new()), None);
+        let after = |cause, was_recording| {
+            Some(Takeover {
+                cause,
+                was_recording,
+            })
+        };
+        assert_eq!(takeover(restart_args(true)), after(Cause::Crash, true));
+        assert_eq!(takeover(restart_args(false)), after(Cause::Crash, false));
+        assert_eq!(takeover(["--after-crash"]), after(Cause::Crash, false));
+        assert_eq!(takeover(Vec::<String>::new()), None);
+        // As installer/retrace.iss passes them.
+        let updated = |state| takeover(["retrace-engine.exe", "--after-update", state]);
+        assert_eq!(updated("recording"), after(Cause::Update, true));
+        assert_eq!(updated("idle"), after(Cause::Update, false));
     }
 }

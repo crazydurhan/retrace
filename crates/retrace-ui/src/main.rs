@@ -23,6 +23,7 @@ use retrace_config::{ConfigStore, default_config_path};
 use retrace_core::{LOG_DIR_NAME, Language, init_logging, set_language};
 use retrace_ui::state::default_data_dir;
 use retrace_ui::theme;
+use retrace_ui::updates;
 use retrace_ui::window_state::WindowState;
 
 use crate::app::RetraceApp;
@@ -39,8 +40,8 @@ mod singleton {
         CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM,
     };
     use windows::Win32::System::Threading::{
-        CreateMutexW, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-        QueryFullProcessImageNameW,
+        CreateMutexW, OpenMutexW, OpenProcess, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, SYNCHRONIZATION_SYNCHRONIZE,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
@@ -80,6 +81,18 @@ mod singleton {
             }
 
             Some(Self(handle))
+        }
+    }
+
+    /// Whether a window of Retrace is open.
+    pub fn is_window_open() -> bool {
+        let name = windows::core::HSTRING::from(UI_SINGLETON_MUTEX);
+        match unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, &name) } {
+            Ok(handle) => {
+                let _ = unsafe { CloseHandle(handle) };
+                true
+            }
+            Err(_) => false,
         }
     }
 
@@ -248,6 +261,17 @@ fn opening_place(cx: &App) -> (WindowBounds, Option<DisplayId>) {
 
 fn main() {
     init_logging("retrace-ui", &default_data_dir().join(LOG_DIR_NAME));
+
+    let args = std::env::args_os().map(|arg| arg.to_string_lossy().into_owned());
+    if let Some(after) = updates::install_request(args) {
+        // The installer would close a window that the user has just opened.
+        #[cfg(windows)]
+        if singleton::is_window_open() {
+            return;
+        }
+        updates::install_downloaded(after);
+        return;
+    }
 
     #[cfg(windows)]
     let _singleton_guard = match singleton::UiSingletonGuard::try_acquire_or_focus() {

@@ -91,6 +91,8 @@ pub struct GeneralConfig {
     pub check_for_updates: bool,
     /// Download a newer version that was found, without installing it.
     pub download_updates: bool,
+    /// When a downloaded version is installed.
+    pub install_updates: InstallUpdates,
     /// Preferred UI language code (`"auto"`, `"tr"`, `"en"`).
     pub language: String,
     /// Whether the window has shown its first setup. A file without this value comes from a
@@ -112,6 +114,7 @@ impl Default for GeneralConfig {
             start_minimized: true,
             check_for_updates: true,
             download_updates: true,
+            install_updates: InstallUpdates::default(),
             language: "auto".to_string(),
             setup_done: false,
         }
@@ -203,6 +206,29 @@ impl fmt::Display for CornerRadiusStyle {
             Self::Sharp => f.write_str(tr("Sharp", "Keskin")),
             Self::Standard => f.write_str(tr("Standard", "Standart")),
             Self::Rounded => f.write_str(tr("Rounded", "Yuvarlak")),
+        }
+    }
+}
+
+/// When a new version that was downloaded is installed. Either way, never while the user plays.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InstallUpdates {
+    /// When the user asks for it.
+    #[default]
+    OnRequest,
+    /// When the engine starts or quits, so that no recording is lost.
+    OnStartOrQuit,
+}
+
+impl fmt::Display for InstallUpdates {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::OnRequest => f.write_str(tr("When I ask for it", "Ben isteyince")),
+            Self::OnStartOrQuit => f.write_str(tr(
+                "When Retrace starts or quits",
+                "Retrace açılırken ya da kapanırken",
+            )),
         }
     }
 }

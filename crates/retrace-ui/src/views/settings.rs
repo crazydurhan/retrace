@@ -12,9 +12,9 @@ use gpui_kit::{
     ParentElement, StatefulInteractiveElement, Styled, Window, div, point, px,
 };
 use retrace_config::{
-    AccentColor, AudioMode, AudioSourceConfig, ClipsLayout, CornerRadiusStyle, MAX_AUDIO_TRACKS,
-    NotificationCorner, NvencMultipass, NvencPreset, NvencTuning, RetraceConfig, SettingsMode,
-    ThemePreset, UiConfig, UiDensity, VideoProfile,
+    AccentColor, AudioMode, AudioSourceConfig, ClipsLayout, CornerRadiusStyle, InstallUpdates,
+    MAX_AUDIO_TRACKS, NotificationCorner, NvencMultipass, NvencPreset, NvencTuning, RetraceConfig,
+    SettingsMode, ThemePreset, UiConfig, UiDensity, VideoProfile,
 };
 use retrace_core::{
     AudioCodec, CaptureTarget, ContainerFormat, EncoderBackendKind, GpuVendor, RateControl,
@@ -2360,6 +2360,29 @@ fn render_updates_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> imp
         .unwrap_or_else(|| check.describe());
     let offers_page = newer.is_some() && !download.is_ready() && download.percent().is_none();
 
+    let status = if download.is_ready() {
+        let after = tr(
+            "Retrace closes for a moment and opens again. What is in memory now is lost.",
+            "Retrace kısa süre kapanıp yeniden açılır. Şu an bellekte olan kayıt silinir.",
+        );
+        format!("{status} {after}")
+    } else {
+        status
+    };
+
+    let install_options = [InstallUpdates::OnRequest, InstallUpdates::OnStartOrQuit]
+        .into_iter()
+        .enumerate()
+        .map(|(idx, when)| {
+            option(
+                ("upd-install-when", idx),
+                when.to_string(),
+                general.install_updates == when,
+                change(cx, move |config| config.general.install_updates = when),
+            )
+        })
+        .collect::<Vec<_>>();
+
     let keys = div()
         .flex()
         .flex_wrap()
@@ -2382,7 +2405,7 @@ fn render_updates_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> imp
         .children(
             download
                 .is_ready()
-                .then(|| start_installer_key("upd-install", app, cx)),
+                .then(|| update_key("upd-install", app, cx)),
         )
         .children((newer.is_some() && download.can_start()).then(|| {
             key("upd-download", tr("Download", "İndir"))
@@ -2452,27 +2475,34 @@ fn render_updates_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> imp
                     switch_row(
                         tr("Download new versions", "Yeni sürümleri indir"),
                         tr(
-                            "About 50 MB, in the background. Nothing is installed until you say so.",
-                            "Yaklaşık 50 MB, arka planda. Sen istemeden kurulmaz.",
+                            "About 50 MB, in the background.",
+                            "Yaklaşık 50 MB, arka planda.",
                         ),
                         Switch::new("upd-download-updates")
                             .checked(general.check_for_updates && general.download_updates)
                             .disabled(!general.check_for_updates)
                             .on_click(switch(cx, |config| &mut config.general.download_updates)),
                     )
+                }))
+                .children(built_in_key().is_some().then(|| {
+                    field_row(
+                        tr("Install them", "Kurulum zamanı"),
+                        Some(tr(
+                            "Never in the middle of a recording, unless you ask for it.",
+                            "Sen istemedikçe kaydın ortasında kurulmaz.",
+                        )),
+                        None,
+                        option_group(install_options),
+                    )
                 })),
         )
 }
 
-/// Opens the installer of a new version that has been downloaded.
-pub fn start_installer_key(
-    id: &'static str,
-    app: &RetraceApp,
-    cx: &mut Context<RetraceApp>,
-) -> Button {
-    key(id, tr("Start the installer", "Kurulumu başlat"))
+/// Installs a new version that has been downloaded.
+pub fn update_key(id: &'static str, app: &RetraceApp, cx: &mut Context<RetraceApp>) -> Button {
+    key(id, tr("Restart and update", "Yeniden başlat ve güncelle"))
         .disabled(app.trim_job.is_some())
-        .on_click(cx.listener(|this, _, _, cx| this.start_update_installer(cx)))
+        .on_click(cx.listener(|this, _, _, cx| this.restart_and_update(cx)))
 }
 
 /// A titled group of settings rows.

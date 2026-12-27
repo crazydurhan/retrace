@@ -6,9 +6,11 @@
 mod github;
 pub mod package;
 
+use std::io;
 use std::path::PathBuf;
+use std::process::Command;
 
-use retrace_core::tr;
+use retrace_core::{Language, language, tr, update};
 
 use crate::state::default_data_dir;
 
@@ -50,7 +52,7 @@ pub enum UpdateCheck {
 }
 
 impl UpdateCheck {
-    fn from_answer(address: std::io::Result<String>, current: &str) -> Self {
+    fn from_answer(address: io::Result<String>, current: &str) -> Self {
         let address = match address {
             Ok(address) => address,
             Err(err) => {
@@ -112,12 +114,8 @@ pub fn look() -> UpdateCheck {
     found
 }
 
-/// Installers are large, so they stay out of the profile that Windows may copy between computers.
 fn download_dir() -> PathBuf {
-    std::env::var_os("LOCALAPPDATA")
-        .filter(|dir| !dir.is_empty())
-        .map_or_else(default_data_dir, |dir| PathBuf::from(dir).join("Retrace"))
-        .join("updates")
+    update::updates_dir(&default_data_dir())
 }
 
 /// Downloads the installer of `version` from GitHub. Blocks until it is there.
@@ -127,6 +125,88 @@ pub fn download(
     transfer: &Transfer,
 ) -> Result<Package, DownloadError> {
     package::download(&github::fetch, &download_dir(), version, key, transfer)
+}
+
+/// What happens once an update is installed. `installer/retrace.iss` does it, also when the
+/// installation failed and the old version is still there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum After {
+    /// The window opens again. The engine records again if it did, or stays off with `None`.
+    Reopen { recording: Option<bool> },
+    /// The engine starts as it does with Windows.
+    Start,
+    /// Retrace stays closed.
+    Quit,
+}
+
+fn installer_args(after: After, language: Language) -> Vec<&'static str> {
+    // Someone who waits for the window sees the progress.
+    let mut args = vec![match after {
+        After::Reopen { .. } => "/SILENT",
+        After::Start | After::Quit => "/VERYSILENT",
+    }];
+    args.extend(["/SUPPRESSMSGBOXES", "/NORESTART"]);
+    args.push(match language {
+        Language::English => "/LANG=english",
+        Language::Turkish => "/LANG=turkish",
+    });
+    args.push(match after {
+        After::Reopen {
+            recording: Some(true),
+        } => "/UPDATE=recording",
+        After::Reopen {
+            recording: Some(false),
+        } => "/UPDATE=idle",
+        After::Reopen { recording: None } => "/UPDATE=off",
+        After::Start => "/UPDATE=start",
+        After::Quit => "/UPDATE=quit",
+    });
+    if matches!(after, After::Reopen { .. }) {
+        args.push("/WINDOW=1");
+    }
+    args
+}
+
+/// Starts the installer of an update. It closes Retrace, once a clip that is being saved is
+/// complete. Returns `false` if the file is not the signed one any more.
+pub fn install(package: &Package, after: After) -> io::Result<bool> {
+    // Days may have passed since the download.
+    if !package.is_intact() {
+        return Ok(false);
+    }
+    Command::new(&package.path)
+        .args(installer_args(after, language()))
+        .spawn()?;
+    tracing::info!(version = package.version, ?after, "installing an update");
+    Ok(true)
+}
+
+/// Returns what to do after the update if the engine asks to install one.
+pub fn install_request<S: AsRef<str>>(args: impl IntoIterator<Item = S>) -> Option<After> {
+    let mut args = args.into_iter();
+    args.find(|arg| arg.as_ref() == update::INSTALL_ARG)?;
+    match args.next()?.as_ref() {
+        update::WHEN_STARTED => Some(After::Start),
+        update::WHEN_QUIT => Some(After::Quit),
+        _ => None,
+    }
+}
+
+/// Installs the update that was downloaded, for the engine. There is one attempt: if it fails, the
+/// engine that starts again must not try the same forever.
+pub fn install_downloaded(after: After) {
+    let dir = download_dir();
+    let current = env!("CARGO_PKG_VERSION");
+    let package = package::built_in_key().and_then(|key| package::downloaded(&dir, key, current));
+    let Some(package) = package else {
+        // Probably the version that runs now.
+        package::remove_others(&dir, None);
+        return;
+    };
+    package.forget();
+    if let Err(err) = install(&package, after) {
+        tracing::warn!(error = %err, "the installer did not start");
+    }
 }
 
 #[cfg(test)]
@@ -144,6 +224,48 @@ mod tests {
             version_in("https://github.com/crazydurhan/retrace/releases"),
             None
         );
+    }
+
+    #[test]
+    fn the_installer_learns_what_to_start_again() {
+        let args = |after| installer_args(after, Language::Turkish).join(" ");
+        let quiet = "/SUPPRESSMSGBOXES /NORESTART /LANG=turkish";
+        let reopen = |recording| args(After::Reopen { recording });
+        assert_eq!(
+            reopen(Some(true)),
+            format!("/SILENT {quiet} /UPDATE=recording /WINDOW=1")
+        );
+        assert_eq!(
+            reopen(Some(false)),
+            format!("/SILENT {quiet} /UPDATE=idle /WINDOW=1")
+        );
+        // The window starts the engine as usual.
+        assert_eq!(
+            reopen(None),
+            format!("/SILENT {quiet} /UPDATE=off /WINDOW=1")
+        );
+        assert_eq!(
+            args(After::Start),
+            format!("/VERYSILENT {quiet} /UPDATE=start")
+        );
+        assert_eq!(
+            args(After::Quit),
+            format!("/VERYSILENT {quiet} /UPDATE=quit")
+        );
+    }
+
+    #[test]
+    fn the_engine_asks_for_an_update_when_it_starts_or_quits() {
+        assert_eq!(
+            install_request(["ui", "--install-update", "start"]),
+            Some(After::Start)
+        );
+        assert_eq!(
+            install_request(["ui", "--install-update", "quit"]),
+            Some(After::Quit)
+        );
+        assert_eq!(install_request(["ui", "--install-update"]), None);
+        assert_eq!(install_request(["ui"]), None);
     }
 
     #[test]

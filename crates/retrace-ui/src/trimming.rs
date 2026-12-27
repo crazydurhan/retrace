@@ -146,6 +146,10 @@ impl RetraceApp {
 
     fn close_window(&mut self, cx: &mut Context<Self>) {
         self.finish_before_close();
+        self.remove_window(cx);
+    }
+
+    pub(crate) fn remove_window(&self, cx: &mut Context<Self>) {
         let window = self.window;
         // The window cannot go while it is being updated.
         cx.defer(move |cx| {

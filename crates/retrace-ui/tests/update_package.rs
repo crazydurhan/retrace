@@ -7,9 +7,10 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use retrace_core::update::has_update;
 use retrace_ui::updates::package::{
-    DownloadError, Package, PublicKey, Transfer, description_address, download, installer_address,
-    parse_key,
+    DownloadError, Package, PublicKey, Transfer, description_address, download, downloaded,
+    installer_address, parse_key,
 };
 
 const VERSION: &str = "0.3.0";
@@ -149,13 +150,41 @@ fn a_signed_installer_is_downloaded_once() {
     let transfer = Transfer::default();
     let package = site.get(&fixture, &transfer).unwrap();
     assert_eq!(std::fs::read(&package.path).unwrap(), installer());
-    assert_eq!(fixture.files(), ["Retrace-Setup-0.3.0-x64.exe"]);
+    let kept = ["Retrace-0.3.0-update.txt", "Retrace-Setup-0.3.0-x64.exe"];
+    assert_eq!(fixture.files(), kept);
     assert_eq!(transfer.percent(), 100);
     assert_eq!(site.asked.borrow().len(), 2);
 
     // The next window finds it there and only asks for the description.
     assert_eq!(site.get(&fixture, &Transfer::default()).unwrap(), package);
     assert_eq!(site.asked.borrow().len(), 3);
+}
+
+#[test]
+fn a_downloaded_update_is_found_without_a_connection() {
+    let fixture = Fixture::new();
+    let find = |current| downloaded(&fixture.downloads(), &fixture.key, current);
+    assert_eq!(find("0.2.0"), None);
+    assert!(!has_update(&fixture.downloads()));
+
+    let site = fixture.site(VERSION, &installer(), &installer());
+    let package = site.get(&fixture, &Transfer::default()).unwrap();
+    assert!(has_update(&fixture.downloads()));
+    assert_eq!(find("0.2.0"), Some(package.clone()));
+    assert_eq!(find("0.3.0"), None, "it is installed already");
+    assert_eq!(find("0.4.0"), None);
+    let other = Fixture::new();
+    assert_eq!(downloaded(&fixture.downloads(), &other.key, "0.2.0"), None);
+
+    // Only one attempt is made without the user.
+    package.forget();
+    assert!(!has_update(&fixture.downloads()));
+    assert_eq!(find("0.2.0"), None);
+    assert!(package.is_intact());
+
+    site.get(&fixture, &Transfer::default()).unwrap();
+    std::fs::write(&package.path, "changed").unwrap();
+    assert_eq!(find("0.2.0"), None);
 }
 
 #[test]

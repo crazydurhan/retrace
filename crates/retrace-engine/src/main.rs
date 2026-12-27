@@ -187,18 +187,18 @@ mod win_main {
         WgcMonitorCapture, connected_screens, create_capture_d3d11_device, enumerate_adapters,
         enumerate_monitors, is_screen_withheld, luid_to_u64, qpc_now_us, select_monitor,
     };
-    use retrace_config::{AudioConfig, RetraceConfig};
+    use retrace_config::{AudioConfig, InstallUpdates, RetraceConfig};
     use retrace_core::{
         CaptureTarget, ClockUs, EncodedAudioPacket, EncoderBackendKind, GpuVendor, Language,
         MonitorInfo, Notifier, ReplayState, RetraceError, SaveNotification, TracingNotifier,
-        VideoFrame, set_language, tr,
+        VideoFrame, set_language, tr, update,
     };
     use retrace_encode_win::{
         EncoderFactory, EncoderInitParams, WindowsEncoderProvider, probe_gpu_encoders_with_adapters,
     };
     use retrace_engine::autostart;
     use retrace_engine::chime::ChimePlayer;
-    use retrace_engine::crash_restart;
+    use retrace_engine::crash_restart::{self, Cause, Takeover};
     use retrace_engine::filename::is_retrace_process;
     use retrace_engine::game_watch::{self, GameFinder, GameWatch, WatchAction};
     use retrace_engine::hotkey::{GlobalHotkeyService, HotkeyAction, HotkeyEvent};
@@ -1472,15 +1472,34 @@ mod win_main {
         }
     }
 
-    /// How long an engine that takes over waits for the crashed one to be gone.
+    /// Lets the window's program install an update that was downloaded, if the user wants that now.
+    /// It checks the update, and leaves it alone while a window is open.
+    fn install_update_if_wanted(config: &RetraceConfig, when: &str) {
+        if config.general.install_updates != InstallUpdates::OnStartOrQuit
+            || !update::has_update(&update::updates_dir(&default_data_dir()))
+        {
+            return;
+        }
+        let started = std::env::current_exe().and_then(|exe| {
+            std::process::Command::new(exe.with_file_name("retrace-ui.exe"))
+                .args([update::INSTALL_ARG, when])
+                .spawn()
+        });
+        match started {
+            Ok(_) => tracing::info!(when, "a downloaded update may be installed now"),
+            Err(err) => tracing::warn!(error = %err, "could not start the update"),
+        }
+    }
+
+    /// How long an engine that takes over waits for the old one to be gone.
     const TAKEOVER_TIMEOUT: Duration = Duration::from_secs(20);
 
     pub async fn run() -> Result<(), RetraceError> {
         let args = std::env::args_os().map(|arg| arg.to_string_lossy().into_owned());
-        let after_crash = crash_restart::started_after_crash(args);
+        let takeover = crash_restart::takeover(args);
         let mut singleton_guard = SingleInstanceMutex::try_acquire()?;
         let give_up = Instant::now() + TAKEOVER_TIMEOUT;
-        while after_crash.is_some() && singleton_guard.is_none() && Instant::now() < give_up {
+        while takeover.is_some() && singleton_guard.is_none() && Instant::now() < give_up {
             tokio::time::sleep(Duration::from_millis(100)).await;
             singleton_guard = SingleInstanceMutex::try_acquire()?;
         }
@@ -1503,10 +1522,14 @@ mod win_main {
         // The installer and Task Manager change this setting too, so show what Windows will do.
         config.general.start_with_windows = autostart::is_enabled();
         set_language(Language::from_setting(&config.general.language));
-        // After a crash the user is probably in a game: open no window, and record as before.
-        let open_window = after_crash.is_none() && !config.general.start_minimized;
-        let auto_start = after_crash.unwrap_or(config.general.auto_start_buffer)
+        // After a crash the user is probably in a game: open no window, and record as before. After
+        // an update the installer opens the window if it was open.
+        let open_window = takeover.is_none() && !config.general.start_minimized;
+        let auto_start = takeover.map_or(config.general.auto_start_buffer, |t| t.was_recording)
             && !config.general.record_in_games;
+        if takeover.is_none() && !open_window {
+            install_update_if_wanted(&config, update::WHEN_STARTED);
+        }
         let save_hotkey = config.hotkeys.save_replay.clone();
         let hotkey_cfg = config.hotkeys.clone();
 
@@ -1748,6 +1771,8 @@ mod win_main {
                                                                 });
                                                             }
                                                             TrayAction::Exit => {
+                                                                let config = tray_handle.get_config();
+                                                                install_update_if_wanted(&config, update::WHEN_QUIT);
                                                                 tray_handle.request_shutdown();
                                                                 tray_hw.begin_shutdown();
                                                                 let _ = tray_handle.stop_buffer_async().await;
@@ -1835,7 +1860,18 @@ mod win_main {
             tracing::error!(error = %err, "failed to auto-start replay buffer");
         }
 
-        if let Some(was_recording) = after_crash {
+        if let Some(Takeover {
+            cause: Cause::Update,
+            was_recording,
+        }) = takeover
+        {
+            tracing::info!(was_recording, "took over after an update");
+        }
+        if let Some(Takeover {
+            cause: Cause::Crash,
+            was_recording,
+        }) = takeover
+        {
             tracing::warn!(was_recording, "took over from an engine that crashed");
             handle.notify_info(
                 tr("Retrace restarted", "Retrace yeniden başladı"),

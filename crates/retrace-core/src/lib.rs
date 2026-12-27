@@ -7,6 +7,7 @@ pub mod i18n;
 pub mod logging;
 pub mod packet;
 pub mod traits;
+pub mod update;
 
 pub use clock::ClockUs;
 pub use error::{RetraceError, RetraceResult};

@@ -50,7 +50,7 @@ The yellow strip is the recording held in memory, with the present at the right 
 - Closing the window ends the interface. A separate engine keeps recording from the system tray.
 - Uses Windows capture APIs. It does not inject code into games or hook their memory.
 - Checks your shortcuts for conflicts with other apps.
-- Tells you about new versions and downloads them. It asks GitHub when you open the window, and you can turn either off.
+- Tells you about new versions, downloads them, and installs them when you say so. It asks GitHub when you open the window, and you can turn that off.
 
 ## Screenshots
 

@@ -42,13 +42,23 @@ CloseApplications=yes
 RestartApplications=no
 ChangesEnvironment=no
 LicenseFile=LICENSES\FFMPEG-LGPL-2.1.txt
+ShowLanguageDialog=no
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
+Name: "turkish"; MessagesFile: "compiler:Languages\Turkish.isl"
+
+[CustomMessages]
+english.StartupGroup=Startup:
+turkish.StartupGroup=Başlangıç:
+english.AutostartTask=Start in the background when Windows starts
+turkish.AutostartTask=Windows açılınca arka planda başlat
+english.StartEngine=Start the Retrace background engine
+turkish.StartEngine=Retrace'i arka planda başlat
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
-Name: "autostart"; Description: "Start in the background when Windows starts"; GroupDescription: "Startup:"
+Name: "autostart"; Description: "{cm:AutostartTask}"; GroupDescription: "{cm:StartupGroup}"
 
 [Files]
 ; Retrace binaries
@@ -73,7 +83,7 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#UiExe}"; Tasks: desktopicon
 Root: HKCU; Subkey: "{#RunRegKey}"; ValueType: string; ValueName: "{#AppName}"; ValueData: """{app}\{#EngineExe}"""; Flags: uninsdeletevalue; Tasks: autostart; Check: ShouldSetAutostart
 
 [Run]
-Filename: "{app}\{#EngineExe}"; Description: "Start the Retrace background engine"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#EngineExe}"; Description: "{cm:StartEngine}"; Flags: nowait postinstall skipifsilent
 Filename: "{app}\{#UiExe}"; Description: "{cm:LaunchProgram,{#StringChange(AppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent unchecked
 
 [UninstallDelete]
@@ -93,6 +103,7 @@ var
   IsUpgrade: Boolean;
   AutostartWasOn: Boolean;
   AutostartPreselected: Boolean;
+  RetraceWasStopped: Boolean;
 
 function OpenEvent(DesiredAccess: LongWord; InheritHandle: BOOL; Name: String): THandle;
   external 'OpenEventW@kernel32.dll stdcall';
@@ -176,7 +187,26 @@ end;
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   StopRunningRetraceProcesses();
+  RetraceWasStopped := True;
   Result := '';
+end;
+
+{ Retrace passes UPDATE and WINDOW when it updates itself. See crates/retrace-ui/src/updates. This
+  also runs after a failed installation, so that the user is not left without a recording. }
+procedure DeinitializeSetup();
+var
+  Update: String;
+  ResultCode: Integer;
+begin
+  if not RetraceWasStopped then
+    Exit;
+  Update := ExpandConstant('{param:UPDATE|}');
+  if (Update = 'recording') or (Update = 'idle') then
+    Exec(ExpandConstant('{app}\{#EngineExe}'), '--after-update ' + Update, '', SW_HIDE, ewNoWait, ResultCode)
+  else if Update = 'start' then
+    Exec(ExpandConstant('{app}\{#EngineExe}'), '', '', SW_HIDE, ewNoWait, ResultCode);
+  if ExpandConstant('{param:WINDOW|0}') = '1' then
+    Exec(ExpandConstant('{app}\{#UiExe}'), '', '', SW_SHOWNORMAL, ewNoWait, ResultCode);
 end;
 
 function InitializeUninstall(): Boolean;
