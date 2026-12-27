@@ -4,16 +4,16 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.4.0)"
+        description: "Release tag (e.g. v0.5.0)"
         required: true
-        default: "v0.4.0"
+        default: "v0.5.0"
       run_id:
-        description: "CI workflow run ID containing Retrace-Setup-0.4.0-x64 artifact"
+        description: "CI workflow run ID containing Retrace-Setup-0.5.0-x64 artifact"
         required: true
       artifact_name:
         description: "Artifact name to publish"
         required: true
-        default: "Retrace-Setup-0.4.0-x64"
+        default: "Retrace-Setup-0.5.0-x64"
       update_description:
         description: "Output of installer/sign-update.sh, if it was signed elsewhere"
         required: false
@@ -81,13 +81,15 @@ jobs:
 
           ### What's new
 
-          - The installer has its own window. Install with the recommended settings, or choose first what to record, which shortcut to use, and where clips go
-          - The microphone is off in a new installation. You turn it on during the installation or in the settings. If you update, your settings stay as they are
-          - The first installation can be cancelled, and problems are explained with what to do about them
-          - Removing Retrace asks in its own window whether to delete your settings. Your clips always stay
-          - The first start is shorter: press the shortcut once and see your first clip
+          - A finished clip is not lost when another program holds the file, and if your clips folder cannot be used, the clip goes to another folder and Retrace tells you where
+          - Retrace warns you before the disk is full
+          - The shortcut also works while you hold Shift or Ctrl to run or crouch
+          - Muting the microphone is shown in the corner, the tray, and the window, and it stays muted after a crash or an update
+          - A separate sound tells you when something goes wrong, such as a clip that could not be saved
+          - Games from Epic, Riot, Xbox, GOG, EA, and Ubisoft are recognized, not only those from Steam
+          - If the settings file cannot be used, Retrace tells you and keeps a copy of a damaged one
 
-          If you have 0.3.0, Retrace offers this version itself. If you have 0.2.0 or older, download and run it by hand once. Your settings and clips are kept.
+          If you have 0.3.0 or newer, Retrace offers this version itself. If you have 0.2.0 or older, download and run it by hand once. Your settings and clips are kept.
 
           ### Highlights
           - Continuous replay buffer in RAM, with no recording to disk until you save a clip
