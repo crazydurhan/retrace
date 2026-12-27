@@ -4,16 +4,11 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.5.0)"
+        description: "Release tag (e.g. v1.2.3)"
         required: true
-        default: "v0.5.0"
       run_id:
-        description: "CI workflow run ID containing Retrace-Setup-0.5.0-x64 artifact"
+        description: "CI workflow run ID that built the installer. All of its checks must have passed"
         required: true
-      artifact_name:
-        description: "Artifact name to publish"
-        required: true
-        default: "Retrace-Setup-0.5.0-x64"
       update_description:
         description: "Output of installer/sign-update.sh, if it was signed elsewhere"
         required: false
@@ -33,11 +28,19 @@ jobs:
       - name: Download installer artifact
         env:
           GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.run_id }}
+          TAG: ${{ inputs.tag }}
         run: |
+          # The installer is there before the tests are done.
+          RESULT="$(gh run view "$RUN_ID" -R "$GITHUB_REPOSITORY" --json conclusion -q .conclusion)"
+          if [ "$RESULT" != success ]; then
+            echo "Run $RUN_ID has not passed all checks: '$RESULT'" >&2
+            exit 1
+          fi
           mkdir -p release-assets
-          gh run download "${{ inputs.run_id }}" \
-            -R "${{ github.repository }}" \
-            -n "${{ inputs.artifact_name }}" \
+          gh run download "$RUN_ID" \
+            -R "$GITHUB_REPOSITORY" \
+            -n "Retrace-Setup-${TAG#v}-x64" \
             -D release-assets
           ls -lh release-assets
 

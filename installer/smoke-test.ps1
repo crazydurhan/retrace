@@ -8,6 +8,10 @@ param(
     [Parameter(Mandatory)][string]$Setup,
     # An older release to update from.
     [Parameter(Mandatory)][string]$OldSetup,
+    # The compiled test `real_update` of retrace-ui.
+    [Parameter(Mandatory)][string]$UpdateTest,
+    # Each part starts and ends without an installed Retrace, so they can run on two computers.
+    [ValidateSet("Window", "Update", "All")][string]$Part = "All",
     # Folder for pictures of the setup window.
     [string]$Pictures = $env:TEMP
 )
@@ -17,6 +21,7 @@ $ErrorActionPreference = "Stop"
 
 $App = Join-Path $env:LOCALAPPDATA "Programs\Retrace"
 $Logs = Join-Path $env:APPDATA "Retrace\logs"
+$Config = Join-Path $env:APPDATA "Retrace\config.toml"
 $RunKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
 $Pipe = "retrace-ipc-$((Get-Process -Id $PID).SessionId)"
 
@@ -175,9 +180,8 @@ function Install-InWindow([string]$Name, [int[][]]$Clicks) {
     Assert ((Get-SetupWindow) -eq 0) "the setup window is gone"
 }
 
-try {
-    New-Item -ItemType Directory -Force -Path $Pictures | Out-Null
-
+# Retrace's own windows, for installing and removing.
+function Test-Windows {
     # The setup window: closed again, opened twice, and broken.
     $p = Open-Setup
     $second = Start-Process -FilePath $Setup -PassThru
@@ -194,7 +198,6 @@ try {
     $leftovers = @(Get-Leftovers)
 
     # Cancelled while files are being copied.
-    $config = Join-Path $env:APPDATA "Retrace\config.toml"
     $p = Open-Setup
     $window = Get-SetupWindow
     Invoke-Click $window 600 359
@@ -203,7 +206,7 @@ try {
     Invoke-Click $window 430 500
     Start-Sleep -Milliseconds 300
     Save-Picture $window "cancel-1"
-    Assert (Wait-Until { -not (Test-Path -LiteralPath $App) -and -not (Test-Path -Path $config) }) "cancelling takes everything back"
+    Assert (Wait-Until { -not (Test-Path -LiteralPath $App) -and -not (Test-Path -Path $Config) }) "cancelling takes everything back"
     Start-Sleep -Seconds 2
     Save-Picture $window "cancel-2"
     Assert (-not (Test-Autostart)) "autostart too"
@@ -238,7 +241,7 @@ try {
     Start-Sleep -Milliseconds 300
     Save-Picture $window "remove-2"
     Assert (Wait-Until { -not (Test-Path -LiteralPath $App) }) "Retrace is removed"
-    Assert (Wait-Until { -not (Test-Path -Path $config) -and -not (Test-Path -Path $Logs) }) "its settings are gone"
+    Assert (Wait-Until { -not (Test-Path -Path $Config) -and -not (Test-Path -Path $Logs) }) "its settings are gone"
     Assert (Test-Path -Path $clip) "the clips stay"
     Remove-Item -Path $clip
     Start-Sleep -Seconds 2
@@ -266,28 +269,31 @@ try {
     Install-InWindow "install" @(, @(600, 359))
     Assert (Test-Autostart) "the recommended settings register autostart"
     Assert (-not (Test-Path -LiteralPath $icon)) "they put no icon on the desktop"
-    Assert ((Get-Content -Path $config -Raw) -match "duration_secs = 60\b") "the answers are in the settings"
+    Assert ((Get-Content -Path $Config -Raw) -match "duration_secs = 60\b") "the answers are in the settings"
     Install-InWindow "again" @(, @(600, 415))
     Get-Process -Name "retrace-ui" | Stop-Process -Force
     Invoke-Setup (Join-Path $App "unins000.exe")
     Assert (Wait-Until { -not (Test-Path -LiteralPath (Join-Path $App "retrace-engine.exe")) }) "it can be uninstalled"
-    Remove-Item -Path $config
+    Remove-Item -Path $Config
 
     # Choose my settings, 2 min, continue, continue, no autostart, desktop icon, install.
     Install-InWindow "ask" @(@(600, 418), @(733, 286), @(780, 560), @(780, 560), @(798, 192), @(798, 270), @(790, 560))
     Assert (-not (Test-Autostart)) "autostart can be declined"
     Assert (Test-Path -LiteralPath $icon) "an icon on the desktop can be asked for"
-    Assert ((Get-Content -Path $config -Raw) -match "duration_secs = 120\b") "the chosen length is in the settings"
+    Assert ((Get-Content -Path $Config -Raw) -match "duration_secs = 120\b") "the chosen length is in the settings"
     Get-Process -Name "retrace-ui" | Stop-Process -Force
     Invoke-Setup (Join-Path $App "unins000.exe")
     Assert (Wait-Until { -not (Test-Path -LiteralPath (Join-Path $App "retrace-engine.exe")) }) "it can be uninstalled again"
     Assert (-not (Test-Path -LiteralPath $icon)) "the icon is gone too"
     Get-ChildItem -Path $Logs -Filter "retrace-engine.*.log" | Remove-Item
+}
 
+# Silent installations and updates.
+function Test-Updates {
     # From the last release to this version, by the code that the window runs.
     Invoke-Setup $OldSetup
-    New-Item -ItemType Directory -Force -Path (Split-Path $config) | Out-Null
-    Set-Content -Path $config -Value "[video]`nfps = 48"
+    New-Item -ItemType Directory -Force -Path (Split-Path $Config) | Out-Null
+    Set-Content -Path $Config -Value "[video]`nfps = 48"
     $engine = @(Start-Engine)[-1]
     $old = Get-Hashes
 
@@ -301,11 +307,11 @@ try {
     Assert (Wait-Until { Test-Running "retrace-engine" }) "the old version starts again"
 
     $env:RETRACE_TEST_SETUP = (Resolve-Path $Setup).Path
-    cargo test --workspace --test real_update -- --ignored | Out-Host
+    & $UpdateTest --ignored | Out-Host
     Assert ($LASTEXITCODE -eq 0) "the window's code installs the update"
     Assert ((Get-Hashes) -ne $old) "the files are the new ones"
     Assert (Test-Takeover "was_recording.*true") "the new engine records again"
-    Assert ((Get-Content -Path $config -Raw) -match "fps = 48") "the settings are kept"
+    Assert ((Get-Content -Path $Config -Raw) -match "fps = 48") "the settings are kept"
     $attempt = Join-Path $env:LOCALAPPDATA "Retrace\updates\installing.txt"
     Assert (Wait-Until { (Test-Running "retrace-ui") -and -not (Test-Path -Path $attempt) }) "the window opens and tells that it worked"
     Get-Process -Name "retrace-ui" | Stop-Process -Force
@@ -353,6 +359,12 @@ try {
     Assert (Wait-Until { -not (Test-Path -LiteralPath (Join-Path $App "retrace-engine.exe")) }) "uninstalling removes the app"
     Assert ($engine.WaitForExit(5000)) "uninstalling closes the engine"
     Assert (-not (Test-Autostart)) "uninstalling removes autostart"
+}
+
+try {
+    New-Item -ItemType Directory -Force -Path $Pictures | Out-Null
+    if ($Part -ne "Update") { Test-Windows }
+    if ($Part -ne "Window") { Test-Updates }
 } catch {
     Get-ChildItem -Path $Logs -Filter "installer.log" -ErrorAction SilentlyContinue | Get-Content -Tail 60
     Get-ChildItem -Path $Logs -Filter "retrace-setup.*.log" -ErrorAction SilentlyContinue | Get-Content -Tail 40

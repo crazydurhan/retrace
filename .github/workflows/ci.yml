@@ -11,6 +11,8 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # Enough for the lines in a backtrace. Full debug information makes linking and the cache slow.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 jobs:
   linux:
@@ -70,9 +72,13 @@ jobs:
           RUSTDOCFLAGS: "-D warnings"
         run: cargo doc --no-deps --workspace
 
-  windows:
-    name: Windows MSVC (build, headless tests, Inno Setup)
+  windows-tests:
+    name: Windows tests
     runs-on: windows-latest
+    env:
+      # scripts/dev.ps1 has the same values.
+      RUSTFLAGS: "-C link-arg=/STACK:16777216"
+      RUST_MIN_STACK: "16777216"
     defaults:
       run:
         shell: pwsh
@@ -82,18 +88,57 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Setup LLVM (libclang for bindgen) and Inno Setup 6
+      - name: Use the installed LLVM (libclang for bindgen)
         run: |
           if (-not (Test-Path "C:\Program Files\LLVM\bin\libclang.dll")) {
             choco install llvm --no-progress -y
           }
-          choco install innosetup --no-progress -y
+          "LIBCLANG_PATH=C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
+
+      - name: Get the pinned LGPL-only FFmpeg build
+        run: |
+          $ffmpegRoot = ./scripts/get-ffmpeg.ps1 -CacheDir (Join-Path $env:RUNNER_TEMP "ffmpeg")
+          $ffmpegBin = Join-Path $ffmpegRoot "bin"
+          "FFMPEG_DIR=$ffmpegRoot" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "FFMPEG_BIN_DIR=$ffmpegBin" | Out-File -FilePath $env:GITHUB_ENV -Append
+          $ffmpegBin | Out-File -FilePath $env:GITHUB_PATH -Append
+
+      - name: Run workspace unit/integration tests
+        timeout-minutes: 25
+        run: cargo test --workspace --no-fail-fast
+
+  windows-installer:
+    name: Windows installer
+    runs-on: windows-latest
+    outputs:
+      version: ${{ steps.package.outputs.version }}
+    env:
+      # scripts/dev.ps1 has the same values.
+      RUSTFLAGS: "-C link-arg=/STACK:16777216"
+      RUST_MIN_STACK: "16777216"
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Use the installed LLVM (libclang for bindgen)
+        run: |
+          if (-not (Test-Path "C:\Program Files\LLVM\bin\libclang.dll")) {
+            choco install llvm --no-progress -y
+          }
           "LIBCLANG_PATH=C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_ENV -Append
           "C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
 
@@ -117,49 +162,96 @@ jobs:
         run: dev.cmd -Check -Installer < nul
 
       - name: Build release workspace (MSVC)
-        env:
-          RUSTFLAGS: "-C link-arg=/STACK:16777216"
-          RUST_MIN_STACK: "16777216"
         run: cargo build --release --workspace
 
-      - name: Run workspace unit/integration tests
-        timeout-minutes: 20
-        env:
-          RUSTFLAGS: "-C link-arg=/STACK:16777216"
-          RUST_MIN_STACK: "16777216"
-        run: cargo test --workspace --no-fail-fast
-
       - name: Audit LGPL FFmpeg DLLs and package Inno Setup installer
+        id: package
         run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup --no-progress -y
+          }
           pwsh -NoProfile -ExecutionPolicy Bypass -File installer/bundle-windows.ps1 `
             -FfmpegBinDir "$env:FFMPEG_BIN_DIR" `
             -SkipBuild `
             -RequireImportScan
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $setup = @(Get-ChildItem installer/Output/Retrace-Setup-*-x64.exe)[0].Name
+          "version=$($setup -replace '^Retrace-Setup-(.+)-x64\.exe$', '$1')" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
 
-      - name: Install, upgrade, and uninstall
+      - name: Upload Windows setup installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Retrace-Setup-${{ steps.package.outputs.version }}-x64
+          path: installer/Output/Retrace-Setup-${{ steps.package.outputs.version }}-x64.exe
+          compression-level: 0
+          if-no-files-found: error
+
+      # After packaging, because it may build the programs again with features of the tests.
+      - name: Build the update test
+        run: |
+          $built = cargo test --release --workspace --test real_update --no-run --message-format=json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $test = $built | ConvertFrom-Json | Where-Object { $_.reason -eq "compiler-artifact" -and $_.target.name -eq "real_update" }
+          Copy-Item -LiteralPath $test.executable -Destination real_update.exe
+
+      - name: Upload the update test
+        uses: actions/upload-artifact@v4
+        with:
+          name: update-test
+          path: real_update.exe
+          retention-days: 1
+          if-no-files-found: error
+
+  windows-install:
+    name: Install, update, and uninstall (${{ matrix.part }})
+    needs: windows-installer
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [Window, Update]
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Get the pinned LGPL-only FFmpeg build
+        run: |
+          $ffmpegRoot = ./scripts/get-ffmpeg.ps1 -CacheDir (Join-Path $env:RUNNER_TEMP "ffmpeg")
+          $ffmpegBin = Join-Path $ffmpegRoot "bin"
+          "FFMPEG_DIR=$ffmpegRoot" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "FFMPEG_BIN_DIR=$ffmpegBin" | Out-File -FilePath $env:GITHUB_ENV -Append
+          $ffmpegBin | Out-File -FilePath $env:GITHUB_PATH -Append
+
+      - name: Download the installer
+        uses: actions/download-artifact@v4
+        with:
+          name: Retrace-Setup-${{ needs.windows-installer.outputs.version }}-x64
+          path: built
+
+      - name: Download the update test
+        uses: actions/download-artifact@v4
+        with:
+          name: update-test
+          path: built
+
+      - name: Install, update, and uninstall
         timeout-minutes: 15
-        env:
-          RUSTFLAGS: "-C link-arg=/STACK:16777216"
-          RUST_MIN_STACK: "16777216"
         run: |
           $old = Join-Path $env:RUNNER_TEMP "Retrace-Setup-0.4.0-x64.exe"
           Invoke-WebRequest "https://github.com/crazydurhan/retrace/releases/download/v0.4.0/Retrace-Setup-0.4.0-x64.exe" -OutFile $old
           if ((Get-FileHash $old).Hash -ne "a11ab020e291ac1a50b552cc44886bb6aa3eadc54efd4e99ee69413222dc0b1f") {
             throw "This is not the installer of 0.4.0"
           }
-          ./installer/smoke-test.ps1 -Setup installer/Output/Retrace-Setup-0.5.0-x64.exe -OldSetup $old -Pictures setup-pictures
+          $setup = "built/Retrace-Setup-${{ needs.windows-installer.outputs.version }}-x64.exe"
+          ./installer/smoke-test.ps1 -Setup $setup -OldSetup $old -UpdateTest built/real_update.exe -Part ${{ matrix.part }} -Pictures setup-pictures
 
       - name: Upload pictures of the setup window
-        if: always()
+        if: always() && matrix.part == 'Window'
         uses: actions/upload-artifact@v4
         with:
           name: setup-pictures
           path: setup-pictures
           if-no-files-found: ignore
-
-      - name: Upload Windows setup installer artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: Retrace-Setup-0.5.0-x64
-          path: installer/Output/Retrace-Setup-0.5.0-x64.exe
-          if-no-files-found: error

@@ -1,10 +1,10 @@
 ﻿; Retrace — Per-User Inno Setup 6 Installer Script (Windows x64)
-; Produces: installer\Output\Retrace-Setup-0.5.0-x64.exe
+; Produces: installer\Output\Retrace-Setup-<version>-x64.exe
 ; Zero UAC prompt (PrivilegesRequired=lowest), installs to %LocalAppData%\Programs\Retrace.
 ; Bundles only dynamically linked LGPL-2.1+ FFmpeg DLLs (no GPL x264/x265/postproc).
 
 #ifndef AppVersion
-  #define AppVersion "0.5.0"
+  #error Run bundle-windows.ps1, which passes the version of Cargo.toml
 #endif
 
 #ifndef StagingDir

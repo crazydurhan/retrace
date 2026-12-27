@@ -30,6 +30,10 @@ $ErrorActionPreference = "Stop"
 
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $RepoRoot = Resolve-Path (Join-Path $ScriptDir "..")
+if ((Get-Content -LiteralPath (Join-Path $RepoRoot "Cargo.toml") -Raw) -notmatch '(?m)^version = "(?<version>[^"]+)"') {
+    throw "Cargo.toml has no version"
+}
+$Version = $Matches.version
 
 if ([string]::IsNullOrWhiteSpace($FfmpegBinDir)) {
     $envBin = [Environment]::GetEnvironmentVariable("FFMPEG_BIN_DIR")
@@ -235,12 +239,12 @@ $IssPath = Join-Path $ScriptDir "retrace.iss"
 $ResolvedStaging = (Resolve-Path -LiteralPath $StagingDir).Path
 
 Write-Host "==> Compiling Inno Setup installer via $IsccPath..." -ForegroundColor Cyan
-& $IsccPath "/DStagingDir=$ResolvedStaging" $IssPath
+& $IsccPath "/DAppVersion=$Version" "/DStagingDir=$ResolvedStaging" $IssPath
 if ($LASTEXITCODE -ne 0) {
     throw "ISCC.exe failed with exit code $LASTEXITCODE"
 }
 
-$SetupExe = Join-Path $ScriptDir "Output\Retrace-Setup-0.5.0-x64.exe"
+$SetupExe = Join-Path $ScriptDir "Output\Retrace-Setup-$Version-x64.exe"
 if (-not (Test-Path -LiteralPath $SetupExe -PathType Leaf)) {
     throw "Expected installer output not found: $SetupExe"
 }
