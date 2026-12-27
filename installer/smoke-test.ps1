@@ -198,9 +198,8 @@ try {
     $p = Open-Setup
     $window = Get-SetupWindow
     Invoke-Click $window 600 359
-    Start-Sleep -Milliseconds 700
+    Assert (Wait-Until { Test-Path -LiteralPath $App }) "an installation begins"
     Save-Picture $window "cancel-0"
-    Assert (Test-Path -LiteralPath $App) "an installation begins"
     Invoke-Click $window 430 500
     Start-Sleep -Milliseconds 300
     Save-Picture $window "cancel-1"
@@ -214,7 +213,7 @@ try {
     # The window ends while files are being copied.
     $p = Open-Setup
     Invoke-Click (Get-SetupWindow) 600 359
-    Start-Sleep -Milliseconds 700
+    Assert (Wait-Until { Test-Path -LiteralPath $App }) "another installation begins"
     Get-Process -Name "retrace-setup" | Stop-Process -Force
     Assert ($p.WaitForExit(120000)) "an installation goes on without its window"
     Assert (Wait-Until { (Test-Running "retrace-ui") -and (Test-Running "retrace-engine") }) "Retrace opens and records all the same"
