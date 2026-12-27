@@ -14,8 +14,8 @@ use retrace_config::{
     RetraceConfig, SettingsMode, validate_config,
 };
 use retrace_core::{
-    AudioDeviceInfo, EncoderBackendKind, EncoderCapability, GpuAdapterInfo, GpuVendor, MonitorInfo,
-    VideoCodec, tr,
+    AudioDeviceInfo, CaptureTarget, EncoderBackendKind, EncoderCapability, GpuAdapterInfo,
+    GpuVendor, MonitorInfo, VideoCodec, tr,
 };
 use serde_json::Value;
 
@@ -115,8 +115,23 @@ impl SettingsSection {
         }
     }
 
-    /// Whether a change here starts the recording anew.
-    pub fn restarts_recording(self) -> bool {
+    /// What a change here does to the recording in memory.
+    pub fn change_note(self) -> Option<&'static str> {
+        match self {
+            Self::Video | Self::Encoder => Some(tr(
+                "A change starts the recording in memory again.",
+                "Değişiklik, bellekteki kaydı baştan başlatır.",
+            )),
+            Self::Audio => Some(tr(
+                "A change starts the sound in memory again.",
+                "Değişiklik, bellekteki sesi baştan başlatır.",
+            )),
+            _ => None,
+        }
+    }
+
+    /// Whether the choices here depend on the connected devices.
+    pub fn lists_devices(self) -> bool {
         matches!(self, Self::Video | Self::Encoder | Self::Audio)
     }
 
@@ -174,6 +189,18 @@ impl HardwareInventory {
     /// Iterates over WASAPI render endpoints (speakers/headphones).
     pub fn output_devices(&self) -> impl Iterator<Item = &AudioDeviceInfo> {
         self.audio_devices.iter().filter(|d| !d.is_input)
+    }
+
+    /// Returns the chosen monitor when it is not connected, so that the settings can still show it.
+    pub fn missing_monitor<'a>(&self, chosen: &'a CaptureTarget) -> Option<&'a str> {
+        match chosen {
+            CaptureTarget::MonitorId(id)
+                if self.loaded && self.monitors.iter().all(|m| m.id != *id) =>
+            {
+                Some(id)
+            }
+            _ => None,
+        }
     }
 
     /// Returns `true` if any enumerated GPU adapter matches `vendor`.

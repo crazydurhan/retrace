@@ -208,12 +208,9 @@ fn render_settings_header(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> imp
     ]);
 
     let mut description = sec.description().to_string();
-    if sec.restarts_recording() {
+    if let Some(note) = sec.change_note() {
         description.push(' ');
-        description.push_str(tr(
-            "A change starts the recording in memory again.",
-            "Değişiklik, bellekteki kaydı baştan başlatır.",
-        ));
+        description.push_str(note);
     }
 
     div()
@@ -243,7 +240,7 @@ fn render_settings_header(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> imp
                 .gap(px(theme::space_sm()))
                 .flex_shrink_0()
                 // What these sections offer depends on what is plugged in.
-                .children(sec.restarts_recording().then(|| {
+                .children(sec.lists_devices().then(|| {
                     text_key(
                         "settings-refresh-hw-btn",
                         tr("Refresh devices", "Aygıtları yenile"),
@@ -639,6 +636,15 @@ fn render_video_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl 
             change(cx, move |config| {
                 config.video.capture_target = CaptureTarget::MonitorId(id.clone())
             }),
+        ));
+    }
+    if let Some(id) = hw.missing_monitor(&cfg.capture_target) {
+        let name = id.trim_start_matches(r"\\.\");
+        monitor_chips.push(option(
+            ("vid-mon-missing", 0usize),
+            tr!("{name}, not connected", "{name}, bağlı değil"),
+            true,
+            |_, _, _| {},
         ));
     }
 

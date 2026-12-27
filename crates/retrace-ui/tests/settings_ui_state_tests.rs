@@ -2,8 +2,8 @@ use std::time::{Duration, Instant};
 
 use retrace_config::{AudioMode, AudioSourceConfig, RetraceConfig, SettingsMode};
 use retrace_core::{
-    AudioDeviceInfo, EncoderBackendKind, EncoderCapability, GpuAdapterInfo, GpuVendor, MonitorInfo,
-    VideoCodec,
+    AudioDeviceInfo, CaptureTarget, EncoderBackendKind, EncoderCapability, GpuAdapterInfo,
+    GpuVendor, MonitorInfo, VideoCodec,
 };
 use retrace_ui::settings::{
     HardwareInventory, SettingsEditorState, SettingsSection, process_loopback_needs,
@@ -21,6 +21,15 @@ fn settings_editor_gates_process_loopback_and_blocks_invalid_config() {
         Some("Enter 15 to 600 seconds.")
     );
     assert_eq!(editor.section_error_count(SettingsSection::ReplayBuffer), 1);
+}
+
+#[test]
+fn only_a_change_to_the_picture_starts_the_recording_anew() {
+    let note = |section: SettingsSection| section.change_note().unwrap_or_default();
+    assert!(note(SettingsSection::Video).contains("recording in memory"));
+    assert!(note(SettingsSection::Encoder).contains("recording in memory"));
+    assert!(note(SettingsSection::Audio).contains("sound in memory"));
+    assert_eq!(note(SettingsSection::Hotkeys), "");
 }
 
 #[test]
@@ -314,6 +323,13 @@ fn hardware_inventory_filters_devices_backends_and_codecs() {
         ],
         true,
     );
+
+    let chosen = |id: &str| CaptureTarget::MonitorId(id.to_string());
+    assert_eq!(hw.missing_monitor(&chosen("mon-2")), Some("mon-2"));
+    assert_eq!(hw.missing_monitor(&chosen("mon-1")), None);
+    assert_eq!(hw.missing_monitor(&CaptureTarget::PrimaryMonitor), None);
+    let not_loaded = HardwareInventory::default();
+    assert_eq!(not_loaded.missing_monitor(&chosen("mon-2")), None);
 
     assert_eq!(hw.output_devices().count(), 1);
     assert_eq!(hw.input_devices().count(), 1);
