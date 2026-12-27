@@ -644,3 +644,168 @@ fn stats_report_when_memory_cuts_the_replay_short() {
     assert!(!rb.stats().memory_limited);
     assert!(rb.stats().buffered_duration_us >= 10_000_000);
 }
+
+const SEC: i64 = 1_000_000;
+
+/// Pushes `secs` seconds of 50 fps video with a keyframe every two seconds, and sound with it.
+fn record(rb: &mut ReplayRingBuffer, from_us: i64, secs: i64) {
+    for frame in 0..secs * 50 {
+        let pts = from_us + frame * 20_000;
+        let mut pkt = fake_video_pkt(pts, frame % 100 == 0, 100);
+        pkt.duration_us = 20_000;
+        rb.push_video(pkt);
+        rb.push_audio(fake_audio_pkt(0, pts, 10));
+    }
+}
+
+fn longest_still_us(snapshot: &ReplaySnapshot) -> i64 {
+    snapshot
+        .video_packets
+        .windows(2)
+        .map(|pair| pair[1].pts_us.0 - pair[0].pts_us.0)
+        .max()
+        .unwrap_or(0)
+}
+
+#[test]
+fn a_break_longer_than_the_replay_starts_it_over() {
+    let mut rb = make_test_buffer(60, 100_000_000);
+    record(&mut rb, 0, 60);
+    let back = 8 * 3600 * SEC;
+    record(&mut rb, back, 10);
+
+    let snapshot = rb.snapshot(60).unwrap();
+    assert_eq!(snapshot.duration_us(), 10 * SEC as u64);
+    assert_eq!(snapshot.video_packets.len(), 500);
+    assert_eq!(snapshot.audio_packets.len(), 500);
+    assert_eq!(rb.stats().buffered_duration_us, 10 * SEC as u64);
+}
+
+#[test]
+fn a_shorter_break_is_cut_out_and_keeps_what_was_before_it() {
+    let mut rb = make_test_buffer(60, 100_000_000);
+    record(&mut rb, 0, 40);
+    // Sound goes on while there is no picture, for example on the lock screen.
+    for t in 0..30 * 50 {
+        rb.push_audio(fake_audio_pkt(0, 40 * SEC + t * 20_000, 20));
+    }
+    record(&mut rb, 70 * SEC, 10);
+
+    let snapshot = rb.snapshot(60).unwrap();
+    assert_eq!(snapshot.duration_us(), 50 * SEC as u64);
+    assert_eq!(snapshot.video_packets.len(), 50 * 50);
+    assert_eq!(longest_still_us(&snapshot), 20_000);
+
+    assert!(
+        snapshot
+            .audio_packets
+            .iter()
+            .all(|pkt| pkt.data.len() == 10),
+        "sound from the break is left out"
+    );
+    let video: Vec<i64> = snapshot.video_packets.iter().map(|p| p.pts_us.0).collect();
+    let audio: Vec<i64> = snapshot.audio_packets.iter().map(|p| p.pts_us.0).collect();
+    assert_eq!(video, audio, "sound stays in step with the picture");
+}
+
+#[test]
+fn a_second_break_is_cut_out_too() {
+    let mut rb = make_test_buffer(60, 100_000_000);
+    record(&mut rb, 0, 10);
+    record(&mut rb, 20 * SEC, 10);
+    record(&mut rb, 50 * SEC, 10);
+
+    let snapshot = rb.snapshot(60).unwrap();
+    assert_eq!(snapshot.duration_us(), 30 * SEC as u64);
+    assert_eq!(longest_still_us(&snapshot), 20_000);
+    assert_eq!(snapshot.audio_packets.len(), 30 * 50);
+}
+
+#[test]
+fn sound_that_returns_before_the_picture_is_kept() {
+    let mut rb = make_test_buffer(60, 100_000_000);
+    record(&mut rb, 0, 10);
+    // The encoder holds the first frames back, so their sound is here first.
+    for t in 0..50 {
+        rb.push_audio(fake_audio_pkt(0, 40 * SEC + t * 20_000, 30));
+    }
+    rb.push_video(fake_video_pkt(40 * SEC, true, 100));
+
+    let snapshot = rb.snapshot(60).unwrap();
+    let returned: Vec<i64> = snapshot
+        .audio_packets
+        .iter()
+        .filter(|pkt| pkt.data.len() == 30)
+        .map(|pkt| pkt.pts_us.0)
+        .collect();
+    assert_eq!(returned.len(), 50);
+    assert_eq!(returned[0], snapshot.video_packets.last().unwrap().pts_us.0);
+}
+
+#[test]
+fn a_brief_interruption_keeps_its_length_and_its_sound() {
+    let mut rb = make_test_buffer(60, 100_000_000);
+    record(&mut rb, 0, 10);
+    for t in 0..3 * 50 {
+        rb.push_audio(fake_audio_pkt(0, 10 * SEC + t * 20_000, 20));
+    }
+    record(&mut rb, 13 * SEC, 10);
+
+    let snapshot = rb.snapshot(60).unwrap();
+    assert_eq!(snapshot.duration_us(), 23 * SEC as u64);
+    assert_eq!(snapshot.audio_packets.len(), 23 * 50);
+}
+
+#[test]
+fn sound_does_not_pile_up_while_there_is_no_picture() {
+    let mut rb = make_test_buffer(60, 100_000_000);
+    record(&mut rb, 0, 60);
+    let before = rb.stats();
+    for t in 0..3600 * 50 {
+        rb.push_audio(fake_audio_pkt(0, 60 * SEC + t * 20_000, 100));
+        rb.push_audio(fake_audio_pkt(1, 60 * SEC + t * 20_000, 100));
+    }
+    let after = rb.stats();
+    assert_eq!(after.video_packets, before.video_packets);
+    assert!(
+        after.audio_packets - before.audio_packets <= 2 * 6 * 50,
+        "{} more sound packets after an hour",
+        after.audio_packets - before.audio_packets
+    );
+
+    // A clip saved now ends about where the picture does.
+    let snapshot = rb.snapshot(60).unwrap();
+    let last_sound = snapshot.audio_packets.iter().map(|pkt| pkt.pts_us).max();
+    assert!(last_sound.unwrap() <= ClockUs(snapshot.end_pts_us().0 + 5 * SEC));
+}
+
+/// Encoders that use B-frames stamp each packet with the decoding time of an earlier frame, so
+/// the first packets after a pause still carry times from before it.
+#[test]
+fn decoding_times_stay_in_order_across_a_break() {
+    for away_secs in [30, 3600] {
+        let mut rb = make_test_buffer(60, 100_000_000);
+        let mut shown: Vec<i64> = (0..500).map(|n| n * 20_000).collect();
+        shown.extend((0..500).map(|n| (10 + away_secs) * SEC + n * 20_000));
+        for (n, &pts) in shown.iter().enumerate() {
+            let mut pkt = fake_video_pkt(pts, n % 100 == 0, 100);
+            pkt.duration_us = 20_000;
+            pkt.dts_us = ClockUs(if n < 2 { pts - 40_000 } else { shown[n - 2] });
+            rb.push_video(pkt);
+        }
+
+        let packets = rb.snapshot(60).unwrap().video_packets;
+        for pair in packets.windows(2) {
+            assert!(
+                pair[0].dts_us < pair[1].dts_us,
+                "away {away_secs} s: {} then {}",
+                pair[0].dts_us,
+                pair[1].dts_us
+            );
+        }
+        for pkt in &packets {
+            let ahead = pkt.pts_us.0 - pkt.dts_us.0;
+            assert!((0..=60_000).contains(&ahead), "away {away_secs} s: {ahead}");
+        }
+    }
+}

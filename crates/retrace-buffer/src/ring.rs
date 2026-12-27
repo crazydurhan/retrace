@@ -25,6 +25,17 @@ pub struct BufferStats {
     pub memory_limited: bool,
 }
 
+/// A longer pause in the video is cut out, because the picture would stand still for all of it.
+/// Encoders hold frames back too, but never for this long.
+const MAX_STILL_US: ClockUs = ClockUs(5 * ClockUs::MICROS_PER_SEC);
+
+/// A pause that was cut out, on the clock of arriving packets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Pause {
+    length_us: ClockUs,
+    resumed_at_us: ClockUs,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct GopMeta {
     /// Logical monotonic packet sequence number of this GOP's leading IDR keyframe.
@@ -49,6 +60,9 @@ struct GopMeta {
 ///   whole GOPs up to the next IDR keyframe, while always retaining at least the newest GOP.
 /// - Audio packets strictly older than the oldest retained video keyframe PTS are trimmed
 ///   immediately upon GOP eviction so total RAM usage drops promptly.
+/// - A pause in the video (lock screen, sleep, a lost display) never stays in the replay: one as
+///   long as the replay drops what came before it, and a shorter one is cut out by moving later
+///   packets back. Meanwhile only the newest few seconds of sound are retained.
 /// - [`Self::snapshot`] clones only `Arc` handles (zero payload copy) and never mutates the
 ///   ring buffer, allowing rapid back-to-back concurrent saves without blocking capture.
 #[derive(Debug)]
@@ -67,6 +81,9 @@ pub struct ReplayRingBuffer {
     audio_memory_bytes: usize,
     memory_bytes: usize,
     memory_limited: bool,
+    /// Total length of the pauses cut out so far. Arriving timestamps move back by this much.
+    cut_us: ClockUs,
+    latest_pause: Option<Pause>,
 }
 
 impl ReplayRingBuffer {
@@ -93,6 +110,8 @@ impl ReplayRingBuffer {
             audio_memory_bytes: 0,
             memory_bytes: 0,
             memory_limited: false,
+            cut_us: ClockUs::ZERO,
+            latest_pause: None,
         }
     }
 
@@ -103,7 +122,7 @@ impl ReplayRingBuffer {
     /// whenever retaining them exceeds `max_duration_secs` past the next keyframe boundary
     /// or causes total payload bytes to exceed `max_memory_bytes`, while always keeping at
     /// least the newest GOP.
-    pub fn push_video(&mut self, pkt: EncodedVideoPacket) {
+    pub fn push_video(&mut self, mut pkt: EncodedVideoPacket) {
         if self.gops.is_empty() && !pkt.is_keyframe {
             tracing::trace!(
                 pts_us = pkt.pts_us.0,
@@ -112,6 +131,10 @@ impl ReplayRingBuffer {
             );
             return;
         }
+
+        self.remove_pause_before(&pkt);
+        pkt.pts_us = self.replay_time(pkt.pts_us);
+        pkt.dts_us = self.replay_time(pkt.dts_us);
 
         let was_empty = self.gops.is_empty();
         let pkt_seq = self.evicted_video_count + self.video_packets.len() as u64;
@@ -160,7 +183,15 @@ impl ReplayRingBuffer {
     /// immediately. Before the first video keyframe arrives, pre-keyframe audio is retained
     /// up to `max_duration_secs` and `max_memory_bytes` so audio arriving ahead of encoder
     /// lookahead latency is preserved once the first IDR arrives.
-    pub fn push_audio(&mut self, pkt: EncodedAudioPacket) {
+    pub fn push_audio(&mut self, mut pkt: EncodedAudioPacket) {
+        if self
+            .latest_pause
+            .is_some_and(|pause| pkt.pts_us < pause.resumed_at_us)
+        {
+            return;
+        }
+        pkt.pts_us = self.replay_time(pkt.pts_us);
+
         if let Some(oldest_kf_pts) = self.oldest_keyframe_pts_us()
             && pkt.pts_us < oldest_kf_pts
         {
@@ -171,6 +202,12 @@ impl ReplayRingBuffer {
                 "dropping audio packet older than oldest retained video keyframe"
             );
             return;
+        }
+
+        if !self.gops.is_empty() {
+            // Without video nothing is evicted, so the sound of a long pause would pile up.
+            let still_needed = pkt.pts_us.saturating_sub(MAX_STILL_US);
+            self.remove_audio_between(self.latest_video_end_pts_us, still_needed);
         }
 
         let pkt_bytes = pkt.byte_len();
@@ -268,6 +305,8 @@ impl ReplayRingBuffer {
         self.audio_memory_bytes = 0;
         self.memory_bytes = 0;
         self.memory_limited = false;
+        self.cut_us = ClockUs::ZERO;
+        self.latest_pause = None;
     }
 
     /// Takes an immutable, zero-payload-copy [`ReplaySnapshot`] covering `requested_duration_secs`
@@ -277,7 +316,7 @@ impl ReplayRingBuffer {
     /// `latest_video_pts_us - requested_duration_secs` (falling back to the oldest buffered
     /// keyframe when less than `requested_duration_secs` is currently available). Includes only
     /// audio packets with `pts_us >= anchor_pts_us`, merged deterministically by
-    /// `(pts_us, track_index)`.
+    /// `(pts_us, track_index)`, and leaves out sound from long after the video stopped.
     ///
     /// # Errors
     /// Returns [`RetraceError::NoKeyframeAvailable`] when no IDR keyframe has been buffered yet.
@@ -306,21 +345,19 @@ impl ReplayRingBuffer {
         video_packets.extend(self.video_packets.range(start_video_idx..).cloned());
         debug_assert!(video_packets.first().is_some_and(|p| p.is_keyframe));
 
-        let audio_ranges: Vec<(&VecDeque<EncodedAudioPacket>, usize)> = self
+        let audio_end = self.latest_video_end_pts_us.saturating_add(MAX_STILL_US);
+        let audio_ranges: Vec<_> = self
             .audio_queues
             .values()
             .map(|queue| {
-                let start_idx = queue.partition_point(|pkt| pkt.pts_us < anchor_pts_us);
-                (queue, start_idx)
+                let start = queue.partition_point(|pkt| pkt.pts_us < anchor_pts_us);
+                let end = queue.partition_point(|pkt| pkt.pts_us <= audio_end);
+                queue.range(start..end.max(start))
             })
             .collect();
-        let total_audio: usize = audio_ranges
-            .iter()
-            .map(|(queue, start_idx)| queue.len() - *start_idx)
-            .sum();
-        let mut audio_packets = Vec::with_capacity(total_audio);
-        for (queue, start_idx) in audio_ranges {
-            audio_packets.extend(queue.range(start_idx..).cloned());
+        let mut audio_packets = Vec::with_capacity(audio_ranges.iter().map(|r| r.len()).sum());
+        for range in audio_ranges {
+            audio_packets.extend(range.cloned());
         }
         if self.audio_queues.len() > 1 {
             audio_packets.sort_by_key(|pkt| (pkt.pts_us, pkt.track_index));
@@ -389,6 +426,74 @@ impl ReplayRingBuffer {
     #[inline]
     fn max_duration_us(&self) -> i128 {
         i128::from(self.max_duration_secs) * i128::from(ClockUs::MICROS_PER_SEC)
+    }
+
+    /// Where `at`, a timestamp of an arriving packet, lies in the replay.
+    fn replay_time(&self, at: ClockUs) -> ClockUs {
+        let moved = at.saturating_sub(self.cut_us);
+        match self.latest_pause {
+            // The first packets after a pause can still carry decoding times from before it.
+            Some(pause) if at.0 < pause.resumed_at_us.0 - pause.length_us.0 / 2 => {
+                moved.saturating_add(pause.length_us)
+            }
+            _ => moved,
+        }
+    }
+
+    /// Closes the pause between the newest video and `next`, if there is one.
+    fn remove_pause_before(&mut self, next: &EncodedVideoPacket) {
+        if self.gops.is_empty() {
+            return;
+        }
+        let next_pts = self.replay_time(next.pts_us);
+        let length_us = next_pts.saturating_sub(self.latest_video_end_pts_us);
+        if length_us <= MAX_STILL_US {
+            return;
+        }
+
+        self.remove_audio_between(self.latest_video_end_pts_us, next_pts);
+        for queue in self.audio_queues.values_mut() {
+            let returned = queue.partition_point(|pkt| pkt.pts_us < next_pts);
+            for pkt in queue.range_mut(returned..) {
+                pkt.pts_us = pkt.pts_us.saturating_sub(length_us);
+            }
+        }
+        self.cut_us = self.cut_us.saturating_add(length_us);
+        self.latest_pause = Some(Pause {
+            length_us,
+            resumed_at_us: next.pts_us,
+        });
+
+        let starts_over = next.is_keyframe && i128::from(length_us.0) >= self.max_duration_us();
+        if starts_over {
+            self.evicted_video_count += self.video_packets.len() as u64;
+            self.video_packets.clear();
+            self.gops.clear();
+            self.memory_bytes = self.audio_memory_bytes;
+        }
+        tracing::info!(
+            pause_secs = length_us.0 / ClockUs::MICROS_PER_SEC,
+            starts_over,
+            "pause left out of the replay"
+        );
+    }
+
+    /// Drops the sound that starts at `from` or later but before `to`.
+    fn remove_audio_between(&mut self, from: ClockUs, to: ClockUs) {
+        if to <= from {
+            return;
+        }
+        for queue in self.audio_queues.values_mut() {
+            let start = queue.partition_point(|pkt| pkt.pts_us < from);
+            let end = queue.partition_point(|pkt| pkt.pts_us < to);
+            for pkt in queue.drain(start..end) {
+                let bytes = pkt.byte_len();
+                self.audio_memory_bytes = self.audio_memory_bytes.saturating_sub(bytes);
+                self.memory_bytes = self.memory_bytes.saturating_sub(bytes);
+                self.audio_packet_count -= 1;
+            }
+        }
+        self.audio_queues.retain(|_, queue| !queue.is_empty());
     }
 
     fn enforce_limits(&mut self) {
@@ -635,6 +740,29 @@ mod tests {
                 21_333,
             ));
             rb.assert_internal_invariants();
+        }
+
+        // One pause that is cut out, and one that starts the replay over.
+        for base in [30_000_000, 60_000_000] {
+            for (track, at) in [(0, 0), (1, 0), (0, 500_000)] {
+                rb.push_audio(EncodedAudioPacket::new(
+                    track,
+                    vec![0u8; 512],
+                    ClockUs(base + at),
+                    21_333,
+                ));
+                rb.assert_internal_invariants();
+            }
+            for (at, is_keyframe) in [(0, true), (500_000, false)] {
+                rb.push_video(EncodedVideoPacket::new(
+                    vec![0u8; 1024],
+                    ClockUs(base + at),
+                    ClockUs(base + at),
+                    16_667,
+                    is_keyframe,
+                ));
+                rb.assert_internal_invariants();
+            }
         }
     }
 }
