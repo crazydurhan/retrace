@@ -62,6 +62,14 @@ pub enum TrayAction {
 
 /// Formats a concise tooltip reflecting current engine state.
 pub fn format_tray_tooltip(telemetry: &EngineTelemetry) -> String {
+    let state = describe_state(telemetry);
+    if telemetry.mic_muted && telemetry.state != ReplayState::Stopped {
+        return tr!("{state}, microphone muted", "{state}, mikrofon kapalı");
+    }
+    state
+}
+
+fn describe_state(telemetry: &EngineTelemetry) -> String {
     match TrayStatus::from_telemetry(telemetry) {
         TrayStatus::Buffering => {
             let secs = telemetry.buffered_secs.round();

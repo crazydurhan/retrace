@@ -49,7 +49,7 @@ The user is told when nothing could be recorded for ten seconds or several attem
 
 ### After a crash
 
-When the engine crashes, for example inside a graphics driver, it starts a new engine before it ends (`crash_restart.rs`). No second program watches it. The new engine waits for the old one to be gone, records again if the old one did, and tells the user. The log names the file that crashed. An engine that crashes within its first minute is not started again.
+When the engine crashes, for example inside a graphics driver, it starts a new engine before it ends (`crash_restart.rs`). No second program watches it. The new engine waits for the old one to be gone, records again if the old one did, and tells the user. The log names the file that crashed. An engine that crashes within its first minute is not started again. A muted microphone stays muted, after an update too.
 
 At start, the engine checks `gallery.db`. A damaged one is renamed to `gallery.db.damaged`, and the list is built again from the clip files, which are never changed. None of those clips is deleted automatically afterwards. The engine also removes `.retrace.tmp` files older than an hour from the clips folder.
 
@@ -57,7 +57,7 @@ Both processes write daily log files to `%AppData%\Retrace\logs`.
 
 ## Settings and language
 
-The interface writes the settings file as soon as something changes, then tells the engine to load it. A value that is not valid is left out and explained, and the other changes are still saved.
+The interface writes the settings file as soon as something changes, then tells the engine to load it. A value that is not valid is left out and explained, and the other changes are still saved. If the engine cannot use the file when it starts, it runs with the defaults, keeps a copy as `config.toml.bak`, and tells the user.
 
 Every text for the user is written next to its Turkish translation, with `tr("Undo", "Geri al")` or the `tr!` macro for text with values. The language comes from Windows unless the user chooses one. Logs are always in English, so that they can be read in a report.
 

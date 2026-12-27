@@ -6,6 +6,18 @@ use retrace_core::RetraceError;
 /// Embedded 48 kHz 16-bit stereo PCM WAV confirmation chime (`assets/chime.wav`).
 pub const EMBEDDED_CHIME_WAV: &[u8] = include_bytes!("../assets/chime.wav");
 
+/// Its counterpart for when something went wrong, in the same format.
+pub const EMBEDDED_ALERT_WAV: &[u8] = include_bytes!("../assets/alert.wav");
+
+/// What a sound tells the user, who may not see the notification in a full-screen game.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sound {
+    /// A clip was saved.
+    Saved,
+    /// Something went wrong, such as a clip that could not be saved.
+    Problem,
+}
+
 /// Decoded 16-bit signed linear PCM WAV payload.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedWavPcm {
@@ -137,7 +149,7 @@ pub fn pcm16_to_le_bytes(samples: &[i16]) -> Vec<u8> {
 
 #[cfg(windows)]
 mod win_impl {
-    use std::sync::{Arc, mpsc};
+    use std::sync::mpsc;
     use std::thread::{self, JoinHandle};
     use std::time::{Duration, Instant};
 
@@ -147,7 +159,8 @@ mod win_impl {
     use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 
     use super::{
-        EMBEDDED_CHIME_WAV, ParsedWavPcm, parse_pcm16_wav, pcm16_to_le_bytes, scale_pcm16_volume,
+        EMBEDDED_ALERT_WAV, EMBEDDED_CHIME_WAV, ParsedWavPcm, Sound, parse_pcm16_wav,
+        pcm16_to_le_bytes, scale_pcm16_volume,
     };
 
     /// Extra time beyond the length of the sound before playback is given up.
@@ -176,25 +189,30 @@ mod win_impl {
         }
     }
 
-    /// Non-blocking WASAPI shared-mode player for the embedded Retrace confirmation chime.
+    /// Non-blocking WASAPI shared-mode player for the embedded sounds.
     pub struct ChimePlayer {
-        tx: Option<mpsc::SyncSender<f32>>,
+        tx: Option<mpsc::SyncSender<(Sound, f32)>>,
         worker: Option<JoinHandle<()>>,
     }
 
     impl ChimePlayer {
-        /// Pre-parses [`EMBEDDED_CHIME_WAV`] and starts a lightweight background WASAPI render
+        /// Pre-parses the sounds and starts a lightweight background WASAPI render
         /// worker thread.
         pub fn new() -> Result<Self, RetraceError> {
-            let wav = Arc::new(parse_pcm16_wav(EMBEDDED_CHIME_WAV)?);
-            let (tx, rx) = mpsc::sync_channel::<f32>(2);
+            let saved = parse_pcm16_wav(EMBEDDED_CHIME_WAV)?;
+            let problem = parse_pcm16_wav(EMBEDDED_ALERT_WAV)?;
+            let (tx, rx) = mpsc::sync_channel(2);
 
             let worker = thread::Builder::new()
                 .name("retrace-chime".to_string())
                 .spawn(move || {
                     let _com = ComMtaGuard::enter();
-                    while let Ok(volume) = rx.recv() {
-                        if let Err(err) = play_wav_once(&wav, volume) {
+                    while let Ok((sound, volume)) = rx.recv() {
+                        let wav = match sound {
+                            Sound::Saved => &saved,
+                            Sound::Problem => &problem,
+                        };
+                        if let Err(err) = play_wav_once(wav, volume) {
                             tracing::debug!(error = %err, "WASAPI chime playback skipped");
                         }
                     }
@@ -209,15 +227,15 @@ mod win_impl {
             })
         }
 
-        /// Triggers non-blocking chime playback at `volume` (`0.0..=1.0`).
+        /// Triggers non-blocking playback of `sound` at `volume` (`0.0..=1.0`).
         ///
-        /// If a chime is already queued or volume is zero, returns immediately without blocking.
-        pub fn play(&self, volume: f32) {
+        /// If two sounds are already queued or volume is zero, returns immediately without blocking.
+        pub fn play(&self, sound: Sound, volume: f32) {
             if !volume.is_finite() || volume <= 0.0 {
                 return;
             }
             if let Some(tx) = &self.tx {
-                let _ = tx.try_send(volume.clamp(0.0, 1.0));
+                let _ = tx.try_send((sound, volume.clamp(0.0, 1.0)));
             }
         }
     }

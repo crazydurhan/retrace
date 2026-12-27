@@ -900,7 +900,7 @@ impl RetraceApp {
                     IpcRequest::StartBuffer | IpcRequest::StopBuffer => {
                         self.state.finish_buffer_toggle();
                     }
-                    IpcRequest::OpenClipsFolder => {}
+                    IpcRequest::OpenClipsFolder | IpcRequest::ToggleMicMute => {}
                     // The user did not ask for the rest.
                     _ => return,
                 }
@@ -999,6 +999,10 @@ impl RetraceApp {
     pub(crate) fn open_clips_folder(&mut self, cx: &mut Context<Self>) {
         self.request(IpcRequest::OpenClipsFolder);
         cx.notify();
+    }
+
+    pub(crate) fn toggle_mic_mute(&mut self) {
+        self.request(IpcRequest::ToggleMicMute);
     }
 
     /// The way back after deleting clips or changing settings, in the bar at the top where it covers nothing.

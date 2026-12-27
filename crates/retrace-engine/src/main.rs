@@ -10,9 +10,9 @@
 
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-use retrace_config::{ConfigLoadStatus, ConfigStore, RetraceConfig, default_config_path};
+use retrace_config::{RetraceConfig, default_config_path};
 use retrace_core::{CodecExtradata, LOG_DIR_NAME, RetraceError, init_logging};
 use retrace_ipc::default_endpoint;
 
@@ -43,37 +43,6 @@ fn default_data_dir() -> PathBuf {
                 .join("retrace");
         }
         PathBuf::from(".retrace")
-    }
-}
-
-fn load_initial_config(config_path: &Path) -> RetraceConfig {
-    match ConfigStore::load_or_default(config_path) {
-        Ok((cfg, ConfigLoadStatus::Loaded)) => {
-            tracing::info!(path = %config_path.display(), "loaded Retrace configuration");
-            cfg
-        }
-        Ok((cfg, ConfigLoadStatus::Defaulted)) => {
-            tracing::info!(
-                path = %config_path.display(),
-                "no config.toml found; using defaults"
-            );
-            cfg
-        }
-        Ok((cfg, ConfigLoadStatus::RecoveredFromCorrupt)) => {
-            tracing::warn!(
-                path = %config_path.display(),
-                "corrupt config.toml was backed up and restored to defaults"
-            );
-            cfg
-        }
-        Err(err) => {
-            tracing::error!(
-                path = %config_path.display(),
-                error = %err,
-                "failed to load config.toml; falling back to defaults"
-            );
-            RetraceConfig::default()
-        }
     }
 }
 
@@ -117,16 +86,17 @@ mod unix_main {
     use std::time::Duration;
 
     use retrace_core::{RetraceError, TracingNotifier};
-    use retrace_engine::{EngineOrchestrator, EngineOrchestratorOptions, NullHardwareProvider};
+    use retrace_engine::{
+        EngineOrchestrator, EngineOrchestratorOptions, NullHardwareProvider, startup_settings,
+    };
 
     use super::{
-        default_config_path, default_data_dir, default_endpoint, load_initial_config,
-        placeholder_video_extradata,
+        default_config_path, default_data_dir, default_endpoint, placeholder_video_extradata,
     };
 
     pub async fn run() -> Result<(), RetraceError> {
         let config_path = default_config_path();
-        let config = load_initial_config(&config_path);
+        let (config, _) = startup_settings::load(&config_path);
         let data_dir = default_data_dir();
         let gallery_db_path = data_dir.join("gallery.db");
         let thumb_cache_dir = data_dir.join("thumbs");
@@ -198,17 +168,19 @@ mod win_main {
         EncoderFactory, EncoderInitParams, WindowsEncoderProvider, probe_gpu_encoders_with_adapters,
     };
     use retrace_engine::autostart;
-    use retrace_engine::chime::ChimePlayer;
+    use retrace_engine::chime::{ChimePlayer, Sound};
     use retrace_engine::crash_restart::{self, Cause, Takeover};
     use retrace_engine::filename::is_retrace_process;
     use retrace_engine::game_watch::{self, GameFinder, GameWatch, WatchAction};
     use retrace_engine::hotkey::{GlobalHotkeyService, HotkeyAction, HotkeyEvent};
+    use retrace_engine::mic_mute::MicMute;
     use retrace_engine::orchestrator::{
         EngineHandle, EngineHardwareProvider, EngineOrchestrator, EngineOrchestratorOptions,
         HardwareInventory,
     };
     use retrace_engine::pipeline_health::{EncodeWatchdog, OutageAlert, RebuildPolicy};
     use retrace_engine::sound_keeper::{SoundKeeper, SoundNews};
+    use retrace_engine::startup_settings;
     use retrace_engine::toast_pill::{PillAccent, ToastPillOverlay};
     use retrace_engine::tray::{
         TrayAction, TrayController, TrayStatus, format_tray_tooltip, open_clips_folder,
@@ -237,8 +209,7 @@ mod win_main {
     use windows::core::{PCWSTR, PWSTR, w};
 
     use super::{
-        default_config_path, default_data_dir, default_endpoint, load_initial_config,
-        placeholder_video_extradata,
+        default_config_path, default_data_dir, default_endpoint, placeholder_video_extradata,
     };
 
     const SINGLETON_MUTEX_NAME: &str = r"Local\RetraceEngineSingleton";
@@ -348,6 +319,18 @@ mod win_main {
             }
         }
 
+        /// Plays a sound unless the user turned them off.
+        fn play(&self, sound: Sound) {
+            let (enabled, volume) = {
+                let config = self.config.read().unwrap_or_else(|e| e.into_inner());
+                let notifications = &config.notifications;
+                (notifications.chime_enabled, notifications.chime_volume)
+            };
+            if enabled && let Some(chime) = &self.chime {
+                chime.play(sound, volume);
+            }
+        }
+
         /// Shows an alert in the corner, for the time the user chose but not under `min_ms`.
         fn alert(&self, accent: PillAccent, min_ms: u32, title: &str, message: &str) {
             let notif_cfg = self
@@ -384,16 +367,13 @@ mod win_main {
             {
                 toast.show_saved(notification, notif_cfg.corner, notif_cfg.duration_ms);
             }
-            if notif_cfg.chime_enabled
-                && let Some(chime) = &self.chime
-            {
-                chime.play(notif_cfg.chime_volume);
-            }
+            self.play(Sound::Saved);
         }
 
         fn notify_error(&self, title: &str, message: &str) {
             TracingNotifier.notify_error(title, message);
             self.alert(PillAccent::Error, 3_000, title, message);
+            self.play(Sound::Problem);
         }
 
         fn notify_info(&self, title: &str, message: &str) {
@@ -462,11 +442,11 @@ mod win_main {
         lifecycle_lock: Mutex<()>,
         worker: Mutex<Option<ActiveCaptureWorker>>,
         shutting_down: AtomicBool,
-        mic_muted: Arc<AtomicBool>,
+        mic_mute: MicMute,
     }
 
     impl WindowsHardwareRuntime {
-        fn new(shared_config: Arc<RwLock<RetraceConfig>>) -> Self {
+        fn new(shared_config: Arc<RwLock<RetraceConfig>>, mic_mute: MicMute) -> Self {
             Self {
                 shared_config,
                 engine_handle: Mutex::new(None),
@@ -474,7 +454,7 @@ mod win_main {
                 lifecycle_lock: Mutex::new(()),
                 worker: Mutex::new(None),
                 shutting_down: AtomicBool::new(false),
-                mic_muted: Arc::new(AtomicBool::new(false)),
+                mic_mute,
             }
         }
 
@@ -508,7 +488,7 @@ mod win_main {
                 .clone();
             let stop_flag = Arc::new(AtomicBool::new(false));
             let thread_stop = Arc::clone(&stop_flag);
-            let thread_mic = Arc::clone(&self.mic_muted);
+            let thread_mic = self.mic_mute.flag();
             let (audio_settings, new_audio_settings) = mpsc::channel();
 
             let join = thread::Builder::new()
@@ -681,9 +661,12 @@ mod win_main {
             retrace_core::free_bytes(dir)
         }
 
+        fn mic_muted(&self) -> bool {
+            self.mic_mute.is_muted()
+        }
+
         fn toggle_mic_mute(&self) -> Result<bool, RetraceError> {
-            let prev = self.mic_muted.fetch_xor(true, Ordering::AcqRel);
-            let now_muted = !prev;
+            let now_muted = self.mic_mute.toggle();
             tracing::info!(muted = now_muted, "toggled microphone mute state");
             Ok(now_muted)
         }
@@ -1523,7 +1506,7 @@ mod win_main {
         }
 
         let config_path = default_config_path();
-        let mut config = load_initial_config(&config_path);
+        let (mut config, settings_problem) = startup_settings::load(&config_path);
         // The installer and Task Manager change this setting too, so show what Windows will do.
         config.general.start_with_windows = autostart::is_enabled();
         set_language(Language::from_setting(&config.general.language));
@@ -1541,9 +1524,13 @@ mod win_main {
         let shared_config = Arc::new(RwLock::new(config.clone()));
         let notifier: Arc<dyn Notifier> =
             Arc::new(WindowsNotifier::new(Arc::clone(&shared_config)));
-        let hardware = Arc::new(WindowsHardwareRuntime::new(Arc::clone(&shared_config)));
-
         let data_dir = default_data_dir();
+        let mic_mute = MicMute::new(&data_dir, takeover.is_some());
+        let hardware = Arc::new(WindowsHardwareRuntime::new(
+            Arc::clone(&shared_config),
+            mic_mute,
+        ));
+
         let gallery_db_path = data_dir.join("gallery.db");
         let thumb_cache_dir = data_dir.join("thumbs");
         let endpoint = default_endpoint();
@@ -1564,6 +1551,10 @@ mod win_main {
         .await?;
 
         let handle = orchestrator.handle();
+        if let Some(problem) = settings_problem {
+            let (title, text) = problem.describe();
+            handle.notify_error(title, text);
+        }
         hardware.attach_engine_handle(handle.clone());
 
         match listen_for_quit_request() {
@@ -1601,7 +1592,6 @@ mod win_main {
                 let svc = Arc::new(svc);
                 hardware.attach_hotkey_service(Arc::clone(&svc));
                 let hk_handle = handle.clone();
-                let hk_hw = Arc::clone(&hardware);
                 let hk_toggle_tasks = Arc::clone(&toggle_tasks);
                 let mut hk_shutdown = handle.subscribe_shutdown();
                 let task = tokio::spawn(async move {
@@ -1655,7 +1645,7 @@ mod win_main {
                                                                 guard.push(t);
                                                             }
                                                             HotkeyEvent::Triggered(HotkeyAction::ToggleMicMute) => {
-                                                                if let Err(err) = hk_hw.toggle_mic_mute() {
+                                                                if let Err(err) = hk_handle.toggle_mic_mute() {
                                                                     tracing::warn!(error = %err, "hotkey ToggleMicMute failed");
                                                                 }
                                                             }

@@ -2135,8 +2135,8 @@ fn render_hotkeys_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> imp
                     "hk-raw-input",
                     tr("Raw input fallback", "Yedek tuş algılama"),
                     tr(
-                        "Detects the shortcut even when another program has it.",
-                        "Kısayolu başka bir uygulama kullansa da algılar.",
+                        "Detects the shortcut when another program has it, or while you hold Shift or Ctrl to run or crouch.",
+                        "Kısayolu başka bir uygulama kullanırken ya da koşmak, eğilmek için Shift veya Ctrl basılıyken de algılar.",
                     ),
                     hk.use_raw_input_fallback,
                     cx,
@@ -2305,7 +2305,10 @@ fn render_notifications_section(
             .child(setting_switch_row(
                 "notif-chime",
                 tr("Play a sound", "Ses çal"),
-                tr("Three quick notes.", "Üç kısa nota."),
+                tr(
+                    "Three quick notes, or two falling ones if something goes wrong.",
+                    "Üç kısa nota. Bir sorun olursa alçalan iki nota.",
+                ),
                 notif.chime_enabled,
                 cx,
                 |config| &mut config.notifications.chime_enabled,

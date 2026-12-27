@@ -9,6 +9,35 @@ pub const POLL_INTERVAL: Duration = Duration::from_secs(2);
 /// end of the last round is often worth saving.
 pub const LINGER: Duration = Duration::from_secs(60);
 
+/// How often to look again at a program that was no game. Windows learns about a new game only
+/// some time after it started.
+const LOOK_AGAIN: Duration = Duration::from_secs(10);
+
+/// Remembers the program that was looked at last, so that the same one costs nothing.
+#[derive(Debug)]
+pub struct LastLook<T> {
+    last: Option<(T, Instant)>,
+}
+
+impl<T> Default for LastLook<T> {
+    fn default() -> Self {
+        Self { last: None }
+    }
+}
+
+impl<T: PartialEq> LastLook<T> {
+    /// Whether `program` has to be looked at now. If so, the next time counts from `now`.
+    pub fn is_due(&mut self, program: T, now: Instant) -> bool {
+        let due = !self.last.as_ref().is_some_and(|(last, at)| {
+            *last == program && now.saturating_duration_since(*at) < LOOK_AGAIN
+        });
+        if due {
+            self.last = Some((program, now));
+        }
+        due
+    }
+}
+
 /// What to do after a [`GameWatch::update`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WatchAction {
@@ -67,11 +96,27 @@ impl GameWatch {
     }
 }
 
+/// Folders in which the shops install games, and nothing but games.
+const GAME_FOLDERS: [&str; 8] = [
+    "\\steamapps\\common\\",
+    "\\epic games\\",
+    "\\riot games\\",
+    "\\xboxgames\\",
+    "\\gog games\\",
+    "\\gog galaxy\\games\\",
+    "\\ea games\\",
+    "\\ubisoft game launcher\\games\\",
+];
+
+/// Programs of the shops themselves that are in those folders.
+const NO_GAMES: [&str; 2] = ["\\epic games\\launcher\\", "\\riot games\\riot client\\"];
+
 /// Whether a program belongs to a game, judging by where it is installed. `known_games` are the
 /// programs that Windows itself recognized as games.
 pub fn is_game_path(path: &str, known_games: &[String]) -> bool {
     let path = path.replace('/', "\\").to_lowercase();
-    path.contains("\\steamapps\\common\\")
+    let is_in = |folders: &[&str]| folders.iter().any(|folder| path.contains(folder));
+    (is_in(&GAME_FOLDERS) && !is_in(&NO_GAMES))
         || known_games
             .iter()
             .any(|known| known.replace('/', "\\").to_lowercase() == path)
@@ -92,7 +137,9 @@ mod win_impl {
     use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
     use windows::core::{HSTRING, PWSTR, w};
 
-    use super::is_game_path;
+    use std::time::Instant;
+
+    use super::{LastLook, is_game_path};
 
     /// Finds the running game without opening it for more than its file name.
     #[derive(Debug, Default)]
@@ -100,7 +147,7 @@ mod win_impl {
         /// The game found last. It stays the current one in the background until it closes.
         game: Option<(u32, String)>,
         /// Foreground program that turned out not to be a game.
-        other: Option<(u32, String)>,
+        other: LastLook<(u32, String)>,
     }
 
     impl GameFinder {
@@ -117,14 +164,12 @@ mod win_impl {
             let mut pid = 0;
             unsafe { GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid)) };
             let found = (pid, running_path(pid)?);
-            let known_other = self.other.as_ref() == Some(&found);
-            if (!known_other && is_game_path(&found.1, &windows_known_games()))
-                || is_exclusive_fullscreen()
+            let due = self.other.is_due(found.clone(), Instant::now());
+            if (due && is_game_path(&found.1, &windows_known_games())) || is_exclusive_fullscreen()
             {
                 self.game = Some(found);
                 return Some(pid);
             }
-            self.other = Some(found);
             None
         }
     }
@@ -334,6 +379,42 @@ mod tests {
         let mut watch = GameWatch::default();
         assert_eq!(watch.update(t, None, true), None);
         assert_eq!(watch.update(at(t, 60), None, true), Some(WatchAction::Stop));
+    }
+
+    #[test]
+    fn a_program_that_was_no_game_is_looked_at_again() {
+        let t = Instant::now();
+        let mut look = LastLook::default();
+        assert!(look.is_due("a", t));
+        assert!(!look.is_due("a", at(t, 9)));
+        assert!(look.is_due("a", at(t, 10)));
+        assert!(!look.is_due("a", at(t, 12)));
+        assert!(look.is_due("b", at(t, 14)));
+        assert!(look.is_due("a", at(t, 16)));
+    }
+
+    #[test]
+    fn games_of_every_shop_are_recognized_but_not_the_shops() {
+        for game in [
+            r"C:\Program Files\Epic Games\Fortnite\FortniteGame\Fortnite.exe",
+            r"C:\Riot Games\VALORANT\live\VALORANT.exe",
+            r"D:\XboxGames\Forza Horizon 5\Content\ForzaHorizon5.exe",
+            r"C:\GOG Games\Cyberpunk 2077\bin\x64\Cyberpunk2077.exe",
+            r"C:\Program Files (x86)\GOG Galaxy\Games\Hades\Hades.exe",
+            r"C:\Program Files\EA Games\Battlefield 2042\BF2042.exe",
+            r"C:\Program Files (x86)\Ubisoft\Ubisoft Game Launcher\games\R6\R6.exe",
+        ] {
+            assert!(is_game_path(game, &[]), "{game}");
+        }
+        for other in [
+            r"C:\Program Files (x86)\Epic Games\Launcher\Portal\Binaries\EpicGamesLauncher.exe",
+            r"C:\Riot Games\Riot Client\RiotClientServices.exe",
+            r"C:\Program Files (x86)\GOG Galaxy\GalaxyClient.exe",
+            r"C:\Program Files (x86)\Ubisoft\Ubisoft Game Launcher\upc.exe",
+            r"C:\Windows\explorer.exe",
+        ] {
+            assert!(!is_game_path(other, &[]), "{other}");
+        }
     }
 
     #[test]

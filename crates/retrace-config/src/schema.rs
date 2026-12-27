@@ -761,6 +761,15 @@ impl Default for AudioConfig {
     }
 }
 
+impl AudioConfig {
+    /// Whether the microphone is part of new clips.
+    pub fn records_microphone(&self) -> bool {
+        self.sources
+            .iter()
+            .any(|source| matches!(source, AudioSourceConfig::Microphone { .. }) && !source.muted())
+    }
+}
+
 /// RAM replay ring buffer limits and saved clip output settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]

@@ -314,6 +314,14 @@ impl UiAppState {
         ))
     }
 
+    /// Whether new clips lack the user's voice because of the mute shortcut, although the sound
+    /// settings record it.
+    pub fn is_mic_muted(&self) -> bool {
+        self.connection_status.is_connected()
+            && self.telemetry.mic_muted
+            && self.config.audio.records_microphone()
+    }
+
     /// Says that another encoder took over, if one did.
     pub fn encoder_fallback_banner(&self) -> Option<String> {
         let (requested, active) = self.encoder_fallback?;

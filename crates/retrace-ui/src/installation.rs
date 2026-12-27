@@ -343,9 +343,7 @@ impl Answers {
     }
 
     pub fn records_microphone(&self) -> bool {
-        let mut sources = self.settings.audio.sources.iter();
-        sources
-            .any(|source| matches!(source, AudioSourceConfig::Microphone { .. }) && !source.muted())
+        self.settings.audio.records_microphone()
     }
 
     pub fn set_records_microphone(&mut self, on: bool) {

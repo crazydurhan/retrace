@@ -89,6 +89,11 @@ pub trait EngineHardwareProvider: Send + Sync {
         None
     }
 
+    /// Whether the user muted the microphone.
+    fn mic_muted(&self) -> bool {
+        false
+    }
+
     /// Toggles microphone mute state on the active audio pipeline, returning the new mute state.
     fn toggle_mic_mute(&self) -> Result<bool, RetraceError> {
         Ok(false)
@@ -229,6 +234,7 @@ impl EngineState {
         tel.target_secs = target_secs;
         tel.buffer_ram_mb = (stats.memory_bytes as f64 / (1024.0 * 1024.0)) as f32;
         tel.audio_mode = audio_mode;
+        tel.mic_muted = self.hardware.mic_muted();
         tel
     }
 
@@ -292,6 +298,39 @@ impl EngineState {
             active,
             reason,
         });
+    }
+
+    /// Mutes the microphone or turns it on again, and says which.
+    fn toggle_mic_mute(&self) -> Result<bool, RetraceError> {
+        let muted = self.hardware.toggle_mic_mute()?;
+        let recorded = {
+            let cfg = self.config.read().unwrap_or_else(|e| e.into_inner());
+            cfg.audio.records_microphone()
+        };
+        let (title, text) = match (muted, recorded) {
+            (true, _) => (
+                tr("Microphone muted", "Mikrofon kapatıldı"),
+                tr("Your voice is not recorded.", "Sesin kaydedilmiyor."),
+            ),
+            (false, true) => (
+                tr("Microphone on", "Mikrofon açıldı"),
+                tr(
+                    "Your voice is recorded again.",
+                    "Sesin yeniden kaydediliyor.",
+                ),
+            ),
+            (false, false) => (
+                tr("Microphone on", "Mikrofon açıldı"),
+                tr(
+                    "But the sound settings leave it out of clips.",
+                    "Ama ses ayarlarında kapalı, kliplere girmiyor.",
+                ),
+            ),
+        };
+        self.notifier.notify_info(title, text);
+        let now = self.current_telemetry();
+        let _ = self.event_tx.send(EngineEvent::TelemetryTick(now));
+        Ok(muted)
     }
 
     fn start_buffer(&self) -> Result<(), RetraceError> {
@@ -772,6 +811,11 @@ impl EngineHandle {
         self.state.notifier.notify_info(title, message);
     }
 
+    /// Mutes the microphone or turns it on again, tells the user, and returns whether it is muted.
+    pub fn toggle_mic_mute(&self) -> Result<bool, RetraceError> {
+        self.state.toggle_mic_mute()
+    }
+
     /// Starts background capture and buffering synchronously.
     pub fn start_buffer(&self) -> Result<(), RetraceError> {
         self.state.start_buffer()
@@ -1179,6 +1223,10 @@ async fn dispatch_request(state: &Arc<EngineState>, request: IpcRequest) -> IpcR
                 ),
             }
         }
+        IpcRequest::ToggleMicMute => match state.toggle_mic_mute() {
+            Ok(_) => IpcResponse::Ok,
+            Err(err) => error_to_ipc_response(&err),
+        },
         IpcRequest::OpenClipsFolder => {
             let dir = state
                 .config

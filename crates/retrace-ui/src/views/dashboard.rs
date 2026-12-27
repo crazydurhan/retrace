@@ -84,6 +84,19 @@ fn notices(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> Vec<Notice> {
         );
     }
 
+    if state.is_mic_muted() {
+        let text = tr(
+            "The microphone is muted. New clips do not have your voice.",
+            "Mikrofon kapalı. Yeni kliplerde sesin olmaz.",
+        );
+        notices.push(
+            notice("mic-muted-notice", NoticeKind::Warning, text).child(
+                key("unmute-mic-btn", tr("Turn on", "Aç"))
+                    .on_click(cx.listener(|this, _, _, _| this.toggle_mic_mute())),
+            ),
+        );
+    }
+
     if let Some(fallback) = state.encoder_fallback_banner() {
         notices.push(
             notice("encoder-fallback-notice", NoticeKind::Warning, fallback).child(dismiss_key(

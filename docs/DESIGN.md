@@ -104,7 +104,7 @@ ffplay -f rawvideo -pixel_format bgra -video_size 540x132 -framerate 60 toast.bg
 
 ## Sound
 
-Three struck notes, G, D, and G: the melody goes back and returns to where it started. Quiet tape noise runs from the right to the left ear with the line on screen. `scripts/make-chime.py` makes the sound file.
+Three struck notes, G, D, and G: the melody goes back and returns to where it started. Quiet tape noise runs from the right to the left ear with the line on screen. When something goes wrong, two lower notes on the same bars fall and do not return, so a player who cannot see the notification still knows. `scripts/make-chime.py` makes both files.
 
 ## Writing
 

@@ -246,6 +246,90 @@ fn parse_primary_key(upper: &str, original: &str) -> Result<(HotkeyKey, u32), Re
     Ok((HotkeyKey::Named(named.0), named.1))
 }
 
+impl HotkeyChord {
+    /// How many more modifiers are held than the chord needs, or `None` if this key press does
+    /// not mean the chord. People hold Shift or Ctrl to run or crouch while they save a clip.
+    fn extra_modifiers(&self, held: HotkeyModifiers) -> Option<usize> {
+        let need = self.modifiers;
+        if (need.ctrl && !held.ctrl) || (need.shift && !held.shift) {
+            return None;
+        }
+        // Alt and the Windows key make another shortcut out of most keys, such as Alt+F4.
+        if need.alt != held.alt || need.win != held.win {
+            return None;
+        }
+        // So does Ctrl with a key that types, and AltGr looks like Ctrl+Alt.
+        let types = !matches!(self.key, HotkeyKey::Function(_) | HotkeyKey::Numpad(_));
+        let extra_ctrl = held.ctrl && !need.ctrl;
+        if extra_ctrl && types {
+            return None;
+        }
+        Some(usize::from(extra_ctrl) + usize::from(held.shift && !need.shift))
+    }
+}
+
+/// Index of the chord that a press of `vk_code` means. An exact match wins.
+pub fn find_chord<'a>(
+    chords: impl IntoIterator<Item = &'a HotkeyChord>,
+    vk_code: u32,
+    held: HotkeyModifiers,
+) -> Option<usize> {
+    chords
+        .into_iter()
+        .enumerate()
+        .filter(|(_, chord)| chord.vk_code == vk_code)
+        .filter_map(|(index, chord)| Some((chord.extra_modifiers(held)?, index)))
+        .min()
+        .map(|(_, index)| index)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Which of `chords` the press of `pressed` means.
+    fn meant<'a>(chords: &[&'a str], pressed: &str) -> Option<&'a str> {
+        let parsed: Vec<_> = chords
+            .iter()
+            .map(|chord| parse_hotkey_chord(chord).unwrap())
+            .collect();
+        let pressed = parse_hotkey_chord(pressed).unwrap();
+        find_chord(&parsed, pressed.vk_code, pressed.modifiers).map(|index| chords[index])
+    }
+
+    #[test]
+    fn a_shortcut_works_while_running_or_crouching() {
+        let save = "Ctrl+Alt+R";
+        assert_eq!(meant(&[save], "Ctrl+Alt+R"), Some(save));
+        assert_eq!(meant(&[save], "Ctrl+Alt+Shift+R"), Some(save));
+        assert_eq!(meant(&["F9"], "Ctrl+Shift+F9"), Some("F9"));
+        assert_eq!(meant(&["Alt+F10"], "Ctrl+Alt+F10"), Some("Alt+F10"));
+    }
+
+    #[test]
+    fn an_exact_match_wins() {
+        let chords = ["F9", "Shift+F9", "Ctrl+Shift+F9"];
+        for chord in chords {
+            assert_eq!(meant(&chords, chord), Some(chord));
+        }
+        assert_eq!(
+            meant(&["F9", "Shift+F9"], "Ctrl+Shift+F9"),
+            Some("Shift+F9")
+        );
+    }
+
+    #[test]
+    fn other_shortcuts_and_typing_save_no_clip() {
+        assert_eq!(meant(&["Ctrl+Alt+R"], "Ctrl+R"), None);
+        assert_eq!(meant(&["Ctrl+Alt+R"], "Ctrl+Alt+T"), None);
+        assert_eq!(meant(&["F4"], "Alt+F4"), None);
+        assert_eq!(meant(&["F4"], "Win+F4"), None);
+        assert_eq!(meant(&["S"], "Ctrl+S"), None);
+        // AltGr+Q types @ on a Turkish keyboard.
+        assert_eq!(meant(&["Alt+Q"], "Ctrl+Alt+Q"), None);
+    }
+}
+
 #[cfg(windows)]
 mod win_impl {
     use std::collections::{HashMap, HashSet};
@@ -280,7 +364,9 @@ mod win_impl {
     };
     use windows::core::PCWSTR;
 
-    use super::{HotkeyAction, HotkeyChord, HotkeyEvent, HotkeyModifiers, parse_hotkey_chord};
+    use super::{
+        HotkeyAction, HotkeyChord, HotkeyEvent, HotkeyModifiers, find_chord, parse_hotkey_chord,
+    };
 
     static HOTKEY_CLASS_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -518,11 +604,9 @@ mod win_impl {
             }
 
             let current_mods = current_async_modifiers();
-            let matched_action = self
-                .bindings
-                .iter()
-                .find(|b| b.chord.vk_code == vkey && b.chord.modifiers == current_mods)
-                .map(|b| b.action);
+            let chords = self.bindings.iter().map(|b| &b.chord);
+            let matched_action =
+                find_chord(chords, vkey, current_mods).map(|index| self.bindings[index].action);
 
             if let Some(action) = matched_action {
                 self.emit_debounced(action);

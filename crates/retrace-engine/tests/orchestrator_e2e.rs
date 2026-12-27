@@ -10,7 +10,9 @@ use retrace_core::{
     EncodedAudioPacket, EncodedVideoPacket, EncoderBackendKind, EncoderCapability, GpuAdapterInfo,
     GpuVendor, MonitorInfo, Notifier, ReplayState, SaveNotification, VideoCodec,
 };
-use retrace_engine::chime::{EMBEDDED_CHIME_WAV, parse_pcm16_wav, scale_pcm16_volume};
+use retrace_engine::chime::{
+    EMBEDDED_ALERT_WAV, EMBEDDED_CHIME_WAV, parse_pcm16_wav, scale_pcm16_volume,
+};
 use retrace_engine::filename::{
     render_clip_filename, sanitize_filename_component, unique_clip_path,
 };
@@ -1179,6 +1181,10 @@ fn embedded_chime_wav_parses_cleanly_and_scales_volume() {
         "chime must contain audible non-silent waveform"
     );
 
+    let alert = parse_pcm16_wav(EMBEDDED_ALERT_WAV).expect("embedded alert.wav must parse");
+    assert_eq!((alert.sample_rate, alert.channels), (48_000, 2));
+    assert!(alert.samples_i16.iter().any(|&s| s.abs() > 500));
+
     let muted = scale_pcm16_volume(&wav.samples_i16, 0.0);
     assert!(muted.iter().all(|&s| s == 0));
 
@@ -1577,6 +1583,52 @@ async fn saving_does_not_wait_for_a_long_scan_of_the_folder() {
     let store = GalleryStore::open(&env.gallery_db_path, &env.thumb_cache_dir).unwrap();
     let clip = store.get_clip_by_path(&saved.path).unwrap().unwrap();
     assert!(clip.recorded);
+    env.shutdown().await;
+}
+
+/// Hardware with a mute switch.
+#[derive(Default)]
+struct Microphone(std::sync::atomic::AtomicBool);
+
+impl EngineHardwareProvider for Microphone {
+    fn mic_muted(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn toggle_mic_mute(&self) -> Result<bool, retrace_core::RetraceError> {
+        let was = self.0.fetch_xor(true, std::sync::atomic::Ordering::Relaxed);
+        Ok(!was)
+    }
+}
+
+#[tokio::test]
+async fn muting_the_microphone_is_shown_everywhere() {
+    let microphone = Arc::new(Microphone::default());
+    let mut env =
+        TestEngineHarness::start_with_options(ContainerFormat::Fmp4, "", Some(microphone), None)
+            .await;
+    let titles = |env: &TestEngineHarness| {
+        let infos = env.notifier.infos.lock().unwrap();
+        infos
+            .iter()
+            .map(|(title, _)| title.clone())
+            .collect::<Vec<_>>()
+    };
+
+    env.handle.toggle_mic_mute().unwrap();
+    assert_eq!(titles(&env), ["Microphone muted"]);
+    let IpcMessage::Event(EngineEvent::TelemetryTick(telemetry)) = env.client.recv().await.unwrap()
+    else {
+        panic!("the window learns about it at once");
+    };
+    assert!(telemetry.mic_muted);
+    let tooltip = retrace_engine::format_tray_tooltip(&telemetry);
+    assert!(tooltip.ends_with(", microphone muted"), "{tooltip}");
+
+    let response = env.client.request(IpcRequest::ToggleMicMute).await.unwrap();
+    assert_eq!(response, IpcResponse::Ok);
+    assert!(!env.handle.get_status().mic_muted);
+    assert_eq!(titles(&env), ["Microphone muted", "Microphone on"]);
     env.shutdown().await;
 }
 

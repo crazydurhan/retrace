@@ -27,6 +27,7 @@ fn sample_rtx5060_telemetry(hdr_tonemap: bool, conflict_hotkey: Option<&str>) ->
         dropped_frames: 0,
         audio_mode: AudioMode::SingleMix,
         hotkey_conflict: conflict_hotkey.map(|hk| format!("{hk}: already registered")),
+        mic_muted: false,
     }
 }
 
@@ -453,4 +454,18 @@ fn memory_limit_notice_suggests_enough_memory_for_the_target() {
     tel.state = ReplayState::Stopped;
     st.apply_event(EngineEvent::TelemetryTick(tel));
     assert!(st.memory_limit_notice().is_none());
+}
+
+#[test]
+fn a_muted_microphone_is_shown_only_if_it_would_be_recorded() {
+    let mut state = UiAppState::new();
+    state.set_connection_status(ConnectionStatus::Connected);
+    assert!(!state.is_mic_muted());
+    state.apply_event(EngineEvent::TelemetryTick(EngineTelemetry {
+        mic_muted: true,
+        ..EngineTelemetry::default()
+    }));
+    assert!(state.is_mic_muted());
+    state.config.audio.sources.clear();
+    assert!(!state.is_mic_muted());
 }

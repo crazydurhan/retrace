@@ -56,6 +56,8 @@ pub enum IpcRequest {
     ListHardware,
     /// Open the configured clips output folder in the OS file manager.
     OpenClipsFolder,
+    /// Mutes the microphone, or turns it on again.
+    ToggleMicMute,
     /// Safely checks whether a global hotkey chord is available for `RegisterHotKey` without hooks or injection.
     CheckHotkeyAvailability {
         /// Hotkey chord string (e.g. `"Ctrl+Alt+R"`).
@@ -202,6 +204,9 @@ pub struct EngineTelemetry {
     pub audio_mode: AudioMode,
     /// Active global hotkey conflict banner message, if any.
     pub hotkey_conflict: Option<String>,
+    /// Whether the user muted the microphone with the shortcut or in the window.
+    #[serde(default)]
+    pub mic_muted: bool,
 }
 
 impl Default for EngineTelemetry {
@@ -223,6 +228,7 @@ impl Default for EngineTelemetry {
             dropped_frames: 0,
             audio_mode: AudioMode::SingleMix,
             hotkey_conflict: None,
+            mic_muted: false,
         }
     }
 }

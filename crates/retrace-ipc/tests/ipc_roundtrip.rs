@@ -35,6 +35,7 @@ fn sample_telemetry() -> EngineTelemetry {
         dropped_frames: 2,
         audio_mode: AudioMode::MultiTrack,
         hotkey_conflict: Some("Alt+F10 already registered".to_string()),
+        mic_muted: false,
     }
 }
 
