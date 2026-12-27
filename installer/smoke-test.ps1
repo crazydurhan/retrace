@@ -91,7 +91,7 @@ try {
     Assert (Wait-Until { Test-Running "retrace-engine" }) "the old version starts again"
 
     $env:RETRACE_TEST_SETUP = (Resolve-Path $Setup).Path
-    cargo test -p retrace-ui --test real_update -- --ignored | Out-Host
+    cargo test --workspace --test real_update -- --ignored | Out-Host
     Assert ($LASTEXITCODE -eq 0) "the window's code installs the update"
     Assert ((Get-Hashes) -ne $old) "the files are the new ones"
     Assert (Test-Takeover "was_recording.*true") "the new engine records again"

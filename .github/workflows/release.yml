@@ -4,16 +4,16 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.2.0)"
+        description: "Release tag (e.g. v0.3.0)"
         required: true
-        default: "v0.2.0"
+        default: "v0.3.0"
       run_id:
-        description: "CI workflow run ID containing Retrace-Setup-0.2.0-x64 artifact"
+        description: "CI workflow run ID containing Retrace-Setup-0.3.0-x64 artifact"
         required: true
       artifact_name:
         description: "Artifact name to publish"
         required: true
-        default: "Retrace-Setup-0.2.0-x64"
+        default: "Retrace-Setup-0.3.0-x64"
       update_description:
         description: "Output of installer/sign-update.sh, if it was signed elsewhere"
         required: false
@@ -81,42 +81,14 @@ jobs:
 
           ### What's new
 
-          **Look and language**
-          - New look for the app, icon, and installer
-          - English and Turkish. The language comes from Windows unless you choose one
-          - One page to set up the shortcut and the folder when you first start Retrace
-          - A new corner notification and save sound
-          - The layout fits the size of the window
+          - Retrace now updates itself. It downloads a new version in the background, and **Restart and update** installs it, opens Retrace again, and goes on recording
+          - You choose when updates are installed: when you ask for it, or when Retrace starts or quits
+          - Only installers signed by the developer are accepted
+          - If an update cannot be installed, the version you have keeps running and Retrace tells you
+          - The settings have a page for updates
+          - The installer speaks Turkish too
 
-          **Clips**
-          - Clips are grouped by day in a grid or a list, and can be sorted and filtered by app
-          - Select several clips to copy, keep, or delete them, or drag them into other programs
-          - Deleted clips can be brought back for 8 seconds, then go to the Recycle Bin
-          - Full-screen player, and keyboard shortcuts for the Clips page
-          - Clips can start at the exact frame when you trim them, at the cost of re-encoding
-          - A space limit can delete the oldest clips, except those you keep. It is off by default
-          - Clips saved from the Retrace window are named after the game behind it
-
-          **Recording**
-          - Separate hotkeys can save the last 30 seconds, minute, or 5 minutes
-          - Recording can start and stop with your games
-          - The mouse cursor is now recorded, and can be turned off in the settings
-          - The dashboard shows when the memory limit shortens your replay, and can raise it
-
-          **Reliability**
-          - Recording recovers by itself after a locked screen, sleep, a disconnected monitor, or a problem with the sound or the graphics driver, and tells you if it cannot
-          - The engine starts again after a crash, and rebuilds a damaged clip list from the clip files
-          - Long breaks such as sleep no longer end up in a clip
-          - Retrace wakes the processor less often while it waits in the background
-
-          **Settings and updates**
-          - Settings are saved as you change them and can be undone
-          - "Start with Windows" and "Start hidden in the system tray" now work from the settings
-          - The dashboard tells you when a new version is available
-          - Updating waits until a clip that is being saved is complete
-          - Several people signed in to the same computer can use Retrace at the same time
-          - Log files in \`%AppData%\\Retrace\\logs\` help with problem reports
-          - Removed options that had no effect: HDR switch, scaling filter, and fullscreen notifications
+          If you have 0.2.0 or older, download and run this version by hand once. Later versions arrive in the app. Your settings and clips are kept.
 
           ### Highlights
           - Continuous replay buffer in RAM, with no recording to disk until you save a clip
