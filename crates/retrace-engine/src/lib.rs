@@ -4,6 +4,7 @@
 pub mod autostart;
 mod brand;
 pub mod chime;
+pub mod crash_restart;
 pub mod filename;
 pub mod game_watch;
 pub mod hotkey;

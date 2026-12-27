@@ -43,6 +43,12 @@ Sound is kept apart from the video (`sound_keeper.rs`). When it fails, or when i
 
 The user is told when nothing could be recorded for ten seconds or several attempts in a row have failed, and again when recording is back. The same goes for sound, and for a change to the primary monitor and back. Time with a locked screen does not count.
 
+### After a crash
+
+When the engine crashes, for example inside a graphics driver, it starts a new engine before it ends (`crash_restart.rs`). No second program watches it. The new engine waits for the old one to be gone, records again if the old one did, and tells the user. The log names the file that crashed. An engine that crashes within its first minute is not started again.
+
+At start, the engine checks `gallery.db`. A damaged one is renamed to `gallery.db.damaged`, and the list is built again from the clip files, which are never changed. None of those clips is deleted automatically afterwards. The engine also removes `.retrace.tmp` files older than an hour from the clips folder.
+
 Both processes write daily log files to `%AppData%\Retrace\logs`.
 
 ## Settings and language

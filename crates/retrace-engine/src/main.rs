@@ -13,7 +13,7 @@
 use std::path::{Path, PathBuf};
 
 use retrace_config::{ConfigLoadStatus, ConfigStore, RetraceConfig, default_config_path};
-use retrace_core::{CodecExtradata, LOG_DIR_NAME, init_logging};
+use retrace_core::{CodecExtradata, LOG_DIR_NAME, RetraceError, init_logging};
 use retrace_ipc::default_endpoint;
 
 fn default_data_dir() -> PathBuf {
@@ -88,25 +88,27 @@ fn placeholder_video_extradata(cfg: &RetraceConfig) -> CodecExtradata {
     )
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
     init_logging("retrace-engine", &default_data_dir().join(LOG_DIR_NAME));
 
     #[cfg(windows)]
-    {
-        if let Err(err) = win_main::run().await {
-            tracing::error!(error = %err, "retrace-engine exited with error");
-            std::process::exit(1);
-        }
-    }
-
+    let result = std::panic::catch_unwind(|| run_blocking(win_main::run())).unwrap_or_else(|_| {
+        retrace_engine::crash_restart::ended_by_panic();
+        std::process::exit(101);
+    });
     #[cfg(not(windows))]
-    {
-        if let Err(err) = unix_main::run().await {
-            tracing::error!(error = %err, "retrace-engine exited with error");
-            std::process::exit(1);
-        }
+    let result = run_blocking(unix_main::run());
+
+    if let Err(err) = result {
+        tracing::error!(error = %err, "retrace-engine exited with error");
+        std::process::exit(1);
     }
+}
+
+fn run_blocking(
+    engine: impl Future<Output = Result<(), RetraceError>>,
+) -> Result<(), RetraceError> {
+    tokio::runtime::Runtime::new()?.block_on(engine)
 }
 
 #[cfg(not(windows))]
@@ -196,6 +198,7 @@ mod win_main {
     };
     use retrace_engine::autostart;
     use retrace_engine::chime::ChimePlayer;
+    use retrace_engine::crash_restart;
     use retrace_engine::filename::is_retrace_process;
     use retrace_engine::game_watch::{self, GameFinder, GameWatch, WatchAction};
     use retrace_engine::hotkey::{GlobalHotkeyService, HotkeyAction, HotkeyEvent};
@@ -476,6 +479,7 @@ mod win_main {
 
         fn begin_shutdown(&self) {
             self.shutting_down.store(true, Ordering::Release);
+            crash_restart::disarm();
         }
 
         fn start_buffer_locked(&self) -> Result<(), RetraceError> {
@@ -603,6 +607,7 @@ mod win_main {
                 .lifecycle_lock
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            crash_restart::set_recording(true);
             self.start_buffer_locked()
         }
 
@@ -611,6 +616,7 @@ mod win_main {
                 .lifecycle_lock
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            crash_restart::set_recording(false);
             self.stop_buffer_locked()
         }
 
@@ -1466,8 +1472,19 @@ mod win_main {
         }
     }
 
+    /// How long an engine that takes over waits for the crashed one to be gone.
+    const TAKEOVER_TIMEOUT: Duration = Duration::from_secs(20);
+
     pub async fn run() -> Result<(), RetraceError> {
-        let Some(singleton_guard) = SingleInstanceMutex::try_acquire()? else {
+        let args = std::env::args_os().map(|arg| arg.to_string_lossy().into_owned());
+        let after_crash = crash_restart::started_after_crash(args);
+        let mut singleton_guard = SingleInstanceMutex::try_acquire()?;
+        let give_up = Instant::now() + TAKEOVER_TIMEOUT;
+        while after_crash.is_some() && singleton_guard.is_none() && Instant::now() < give_up {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            singleton_guard = SingleInstanceMutex::try_acquire()?;
+        }
+        let Some(singleton_guard) = singleton_guard else {
             tracing::info!("retrace-engine is already running; exiting cleanly");
             return Ok(());
         };
@@ -1475,13 +1492,21 @@ mod win_main {
         // written after that, and the installer waits for this mutex before replacing files.
         std::mem::forget(singleton_guard);
 
+        if let Err(err) =
+            crash_restart::arm(crash_restart::MIN_UPTIME, crash_restart::start_successor)
+        {
+            tracing::warn!(error = %err, "the engine will not start again after a crash");
+        }
+
         let config_path = default_config_path();
         let mut config = load_initial_config(&config_path);
         // The installer and Task Manager change this setting too, so show what Windows will do.
         config.general.start_with_windows = autostart::is_enabled();
         set_language(Language::from_setting(&config.general.language));
-        let open_window = !config.general.start_minimized;
-        let auto_start = config.general.auto_start_buffer && !config.general.record_in_games;
+        // After a crash the user is probably in a game: open no window, and record as before.
+        let open_window = after_crash.is_none() && !config.general.start_minimized;
+        let auto_start = after_crash.unwrap_or(config.general.auto_start_buffer)
+            && !config.general.record_in_games;
         let save_hotkey = config.hotkeys.save_replay.clone();
         let hotkey_cfg = config.hotkeys.clone();
 
@@ -1808,6 +1833,21 @@ mod win_main {
 
         if auto_start && let Err(err) = handle.start_buffer_async().await {
             tracing::error!(error = %err, "failed to auto-start replay buffer");
+        }
+
+        if let Some(was_recording) = after_crash {
+            tracing::warn!(was_recording, "took over from an engine that crashed");
+            handle.notify_info(
+                tr("Retrace restarted", "Retrace yeniden başladı"),
+                if was_recording {
+                    tr(
+                        "It crashed and is recording again. What was in memory is lost.",
+                        "Çöktü, yeniden kaydediyor. Bellekteki son anlar silindi.",
+                    )
+                } else {
+                    tr("It had crashed.", "Beklenmedik şekilde kapanmıştı.")
+                },
+            );
         }
 
         background_tasks.push(tokio::spawn(record_in_games(handle.clone())));
