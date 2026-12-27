@@ -259,8 +259,8 @@ try {
     Assert ($p.WaitForExit(60000) -and $p.ExitCode -ne 0) "nothing is installed on a full disk"
     Assert ((Get-Content -Path $report -Raw) -match "problem There is not enough free space") "the window learns why"
     Assert (-not (Test-Path -Path "R:\Retrace\*")) "no files are left there"
-    "select vdisk file=`"$disk`"", "detach vdisk" | diskpart | Out-Null
-    Remove-Item -Path $disk, $report
+    # Windows may hold the file for longer, so it stays where it is.
+    "select vdisk file=`"$disk`"", "detach vdisk" | diskpart | Out-Host
 
     # The recommended settings.
     $icon = Join-Path ([Environment]::GetFolderPath("Desktop")) "Retrace.lnk"
