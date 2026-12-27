@@ -1,0 +1,195 @@
+//! Length, memory, and the folder of the clips.
+
+use gpui_kit::component::input::Input;
+use gpui_kit::{Context, IntoElement, ParentElement, Styled, div, px};
+use retrace_core::{ContainerFormat, tr};
+use retrace_ui::state::format_span;
+use retrace_ui::theme;
+use retrace_ui::trouble::Remedy;
+
+use crate::app::RetraceApp;
+use crate::views::widgets::{key, option, option_group};
+
+use super::rows::{change, field_row, input_field_box, section};
+
+pub(super) fn render_replay_section(
+    app: &RetraceApp,
+    cx: &mut Context<RetraceApp>,
+) -> impl IntoElement {
+    let replay = &app.settings.draft.replay;
+    let adv = app.settings.is_advanced();
+
+    let dur_chips = [30u32, 60, 120, 300, 600]
+        .into_iter()
+        .map(|secs| {
+            option(
+                ("rep-dur-chip", secs as usize),
+                format_span(secs),
+                replay.duration_secs == secs,
+                change(cx, move |config| config.replay.duration_secs = secs),
+            )
+        })
+        .collect::<Vec<_>>();
+
+    let space_chips = [None, Some(10), Some(25), Some(50), Some(100), Some(250)]
+        .into_iter()
+        // A value written into the config file by hand.
+        .chain(
+            replay
+                .max_clips_gb
+                .filter(|gb| ![10, 25, 50, 100, 250].contains(gb))
+                .map(Some),
+        )
+        .map(|limit: Option<u32>| {
+            option(
+                ("rep-space-chip", limit.unwrap_or(0) as usize),
+                limit.map_or(tr("No limit", "Sınırsız").to_string(), |gb| {
+                    format!("{gb} GB")
+                }),
+                replay.max_clips_gb == limit,
+                change(cx, move |config| config.replay.max_clips_gb = limit),
+            )
+        })
+        .collect::<Vec<_>>();
+
+    let container_chips = [
+        (
+            ContainerFormat::Fmp4,
+            tr("MP4, crash-safe", "MP4, çökmeye dayanıklı"),
+        ),
+        (ContainerFormat::Mkv, "MKV"),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(idx, (fmt, label))| {
+        option(
+            ("rep-container-chip", idx),
+            label,
+            replay.container == fmt,
+            change(cx, move |config| config.replay.container = fmt),
+        )
+    })
+    .collect::<Vec<_>>();
+
+    let mut out = div().flex().flex_col().gap(px(theme::space_lg())).child(
+        section(tr("Replay", "Kayıt"))
+            .child(field_row(
+                tr("Replay length", "Kayıt uzunluğu"),
+                Some(tr("15 to 600 seconds. Written to disk only when you save a clip.", "15 ile 600 saniye arası. Diske yalnızca klip kaydedince yazılır.")),
+                app.settings.field_error("replay.duration_secs"),
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(theme::space_sm()))
+                    .child(option_group(dur_chips))
+                    .child(
+                        div()
+                            .w(px(100.0))
+                            .child(Input::new(&app.inputs.duration)),
+                    ),
+            ))
+            .child(field_row(
+                tr("File format", "Dosya biçimi"),
+                None,
+                None,
+                option_group(container_chips),
+            ))
+            .child(field_row(
+                tr("Clips folder", "Klip klasörü"),
+                Some(tr("Clips that are already saved stay where they are.", "Kaydedilmiş klipler yerinde kalır.")),
+                app.settings.field_error("replay.output_dir"),
+                folder_control(app, "settings-folder", cx),
+            ))
+            .child(field_row(
+                tr("Space for clips", "Klipler için yer"),
+                Some(tr(
+                    "Over the limit, saving a clip deletes the oldest ones for good, not to the Recycle Bin. Clips you keep, trimmed copies, and clips from older versions stay.",
+                    "Sınır aşılınca yeni klip kaydedilirken en eskiler kalıcı olarak silinir, Geri Dönüşüm Kutusu'na gitmez. Sakladığın, kırptığın ve eski sürümlerden kalan klipler durur.",
+                )),
+                app.settings.field_error("replay.max_clips_gb"),
+                option_group(space_chips),
+            )),
+    );
+
+    if adv {
+        let mem_chips = [256u32, 512, 1024, 2048, 4096]
+            .into_iter()
+            .map(|mb| {
+                option(
+                    ("rep-mem-chip", mb as usize),
+                    format!("{mb} MB"),
+                    replay.max_memory_mb == mb,
+                    change(cx, move |config| config.replay.max_memory_mb = mb),
+                )
+            })
+            .collect::<Vec<_>>();
+
+        out = out.child(
+            section(tr("Advanced", "Gelişmiş"))
+                .child(field_row(
+                    tr("Memory limit", "Bellek sınırı"),
+                    Some(tr(
+                        "128 to 8192 MB. The oldest recording is dropped at the limit.",
+                        "128 ile 8192 MB arası. Sınıra gelince en eski kayıt silinir.",
+                    )),
+                    app.settings.field_error("replay.max_memory_mb"),
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(theme::space_sm()))
+                        .child(option_group(mem_chips))
+                        .child(div().w(px(110.0)).child(Input::new(&app.inputs.max_memory))),
+                ))
+                .child(input_field_box(
+                    tr(
+                        "File name ({date}, {time}, {app})",
+                        "Dosya adı ({date}, {time}, {app})",
+                    ),
+                    &app.inputs.filename_template,
+                    app.settings.field_error("replay.filename_template"),
+                    360.0,
+                ))
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .text_color(theme::text_secondary())
+                        .child({
+                            let name = app.settings.filename_preview();
+                            tr!("Preview: {name}", "Örnek: {name}")
+                        }),
+                ),
+        );
+    }
+
+    out
+}
+
+/// The clips folder and a key that picks another one.
+pub fn folder_control(
+    app: &RetraceApp,
+    id: &'static str,
+    cx: &mut Context<RetraceApp>,
+) -> impl IntoElement + use<> {
+    let folder = app.settings.draft.replay.output_dir.display().to_string();
+    div()
+        .flex()
+        .items_center()
+        .gap(px(theme::space_sm()))
+        .child(
+            div()
+                .min_w_0()
+                .px(px(theme::space_md()))
+                .py(px(8.0))
+                .rounded(px(theme::radius()))
+                .bg(theme::bg_well())
+                .text_sm()
+                .truncate()
+                .child(folder),
+        )
+        .child(
+            key(id, Remedy::ChooseFolder.label())
+                .on_click(cx.listener(|this, _, _, cx| this.choose_folder(cx))),
+        )
+}
