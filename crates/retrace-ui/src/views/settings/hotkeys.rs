@@ -277,7 +277,7 @@ pub(super) fn render_hotkeys_section(
 }
 
 /// Keys on the Clips page and what they do. [`RetraceApp::handle_clips_key`] acts on them.
-pub(super) fn clip_keys() -> [(&'static str, &'static str); 17] {
+pub(super) fn clip_keys() -> [(&'static str, &'static str); 18] {
     [
         (
             tr("Space", "Boşluk"),
@@ -303,6 +303,10 @@ pub(super) fn clip_keys() -> [(&'static str, &'static str); 17] {
         ),
         ("F", tr("Full screen", "Tam ekran")),
         ("M", tr("Mute", "Sesi kapat")),
+        (
+            tr("Comma, Period", "Virgül, Nokta"),
+            tr("Play slower or faster", "Daha yavaş ya da hızlı oynat"),
+        ),
         (
             "Enter",
             tr("Open the clip in the grid", "Izgarada seçili klibi aç"),

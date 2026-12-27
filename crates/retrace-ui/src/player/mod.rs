@@ -4,6 +4,8 @@
 mod audio;
 mod clip_files;
 mod selection;
+#[cfg(any(windows, test))]
+mod stretch;
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -14,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::RenderImage;
 use image::{Frame, RgbaImage};
-use retrace_core::ClockUs;
+use retrace_core::{ClockUs, RetraceError};
 use retrace_media::{ClipDecoder, DecodedVideoFrame, ProbedAudioTrack};
 use smallvec::smallvec;
 
@@ -33,6 +35,12 @@ pub use self::selection::{
 
 /// Largest frame that is drawn. Larger ones take too long to upload 60 times a second.
 pub const MAX_FRAME_SIZE: (u32, u32) = (2560, 1440);
+
+/// How fast clips can play.
+pub const SPEEDS: [f32; 5] = [0.25, 0.5, 1.0, 1.5, 2.0];
+
+/// Most frames a second that are drawn when a clip plays faster.
+const FAST_FPS: f64 = 60.0;
 
 /// Lag threshold past which frame sleeping is skipped to catch up gently.
 const FRAME_LATE_SKIP_SLEEP_US: i64 = 50_000;
@@ -87,6 +95,8 @@ pub struct PlayerSnapshot {
     pub volume: f32,
     /// Whether live preview audio is muted.
     pub muted: bool,
+    /// One of [`SPEEDS`]. It stays the same from clip to clip.
+    pub speed: f32,
 }
 
 impl PlayerSnapshot {
@@ -106,6 +116,7 @@ impl PlayerSnapshot {
             enabled_tracks: Vec::new(),
             volume: 1.0,
             muted: false,
+            speed: 1.0,
         }
     }
 
@@ -239,6 +250,7 @@ enum PlayerCommand {
     Resize,
     SetVolume(f32),
     SetMuted(bool),
+    SetSpeed(f32),
     ToggleAudioTrack(u8),
     SetEnabledTracks(Vec<u8>),
     Stop,
@@ -296,6 +308,7 @@ struct SharedPlayerState {
     latest_frame: Mutex<Option<Arc<RenderImage>>>,
     frame_size: Mutex<(u32, u32)>,
     gain_bits: AtomicU32,
+    speed_bits: AtomicU32,
 }
 
 impl SharedPlayerState {
@@ -305,6 +318,7 @@ impl SharedPlayerState {
             latest_frame: Mutex::new(None),
             frame_size: Mutex::new((1280, 720)),
             gain_bits: AtomicU32::new(1.0_f32.to_bits()),
+            speed_bits: AtomicU32::new(1.0_f32.to_bits()),
         }
     }
 
@@ -314,6 +328,10 @@ impl SharedPlayerState {
             self.gain_bits
                 .store(guard.effective_volume().to_bits(), Ordering::Relaxed);
         }
+    }
+
+    fn speed(&self) -> f32 {
+        f32::from_bits(self.speed_bits.load(Ordering::Relaxed))
     }
 
     fn snapshot(&self) -> PlayerSnapshot {
@@ -436,6 +454,13 @@ impl ClipPlayerController {
         self.set_muted(next);
     }
 
+    /// Plays faster or slower from now on.
+    pub fn set_speed(&self, speed: f32) {
+        let speed = speed.clamp(SPEEDS[0], SPEEDS[SPEEDS.len() - 1]);
+        self.shared.update_snapshot(|s| s.speed = speed);
+        self.send(PlayerCommand::SetSpeed(speed));
+    }
+
     /// Toggles whether logical audio track `track_idx` is mixed into live preview playback.
     pub fn toggle_audio_track(&self, track_idx: u8) {
         self.shared.update_snapshot(|s| {
@@ -525,6 +550,7 @@ struct PlayerSession {
     duration_ms: u64,
     origin: Instant,
     origin_pts_us: i64,
+    speed: f64,
     last_pts_us: i64,
     playing: bool,
     ended: bool,
@@ -537,6 +563,34 @@ impl PlayerSession {
         self.origin = Instant::now();
         self.origin_pts_us = pts_us;
         self.last_pts_us = pts_us;
+    }
+
+    /// Where the clip should be now.
+    fn clock_us(&self) -> i64 {
+        self.origin_pts_us + (self.origin.elapsed().as_micros() as f64 * self.speed) as i64
+    }
+
+    /// Time until a frame is due, which is negative for one that is late.
+    fn due_in_us(&self, pts_us: i64) -> i64 {
+        let pts_us = pts_us.max(self.origin_pts_us);
+        ((pts_us - self.clock_us()) as f64 / self.speed) as i64
+    }
+
+    fn set_speed(&mut self, speed: f32) {
+        (self.origin_pts_us, self.origin) = (self.clock_us(), Instant::now());
+        self.speed = f64::from(speed);
+    }
+
+    /// Decodes the next frame to show. A faster clip has more frames than the screen can show, and
+    /// leaving them out also lets a slow computer keep up with the sound.
+    fn next_frame(&mut self) -> Result<Option<DecodedVideoFrame>, RetraceError> {
+        if self.speed <= 1.0 {
+            return self.decoder.next_video_frame();
+        }
+        // Frame times are rounded, so one may come a little early.
+        let apart_us = (1_000_000.0 * self.speed / FAST_FPS) as i64 - 2_000;
+        let from_us = (self.last_pts_us + apart_us).max(self.clock_us());
+        self.decoder.next_video_frame_from(ClockUs(from_us))
     }
 
     /// Applies the size of the video on screen and draws a still frame again in it.
@@ -680,9 +734,7 @@ fn player_worker_loop(rx: mpsc::Receiver<PlayerCommand>, shared: Arc<SharedPlaye
             {
                 None => Duration::ZERO,
                 Some((s, pts_us)) => {
-                    let due_us = pts_us.saturating_sub(s.origin_pts_us).max(0);
-                    let elapsed_us = s.origin.elapsed().as_micros() as i64;
-                    let rem_us = due_us - elapsed_us;
+                    let rem_us = s.due_in_us(pts_us);
                     if rem_us <= 1_500 {
                         Duration::ZERO
                     } else {
@@ -755,6 +807,7 @@ fn player_worker_loop(rx: mpsc::Receiver<PlayerCommand>, shared: Arc<SharedPlaye
                                 duration_ms: info.duration_ms,
                                 origin: Instant::now(),
                                 origin_pts_us: 0,
+                                speed: f64::from(shared.speed()),
                                 last_pts_us: 0,
                                 playing: false,
                                 ended: false,
@@ -860,6 +913,13 @@ fn player_worker_loop(rx: mpsc::Receiver<PlayerCommand>, shared: Arc<SharedPlaye
                 PlayerCommand::SetMuted(muted) => {
                     shared.update_snapshot(|s| s.muted = muted);
                 }
+                PlayerCommand::SetSpeed(speed) => {
+                    shared.speed_bits.store(speed.to_bits(), Ordering::Relaxed);
+                    shared.update_snapshot(|s| s.speed = speed);
+                    if let Some(sess) = session.as_mut() {
+                        sess.set_speed(speed);
+                    }
+                }
                 PlayerCommand::ToggleAudioTrack(idx) => {
                     let tracks = tracked_tracks.get_or_insert_with(Vec::new);
                     if let Some(pos) = tracks.iter().position(|&t| t == idx) {
@@ -930,7 +990,7 @@ fn player_worker_loop(rx: mpsc::Receiver<PlayerCommand>, shared: Arc<SharedPlaye
         }
 
         if sess.pending_frame.is_none() {
-            match sess.decoder.next_video_frame() {
+            match sess.next_frame() {
                 Ok(Some(frame)) => {
                     sess.pending_frame = Some(frame);
                 }
@@ -951,9 +1011,7 @@ fn player_worker_loop(rx: mpsc::Receiver<PlayerCommand>, shared: Arc<SharedPlaye
         let Some(frame_pts_us) = sess.pending_frame.as_ref().map(|f| f.pts_us.0.max(0)) else {
             continue;
         };
-        let elapsed_us = sess.origin.elapsed().as_micros() as i64;
-        let due_us = frame_pts_us.saturating_sub(sess.origin_pts_us).max(0);
-        let delta_us = due_us - elapsed_us;
+        let delta_us = sess.due_in_us(frame_pts_us);
 
         if delta_us > 1_500 {
             // Still early for this frame; wait briefly on the next iteration.

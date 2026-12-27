@@ -10,11 +10,14 @@ use wasapi::{DeviceEnumerator, Direction, SampleType, StreamMode, WaveFormat};
 use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, S_FALSE, S_OK};
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 
+use super::stretch::TimeStretch;
 use super::{AudioSampleQueue, SharedPlayerState, scale_f32_samples_into};
 
 const SAMPLE_RATE: usize = 48_000;
 const CHANNELS: usize = 2;
 const CHANNEL_CAP: usize = 12;
+/// Sound that is decoded ahead of time, half a second of it.
+const MAX_QUEUED_SAMPLES: usize = SAMPLE_RATE / 2 * CHANNELS;
 
 enum AudioMsg {
     Samples(u64, Vec<f32>),
@@ -113,6 +116,8 @@ impl AudioOutput {
 
 impl Drop for AudioOutput {
     fn drop(&mut self) {
+        // Otherwise the message would wait until the queued sound has played.
+        self.clear();
         if let Some(tx) = self.tx.take() {
             let _ = tx.send(AudioMsg::Shutdown);
         }
@@ -122,12 +127,28 @@ impl Drop for AudioOutput {
     }
 }
 
+/// The sound on its way to the device.
+struct Sound {
+    decoded: AudioSampleQueue,
+    stretch: TimeStretch,
+    /// Ready to be played, at the current speed.
+    ready: AudioSampleQueue,
+}
+
+impl Sound {
+    fn clear(&mut self) {
+        self.decoded.clear();
+        self.stretch.reset();
+        self.ready.clear();
+    }
+}
+
 fn reset_stream_state(
     audio_client: &mut wasapi::AudioClient,
-    queue: &mut AudioSampleQueue,
+    sound: &mut Sound,
     started: &mut bool,
 ) {
-    queue.clear();
+    sound.clear();
     if *started {
         let _ = audio_client.stop_stream();
         *started = false;
@@ -173,7 +194,11 @@ fn wasapi_render_loop(
 
     let mut started = false;
     let mut local_gen = generation.load(Ordering::Acquire);
-    let mut queue = AudioSampleQueue::new();
+    let mut sound = Sound {
+        decoded: AudioSampleQueue::new(),
+        stretch: TimeStretch::default(),
+        ready: AudioSampleQueue::new(),
+    };
     let mut scratch = Vec::new();
     let mut pcm_bytes = Vec::new();
 
@@ -181,19 +206,21 @@ fn wasapi_render_loop(
         let latest_gen = generation.load(Ordering::Acquire);
         if latest_gen != local_gen {
             local_gen = latest_gen;
-            reset_stream_state(&mut audio_client, &mut queue, &mut started);
+            reset_stream_state(&mut audio_client, &mut sound, &mut started);
         }
 
-        while let Ok(msg) = rx.try_recv() {
+        while sound.decoded.len() < MAX_QUEUED_SAMPLES
+            && let Ok(msg) = rx.try_recv()
+        {
             match msg {
                 AudioMsg::Samples(msg_gen, samples) => {
                     let active_gen = generation.load(Ordering::Acquire);
                     if active_gen != local_gen {
                         local_gen = active_gen;
-                        reset_stream_state(&mut audio_client, &mut queue, &mut started);
+                        reset_stream_state(&mut audio_client, &mut sound, &mut started);
                     }
                     if msg_gen == local_gen {
-                        queue.push_samples(&samples);
+                        sound.decoded.push_samples(&samples);
                     }
                 }
                 AudioMsg::Pause => {
@@ -205,7 +232,7 @@ fn wasapi_render_loop(
                 AudioMsg::Resume => {}
                 AudioMsg::Clear => {
                     local_gen = generation.load(Ordering::Acquire);
-                    reset_stream_state(&mut audio_client, &mut queue, &mut started);
+                    reset_stream_state(&mut audio_client, &mut sound, &mut started);
                 }
                 AudioMsg::Shutdown => {
                     if started {
@@ -226,10 +253,10 @@ fn wasapi_render_loop(
                     let active_gen = generation.load(Ordering::Acquire);
                     if active_gen != local_gen {
                         local_gen = active_gen;
-                        reset_stream_state(&mut audio_client, &mut queue, &mut started);
+                        reset_stream_state(&mut audio_client, &mut sound, &mut started);
                     }
                     if msg_gen == local_gen {
-                        queue.push_samples(&samples);
+                        sound.decoded.push_samples(&samples);
                     }
                 }
                 Ok(AudioMsg::Pause)
@@ -237,7 +264,7 @@ fn wasapi_render_loop(
                 | Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Ok(AudioMsg::Clear) => {
                     local_gen = generation.load(Ordering::Acquire);
-                    reset_stream_state(&mut audio_client, &mut queue, &mut started);
+                    reset_stream_state(&mut audio_client, &mut sound, &mut started);
                 }
                 Ok(AudioMsg::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => {
                     return;
@@ -246,16 +273,25 @@ fn wasapi_render_loop(
             continue;
         }
 
-        if queue.is_empty() {
+        let avail_frames = audio_client.get_available_space_in_frames().unwrap_or(0) as usize;
+        let speed = shared.speed();
+        sound.stretch.fill(
+            &mut sound.decoded,
+            speed,
+            avail_frames.max(1),
+            &mut sound.ready,
+        );
+
+        if sound.ready.is_empty() {
             match rx.recv_timeout(Duration::from_millis(20)) {
                 Ok(AudioMsg::Samples(msg_gen, samples)) => {
                     let active_gen = generation.load(Ordering::Acquire);
                     if active_gen != local_gen {
                         local_gen = active_gen;
-                        reset_stream_state(&mut audio_client, &mut queue, &mut started);
+                        reset_stream_state(&mut audio_client, &mut sound, &mut started);
                     }
                     if msg_gen == local_gen {
-                        queue.push_samples(&samples);
+                        sound.decoded.push_samples(&samples);
                     }
                 }
                 Ok(AudioMsg::Pause) => {
@@ -267,7 +303,7 @@ fn wasapi_render_loop(
                 Ok(AudioMsg::Resume) => {}
                 Ok(AudioMsg::Clear) => {
                     local_gen = generation.load(Ordering::Acquire);
-                    reset_stream_state(&mut audio_client, &mut queue, &mut started);
+                    reset_stream_state(&mut audio_client, &mut sound, &mut started);
                 }
                 Ok(AudioMsg::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => {
                     if started {
@@ -279,11 +315,10 @@ fn wasapi_render_loop(
             }
         }
 
-        if queue.is_empty() || paused_flag.load(Ordering::Acquire) {
+        if sound.ready.is_empty() || paused_flag.load(Ordering::Acquire) {
             continue;
         }
 
-        let avail_frames = audio_client.get_available_space_in_frames().unwrap_or(0) as usize;
         if avail_frames == 0 {
             if !started {
                 if audio_client.start_stream().is_ok() {
@@ -297,15 +332,15 @@ fn wasapi_render_loop(
             continue;
         }
 
-        let remaining_frames = queue.len() / CHANNELS;
+        let remaining_frames = sound.ready.len() / CHANNELS;
         let frames_to_write = avail_frames.min(remaining_frames);
         if frames_to_write == 0 {
-            queue.clear();
+            sound.ready.clear();
             continue;
         }
 
         let sample_count = frames_to_write * CHANNELS;
-        queue.peek_into(sample_count, &mut scratch);
+        sound.ready.peek_into(sample_count, &mut scratch);
         let gain = f32::from_bits(shared.gain_bits.load(Ordering::Relaxed));
         scale_f32_samples_into(&scratch, gain, &mut pcm_bytes);
 
@@ -315,7 +350,7 @@ fn wasapi_render_loop(
             continue;
         }
 
-        queue.consume(sample_count);
+        sound.ready.consume(sample_count);
 
         if !started {
             if audio_client.start_stream().is_ok() {

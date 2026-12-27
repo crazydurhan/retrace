@@ -607,3 +607,40 @@ fn a_joined_clip_belongs_to_the_first_one() {
     assert!(joined.duration_ms > clips[0].duration_ms.max(clips[1].duration_ms));
     assert!(clips.iter().all(|clip| clip.file_path.exists()));
 }
+
+#[cfg(feature = "ffmpeg")]
+#[test]
+fn clips_play_slower_and_faster() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("clip.mp4");
+    make_test_clip(&file);
+    let player = ClipPlayerController::new();
+    let wait_for = |status: PlayerStatus| {
+        let since = Instant::now();
+        while player.snapshot().status != status {
+            let waited = since.elapsed();
+            assert!(waited < Duration::from_secs(10), "{:?}", player.snapshot());
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        since.elapsed().as_secs_f32()
+    };
+    player.set_speed(2.0);
+    player.load(file.clone());
+    wait_for(PlayerStatus::Paused);
+    assert_eq!(player.snapshot().speed, 2.0);
+
+    // The clip takes a second. A busy computer may need longer, but never less.
+    player.play();
+    let fast = wait_for(PlayerStatus::Ended);
+    assert!((0.4..0.9).contains(&fast), "{fast} s");
+    assert!(player.snapshot().position_ms > 850);
+
+    player.set_speed(0.5);
+    player.play();
+    wait_for(PlayerStatus::Playing);
+    std::thread::sleep(Duration::from_millis(500));
+    player.set_speed(2.0);
+    let changed = wait_for(PlayerStatus::Ended);
+    // A quarter was shown slowly, and the rest takes 0.38 s.
+    assert!((0.3..0.8).contains(&changed), "{changed} s");
+}

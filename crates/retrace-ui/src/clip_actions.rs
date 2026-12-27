@@ -12,13 +12,14 @@ use retrace_gallery::ClipRecord;
 use retrace_ui::drag::drag_files;
 use retrace_ui::library::{ClipSort, Direction, Library};
 use retrace_ui::player::{
-    TrimRangeState, copy_files_to_clipboard, delete_clips_from_store, load_gallery_snapshot,
-    reveal_in_file_manager, set_clips_kept,
+    SPEEDS, TrimRangeState, copy_files_to_clipboard, delete_clips_from_store,
+    load_gallery_snapshot, reveal_in_file_manager, set_clips_kept,
 };
 use retrace_ui::state::{AppTab, load_recent_clips_from_store};
 use retrace_ui::trouble::Problem;
 
 use crate::app::RetraceApp;
+use crate::views::clips::show_speed;
 use crate::views::motion::Shift;
 
 /// How long deleted clips and replaced settings can come back.
@@ -690,6 +691,25 @@ impl RetraceApp {
         cx.notify();
     }
 
+    pub(crate) fn set_speed(&mut self, speed: f32, cx: &mut Context<Self>) {
+        self.player.set_speed(speed);
+        self.player_snapshot = self.player.snapshot();
+        cx.notify();
+    }
+
+    fn change_speed(&mut self, faster: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let now = self.player_snapshot.speed;
+        let next = if faster {
+            SPEEDS.into_iter().find(|speed| *speed > now)
+        } else {
+            SPEEDS.into_iter().rfind(|speed| *speed < now)
+        };
+        if let Some(speed) = next {
+            self.set_speed(speed, cx);
+            show_speed(&self.speed_select, speed, window, cx);
+        }
+    }
+
     fn seek_by(&mut self, step_ms: i64, cx: &mut Context<Self>) {
         let duration_ms = self.clip_duration_ms();
         if duration_ms == 0 {
@@ -847,6 +867,8 @@ impl RetraceApp {
             "f" if playing => self.toggle_player_fullscreen(window, cx),
             "space" if playing && on_page => self.toggle_playback(cx),
             "m" if playing => self.toggle_mute(cx),
+            "," if playing => self.change_speed(false, window, cx),
+            "." if playing => self.change_speed(true, window, cx),
             "i" if playing => self.set_trim_bound_to_playhead(true, cx),
             "o" if playing => self.set_trim_bound_to_playhead(false, cx),
             // What follows would happen out of sight.

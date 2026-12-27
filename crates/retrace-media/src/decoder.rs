@@ -132,7 +132,27 @@ impl ClipDecoder {
 
         #[cfg(feature = "ffmpeg")]
         {
-            self.inner.next_video_frame()
+            self.inner.next_video_frame_from(i64::MIN)
+        }
+    }
+
+    /// Like [`Self::next_video_frame`], but leaves out frames before `pts_us`. That costs much less
+    /// than converting them.
+    pub fn next_video_frame_from(
+        &mut self,
+        pts_us: ClockUs,
+    ) -> Result<Option<DecodedVideoFrame>, RetraceError> {
+        #[cfg(not(feature = "ffmpeg"))]
+        {
+            let _ = pts_us;
+            Err(crate::ffmpeg_disabled_error(
+                "ClipDecoder::next_video_frame_from",
+            ))
+        }
+
+        #[cfg(feature = "ffmpeg")]
+        {
+            self.inner.next_video_frame_from(pts_us.0)
         }
     }
 
@@ -568,8 +588,9 @@ mod imp {
             Ok(())
         }
 
-        pub(crate) fn next_video_frame(
+        pub(crate) fn next_video_frame_from(
             &mut self,
+            from_us: i64,
         ) -> Result<Option<DecodedVideoFrame>, RetraceError> {
             loop {
                 self.raw_video_frame.unref();
@@ -581,6 +602,12 @@ mod imp {
                 };
 
                 if rc == 0 {
+                    let pts = unsafe { (*self.raw_video_frame.as_ptr()).best_effort_timestamp };
+                    if pts != ffi::AV_NOPTS_VALUE
+                        && rescale_to_us(pts, self.video_time_base) < from_us
+                    {
+                        continue;
+                    }
                     let frame = self.convert_received_video_frame()?;
                     return Ok(Some(frame));
                 }

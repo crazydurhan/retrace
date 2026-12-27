@@ -42,7 +42,9 @@ use crate::renaming::Renaming;
 use crate::settings_actions::{ReplacedSettings, SettingsInputs};
 use crate::trimming::TrimJob;
 use crate::updating::UpdateDownload;
-use crate::views::clips::{render_clips, render_fullscreen_player};
+use crate::views::clips::{
+    SpeedChoice, SpeedSelect, render_clips, render_fullscreen_player, speed_select,
+};
 use crate::views::dashboard::render_dashboard;
 use crate::views::library::{AppChoices, Browser, DragOut, SortChoice, app_choices, render_grid};
 use crate::views::motion::{self, Flight, Glide, PlaybackMark, Shift, Thumbnails};
@@ -183,6 +185,7 @@ pub struct RetraceApp {
     pub(crate) clips_search_input: Entity<InputState>,
     pub(crate) renaming: Renaming,
     pub(crate) volume_slider: Entity<SliderState>,
+    pub(crate) speed_select: Entity<SpeedSelect>,
     pub(crate) scrub_preview_ms: Option<u64>,
     pub(crate) timeline_drag: Option<TimelineDrag>,
     /// Window bounds of the clip timeline, recorded on every layout for hit testing.
@@ -271,6 +274,16 @@ impl RetraceApp {
             },
         );
 
+        let speed_select = speed_select(window, cx);
+        let speed_sub = cx.subscribe(
+            &speed_select,
+            |this, _, event: &SelectEvent<Vec<SpeedChoice>>, cx| {
+                if let SelectEvent::Confirm(Some(speed)) = event {
+                    this.set_speed(*speed, cx);
+                }
+            },
+        );
+
         let vol_sub = cx.subscribe(&volume_slider, |this, _, event: &SliderEvent, cx| {
             let (SliderEvent::Change(val) | SliderEvent::Release(val)) = event;
             let vol = val.end().clamp(0.0, 1.0);
@@ -286,7 +299,7 @@ impl RetraceApp {
         let inputs = SettingsInputs::new(window, cx);
         let hotkey_focus_handle = cx.focus_handle();
 
-        let mut subscriptions = vec![search_sub, app_select_sub, sort_sub, vol_sub];
+        let mut subscriptions = vec![search_sub, app_select_sub, sort_sub, speed_sub, vol_sub];
         // After a choice, keys go to the page again.
         subscriptions.push(cx.subscribe_in(
             &clips_app_select,
@@ -295,6 +308,11 @@ impl RetraceApp {
         ));
         subscriptions.push(cx.subscribe_in(
             &sort_select,
+            window,
+            |this, _, _: &DismissEvent, window, cx| this.hotkey_focus_handle.focus(window, cx),
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &speed_select,
             window,
             |this, _, _: &DismissEvent, window, cx| this.hotkey_focus_handle.focus(window, cx),
         ));
@@ -382,6 +400,7 @@ impl RetraceApp {
             clips_search_input,
             renaming: Renaming::new(window, cx),
             volume_slider,
+            speed_select,
             scrub_preview_ms: None,
             timeline_drag: None,
             timeline_bounds: Rc::default(),

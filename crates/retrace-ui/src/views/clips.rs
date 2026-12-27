@@ -6,17 +6,18 @@ use std::sync::Arc;
 use gpui_kit::component::Disableable;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::Input;
+use gpui_kit::component::select::{Select, SelectItem, SelectState};
 use gpui_kit::component::slider::Slider;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AnimationExt, AnyElement, ClickEvent, Context, Corners, Div, FontWeight, InteractiveElement,
-    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit, ParentElement,
-    RenderImage, SpringAnimation, StatefulInteractiveElement, Styled, StyledImage, Window, canvas,
-    div, img, px, relative,
+    AnimationExt, AnyElement, AppContext, ClickEvent, Context, Corners, Div, Entity, FontWeight,
+    InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit,
+    ParentElement, RenderImage, SharedString, SpringAnimation, StatefulInteractiveElement, Styled,
+    StyledImage, Window, canvas, div, img, px, relative,
 };
-use retrace_core::tr;
+use retrace_core::{decimal, tr};
 use retrace_ui::layout;
-use retrace_ui::player::{PlayerStatus, format_timestamp_ms};
+use retrace_ui::player::{PlayerStatus, SPEEDS, format_timestamp_ms};
 use retrace_ui::state::{
     clip_title, format_clip_subtitle, format_duration_ms, format_resolution, track_label,
 };
@@ -550,7 +551,52 @@ fn render_timeline(
     bar
 }
 
-/// Play, position, and volume.
+/// One playback speed.
+#[derive(Clone)]
+pub struct SpeedChoice(f32);
+
+impl SelectItem for SpeedChoice {
+    type Value = f32;
+
+    fn title(&self) -> SharedString {
+        let digits = match self.0 {
+            speed if speed.fract() == 0.0 => 0,
+            speed if (speed * 2.0).fract() == 0.0 => 1,
+            _ => 2,
+        };
+        format!("{}x", decimal(self.0.into(), digits)).into()
+    }
+
+    fn value(&self) -> &Self::Value {
+        &self.0
+    }
+}
+
+pub type SpeedSelect = SelectState<Vec<SpeedChoice>>;
+
+/// Creates the control for the playback speed.
+pub fn speed_select(window: &mut Window, cx: &mut Context<RetraceApp>) -> Entity<SpeedSelect> {
+    cx.new(|cx| {
+        let mut select = SelectState::new(SPEEDS.map(SpeedChoice).to_vec(), None, window, cx);
+        select.set_selected_value(&1.0, window, cx);
+        select
+    })
+}
+
+/// Shows `speed` in the control, written in the current language.
+pub fn show_speed(
+    select: &Entity<SpeedSelect>,
+    speed: f32,
+    window: &mut Window,
+    cx: &mut Context<RetraceApp>,
+) {
+    select.update(cx, |select, cx| {
+        select.set_items(SPEEDS.map(SpeedChoice).to_vec(), window, cx);
+        select.set_selected_value(&speed, window, cx);
+    });
+}
+
+/// Play, position, volume, and speed.
 fn render_playback(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoElement {
     let snap = &app.player_snapshot;
     let duration_ms = app.clip_duration_ms();
@@ -599,6 +645,17 @@ fn render_playback(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoE
                 .w(px(76.0))
                 .flex_shrink_0()
                 .child(Slider::new(&app.volume_slider)),
+        )
+        .child(
+            div()
+                .w(px(84.0))
+                .ml(px(theme::space_sm()))
+                .flex_shrink_0()
+                .child(
+                    Select::new(&app.speed_select)
+                        .accessibility_label(tr("Playback speed", "Oynatma hızı"))
+                        .menu_width(px(110.0)),
+                ),
         )
 }
 

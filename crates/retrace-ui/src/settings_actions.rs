@@ -21,6 +21,7 @@ use retrace_ui::trouble::{Problem, Remedy};
 
 use crate::app::RetraceApp;
 use crate::clip_actions::UNDO_TIME;
+use crate::views::clips::show_speed;
 
 /// Settings that were just replaced, which can still come back.
 pub struct ReplacedSettings {
@@ -268,6 +269,7 @@ impl RetraceApp {
             input.set_placeholder(tr("Search clips", "Klip ara"), window, cx);
         });
         self.library.follow_language(window, cx);
+        show_speed(&self.speed_select, self.player_snapshot.speed, window, cx);
         self.clips_app_select_stale = true;
         // These were written in the language from before.
         self.clips_notice = None;
