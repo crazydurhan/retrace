@@ -99,7 +99,7 @@ cd retrace
 .\dev
 ```
 
-Later runs only rebuild what changed. `.\dev -Test` also runs the tests, and `.\dev -Installer` builds the setup program.
+Later runs only rebuild what changed. `.\dev -Test` also runs the tests, `.\dev -Installer` builds the setup program, and `.\dev -Measure` shows how much of the computer the running Retrace uses.
 
 To build by hand, you need Rust 1.100 or later, the MSVC build tools, LLVM (for `libclang`), and an LGPL shared build of FFmpeg 8.1. `scripts/get-ffmpeg.ps1` downloads the FFmpeg build that Retrace ships. Set `FFMPEG_DIR` to the FFmpeg folder and add its `bin` folder to `PATH`, then run in PowerShell:
 

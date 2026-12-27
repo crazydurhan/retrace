@@ -27,15 +27,15 @@ flowchart LR
 ## Recording pipeline
 
 1. **Capture:** The engine records one monitor through DXGI Desktop Duplication, with Windows Graphics Capture as a fallback. It restarts capture after display changes and similar interruptions.
-2. **Processing:** HDR frames are tone-mapped to SDR, the mouse cursor is drawn if enabled, and the result is scaled and converted to NV12 on the GPU. On hybrid graphics systems, frames are transferred between adapters when capture and encoding use different ones.
+2. **Processing:** HDR frames are tone-mapped to SDR, the mouse cursor is drawn if enabled, and the result is scaled and converted to NV12 on the GPU. The recording keeps its size when a game lowers the screen resolution, and a screen of another shape is centered on black. On hybrid graphics systems, frames are transferred between adapters when capture and encoding use different ones.
 3. **Encoding:** Retrace detects the available hardware encoders. It uses a native backend where one is available and otherwise falls back to the universal Windows Media Foundation backend.
 4. **Audio:** WASAPI sources are mixed into one to six tracks and encoded as AAC.
-5. **Buffering:** Encoded packets are kept in a RAM ring buffer limited by both duration and memory use.
-6. **Saving:** The hotkey takes a snapshot of the buffer. A background task writes it to a temporary file, then renames it when the clip is complete.
+5. **Buffering:** Encoded packets are kept in a RAM ring buffer limited by both duration and memory use. A pause of more than five seconds, such as a locked screen or sleep, is cut out.
+6. **Saving:** The hotkey takes a snapshot of the buffer. A background task writes it to a temporary file, then renames it when the clip is complete. Clips are written one at a time.
 
 ## Recovery
 
-If the encoder keeps rejecting frames for a second, or produces nothing for five, the engine rebuilds the capture and encoding pipeline. Compatible recording already in memory is kept. The status stays at "Recovering" until new video arrives, and the user is alerted when several attempts in a row fail.
+If the encoder keeps rejecting frames for a second, does not answer for two, or produces nothing for five, the engine rebuilds the capture and encoding pipeline. Compatible recording already in memory is kept. The status stays at "Recovering" until new video arrives, and the user is alerted when several attempts in a row fail.
 
 Both processes write daily log files to `%AppData%\Retrace\logs`.
 

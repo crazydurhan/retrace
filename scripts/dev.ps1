@@ -14,6 +14,9 @@
 .PARAMETER Installer
     Build the setup program instead of starting Retrace. Needs Inno Setup 6.
 
+.PARAMETER Measure
+    Measure how much of the computer the running Retrace uses. Builds nothing.
+
 .PARAMETER Check
     Only report which tools were found. Changes nothing.
 
@@ -21,6 +24,7 @@
     .\dev
     .\dev -Test
     .\dev -Installer
+    .\dev -Measure
 #>
 [CmdletBinding()]
 param(
@@ -28,6 +32,7 @@ param(
     [switch]$NoRun,
     [switch]$Test,
     [switch]$Installer,
+    [switch]$Measure,
     [switch]$Check
 )
 
@@ -192,6 +197,11 @@ function Invoke-Main {
         foreach ($tool in Get-Tools) {
             Write-Host ("{0,-32} {1}" -f $tool.Name, $(if ($tool.Found) { "found" } else { "missing" }))
         }
+        return
+    }
+
+    if ($Measure) {
+        & (Join-Path $PSScriptRoot "measure.ps1")
         return
     }
 
