@@ -11,6 +11,7 @@ use std::ffi::OsString;
 use std::path::Path;
 #[cfg(any(feature = "ffmpeg", test))]
 use std::path::PathBuf;
+use std::time::Duration;
 
 use retrace_core::RetraceError;
 
@@ -97,6 +98,33 @@ impl Drop for TempFileGuard {
             );
         }
     }
+}
+
+/// Removes unfinished files that a crash or a power cut left in `dir`, and returns how many.
+///
+/// Files younger than `min_age` stay, because another process may still be writing them.
+pub fn remove_leftovers(dir: &Path, min_age: Duration) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let is_leftover = |entry: &std::fs::DirEntry| {
+        let name = entry.file_name();
+        name.to_string_lossy().ends_with(TEMP_FILE_SUFFIX)
+            && entry.metadata().is_ok_and(|meta| {
+                let age = meta.modified().ok().and_then(|time| time.elapsed().ok());
+                meta.is_file() && age.is_some_and(|age| age >= min_age)
+            })
+    };
+    let mut removed = 0;
+    for entry in entries.flatten().filter(is_leftover) {
+        match std::fs::remove_file(entry.path()) {
+            Ok(()) => removed += 1,
+            Err(err) => {
+                tracing::debug!(path = %entry.path().display(), error = %err, "leftover file stays");
+            }
+        }
+    }
+    removed
 }
 
 /// Checks whether `src` and `dest` resolve to the same canonical filesystem path so callers
@@ -1076,7 +1104,37 @@ pub(crate) mod ff {
 
 #[cfg(test)]
 mod tests {
-    use super::{MonotonicDtsTracker, TempFileGuard, paths_refer_to_same_file, temp_path_for};
+    use super::{
+        MonotonicDtsTracker, TempFileGuard, paths_refer_to_same_file, remove_leftovers,
+        temp_path_for,
+    };
+
+    #[test]
+    fn only_old_unfinished_files_are_removed() {
+        use std::time::{Duration, SystemTime};
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str, age_secs: u64| {
+            let path = dir.path().join(name);
+            let file = std::fs::File::create(&path).unwrap();
+            file.set_modified(SystemTime::now() - Duration::from_secs(age_secs))
+                .unwrap();
+            path
+        };
+        let leftover = file("a.mp4.retrace.tmp", 7_200);
+        let in_use = file("b.mp4.retrace.tmp", 60);
+        let clip = file("c.mp4", 7_200);
+        let foreign = file("d.tmp", 7_200);
+        let folder = dir.path().join("e.retrace.tmp");
+        std::fs::create_dir(&folder).unwrap();
+
+        assert_eq!(remove_leftovers(dir.path(), Duration::from_secs(3_600)), 1);
+        assert!(!leftover.exists());
+        assert!(in_use.exists() && clip.exists() && foreign.exists() && folder.exists());
+        assert_eq!(
+            remove_leftovers(&dir.path().join("none"), Duration::ZERO),
+            0
+        );
+    }
 
     #[test]
     fn monotonic_dts_tracker_enforces_strict_order_and_pts_ge_dts() {

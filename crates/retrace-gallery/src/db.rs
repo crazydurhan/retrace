@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use retrace_core::RetraceError;
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, params};
 
 use crate::ClipRecord;
 
@@ -114,6 +114,44 @@ pub(crate) fn open_and_init(db_path: &Path) -> Result<Connection, RetraceError> 
 
     init_schema(&conn)?;
     Ok(conn)
+}
+
+/// Describes the damage of an existing database. Any other problem, such as a locked file, is not
+/// damage: the database must not be given up for it.
+pub(crate) fn find_damage(db_path: &Path) -> Option<String> {
+    if !db_path.exists() {
+        return None;
+    }
+    let check = || -> rusqlite::Result<String> {
+        let conn = Connection::open(db_path)?;
+        conn.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
+        conn.query_row("PRAGMA quick_check(1)", [], |row| row.get(0))
+    };
+    match check() {
+        Ok(result) => (result != "ok").then_some(result),
+        Err(err) => matches!(
+            err.sqlite_error_code(),
+            Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)
+        )
+        .then(|| err.to_string()),
+    }
+}
+
+/// Renames a damaged database to `<name>.damaged`, replacing an earlier one.
+pub(crate) fn set_aside(db_path: &Path) -> std::io::Result<()> {
+    let with_suffix = |suffix: &str| {
+        let mut path = db_path.as_os_str().to_owned();
+        path.push(suffix);
+        PathBuf::from(path)
+    };
+    // SQLite would apply a log that stays behind to the new database.
+    for suffix in ["-wal", "-shm"] {
+        match std::fs::remove_file(with_suffix(suffix)) {
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err),
+            _ => {}
+        }
+    }
+    std::fs::rename(db_path, with_suffix(".damaged"))
 }
 
 /// Creates the `clips` table and supporting indexes if they do not already exist.

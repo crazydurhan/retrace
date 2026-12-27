@@ -26,6 +26,9 @@ use crate::filename::unique_clip_path;
 /// Capacity of the internal [`EngineEvent`] broadcast bus shared across all connected IPC clients.
 const EVENT_BUS_CAPACITY: usize = 256;
 
+/// Age from which an unfinished file is certainly not being written any more.
+const LEFTOVER_MIN_AGE: Duration = Duration::from_secs(3_600);
+
 /// Enumerated local graphics, encoder, monitor, and audio hardware capabilities.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HardwareInventory {
@@ -765,6 +768,12 @@ impl EngineHandle {
         let output_dir = self.get_config().replay.output_dir;
         std::fs::create_dir_all(&output_dir)?;
         let mut store = self.state.gallery.lock().unwrap_or_else(|e| e.into_inner());
+        for dir in [output_dir.as_path(), store.thumb_cache_dir()] {
+            let removed = retrace_media::remove_leftovers(dir, LEFTOVER_MIN_AGE);
+            if removed > 0 {
+                tracing::info!(dir = %dir.display(), removed, "removed unfinished files");
+            }
+        }
         store.sync_directory(&output_dir)
     }
 
@@ -802,7 +811,17 @@ impl EngineOrchestrator {
     /// Opens [`GalleryStore`], initializes [`ReplayRingBuffer`], and binds the local [`IpcServer`]
     /// so clients can immediately connect once [`Self::run`] starts accepting connections.
     pub async fn bind(options: EngineOrchestratorOptions) -> Result<Self, RetraceError> {
-        let gallery = GalleryStore::open(&options.gallery_db_path, &options.thumb_cache_dir)?;
+        let (gallery, rebuilt) =
+            GalleryStore::open_or_rebuild(&options.gallery_db_path, &options.thumb_cache_dir)?;
+        if rebuilt {
+            options.notifier.notify_info(
+                tr("Clip list rebuilt", "Klip listesi yenilendi"),
+                tr(
+                    "It was damaged. Your clips are safe, but Always keep is off for all of them.",
+                    "Liste bozulmuştu. Kliplerin duruyor ama Hep sakla işaretleri silindi.",
+                ),
+            );
+        }
 
         let max_bytes = (options.config.replay.max_memory_mb as usize).saturating_mul(1024 * 1024);
         let ring_buffer = ReplayRingBuffer::new(

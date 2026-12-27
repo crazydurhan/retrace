@@ -77,6 +77,27 @@ impl GalleryStore {
         })
     }
 
+    /// Like [`Self::open`], but sets a damaged database aside and starts a new one. Returns
+    /// whether it did, so that the caller can fill the new one with [`Self::sync_directory`].
+    ///
+    /// Which clips were recorded or kept is lost, so none of the old ones is deleted
+    /// automatically afterwards. The clip files themselves are not touched.
+    pub fn open_or_rebuild(
+        db_path: &Path,
+        thumb_cache_dir: &Path,
+    ) -> Result<(Self, bool), RetraceError> {
+        let rebuilt = match db::find_damage(db_path) {
+            Some(damage) => {
+                tracing::error!(db_path = %db_path.display(), damage, "the gallery is damaged");
+                db::set_aside(db_path)
+                    .inspect_err(|err| tracing::error!(error = %err, "it cannot be set aside"))
+                    .is_ok()
+            }
+            None => false,
+        };
+        Ok((Self::open(db_path, thumb_cache_dir)?, rebuilt))
+    }
+
     /// Synchronizes `clips_dir` into the SQLite index:
     ///
     /// - Indexes new `.mp4` and `.mkv` clips (case-insensitive).

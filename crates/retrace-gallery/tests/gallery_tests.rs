@@ -837,3 +837,65 @@ fn databases_from_older_versions_are_upgraded() {
         assert!(!clips[0].recorded && !clips[0].kept);
     }
 }
+
+fn gallery_with_many_clips(db: &Path, thumbs: &Path) {
+    drop(GalleryStore::open(db, thumbs).unwrap());
+    let mut conn = rusqlite::Connection::open(db).unwrap();
+    let tx = conn.transaction().unwrap();
+    for i in 0..500 {
+        tx.execute(
+            "INSERT INTO clips (file_path, file_name, app_name, created_at_unix, mtime_secs,
+                 mtime_nanos, duration_ms, size_bytes, width, height, fps, codec, audio_track_names)
+             VALUES (?1, 'clip.mp4', 'Game', 1, 1, 0, 1, 1, 1, 1, 60, 'h264', '[]')",
+            [format!("/clips/{i}.mp4")],
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+}
+
+#[test]
+fn a_healthy_gallery_is_not_rebuilt() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, thumbs) = (dir.path().join("gallery.db"), dir.path().join("thumbs"));
+    let (_, rebuilt) = GalleryStore::open_or_rebuild(&db, &thumbs).unwrap();
+    assert!(!rebuilt, "a new gallery is not a damaged one");
+    gallery_with_many_clips(&db, &thumbs);
+
+    let (store, rebuilt) = GalleryStore::open_or_rebuild(&db, &thumbs).unwrap();
+    assert!(!rebuilt);
+    assert_eq!(store.count().unwrap(), 500);
+}
+
+#[test]
+fn a_file_that_is_no_database_is_set_aside() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, thumbs) = (dir.path().join("gallery.db"), dir.path().join("thumbs"));
+    std::fs::write(&db, vec![0x5a; 8192]).unwrap();
+    std::fs::write(dir.path().join("gallery.db-wal"), b"old").unwrap();
+
+    let (store, rebuilt) = GalleryStore::open_or_rebuild(&db, &thumbs).unwrap();
+    assert!(rebuilt);
+    assert_eq!(store.count().unwrap(), 0);
+    let damaged = std::fs::read(dir.path().join("gallery.db.damaged")).unwrap();
+    assert_eq!(damaged, vec![0x5a; 8192]);
+}
+
+/// Such a file opens without an error and fails only when the damaged part is read.
+#[test]
+fn damage_inside_the_gallery_is_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, thumbs) = (dir.path().join("gallery.db"), dir.path().join("thumbs"));
+    // An older damaged copy must not be in the way.
+    std::fs::write(dir.path().join("gallery.db.damaged"), b"older").unwrap();
+    gallery_with_many_clips(&db, &thumbs);
+    let mut bytes = std::fs::read(&db).unwrap();
+    let middle = bytes.len() / 2 / 4096 * 4096;
+    bytes[middle..middle + 8192].fill(0xff);
+    std::fs::write(&db, bytes).unwrap();
+    assert!(GalleryStore::open(&db, &thumbs).is_ok());
+
+    let (store, rebuilt) = GalleryStore::open_or_rebuild(&db, &thumbs).unwrap();
+    assert!(rebuilt);
+    assert_eq!(store.count().unwrap(), 0);
+}

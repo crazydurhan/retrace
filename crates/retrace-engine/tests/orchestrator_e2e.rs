@@ -30,6 +30,7 @@ use tokio::task::JoinHandle;
 
 #[derive(Default)]
 struct SpyNotifier {
+    infos: Mutex<Vec<(String, String)>>,
     saved: Mutex<Vec<SaveNotification>>,
     errors: Mutex<Vec<(String, String)>>,
     hotkey_conflicts: Mutex<Vec<(String, String)>>,
@@ -64,6 +65,11 @@ impl Notifier for SpyNotifier {
             .lock()
             .unwrap()
             .push((title.to_string(), message.to_string()));
+    }
+
+    fn notify_info(&self, title: &str, message: &str) {
+        let text = (title.to_string(), message.to_string());
+        self.infos.lock().unwrap().push(text);
     }
 
     fn notify_hotkey_conflict(&self, hotkey: &str, reason: &str) {
@@ -1475,4 +1481,39 @@ fn own_windows_are_not_mistaken_for_the_recorded_app() {
     assert!(is_retrace_process("retrace-ui"));
     assert!(is_retrace_process("Retrace-Engine"));
     assert!(!is_retrace_process("RetraceRacing"));
+}
+
+#[tokio::test]
+async fn a_damaged_gallery_does_not_stop_the_engine() {
+    let temp = tempfile::tempdir().unwrap();
+    let clips = temp.path().join("clips");
+    std::fs::create_dir(&clips).unwrap();
+    std::fs::write(temp.path().join("gallery.db"), vec![0x5a; 8192]).unwrap();
+    let leftover = clips.join("a.mp4.retrace.tmp");
+    std::fs::File::create(&leftover)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(86_400))
+        .unwrap();
+
+    let mut config = RetraceConfig::default();
+    config.replay.output_dir = clips;
+    let notifier = Arc::new(SpyNotifier::default());
+    let engine = EngineOrchestrator::bind(EngineOrchestratorOptions {
+        config,
+        config_path: temp.path().join("config.toml"),
+        ipc_endpoint: IpcEndpoint::unique_temp("retrace-damaged-gallery"),
+        gallery_db_path: temp.path().join("gallery.db"),
+        thumb_cache_dir: temp.path().join("thumbs"),
+        initial_video_extradata: CodecExtradata::new(VideoCodec::H264, 320, 180, 30, 1, vec![]),
+        initial_audio_tracks: vec![],
+        notifier: notifier.clone(),
+        hardware: Arc::new(NullHardwareProvider::new()),
+        telemetry_tick_interval: Duration::from_secs(30),
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(notifier.infos.lock().unwrap().len(), 1);
+    engine.handle().sync_gallery().unwrap();
+    assert!(!leftover.exists());
 }
