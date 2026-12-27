@@ -1,3 +1,3 @@
-# Public half of the key that signs updates. The private half is the secret UPDATE_SIGNING_KEY of
-# the repository. Replacing the pair cuts off every installed copy from further updates.
+# Public half of the key that signs updates. The private half stays out of the repository.
+# Replacing the pair cuts off every installed copy from further updates.
 a1cba37f96e601483d660e9d179ba897c801ea1ea9c87bf415a898253895e50a

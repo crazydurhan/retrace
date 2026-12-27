@@ -106,6 +106,27 @@ impl Fixture {
         Ok(std::fs::read(out).unwrap())
     }
 
+    /// Checks a description like the release workflow and returns what it publishes.
+    fn check(&self, version: &str, installer: &[u8], text: &[u8]) -> Result<Vec<u8>, String> {
+        let exe = self.dir.path().join("setup.exe");
+        let out = self.dir.path().join("checked.txt");
+        std::fs::write(&exe, installer).unwrap();
+        let _ = std::fs::remove_file(&out);
+        let run = Command::new("bash")
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../installer/check-update.sh"))
+            .arg(version)
+            .args([&exe, &out])
+            .arg(self.dir.path().join("key.pub"))
+            .env("UPDATE_DESCRIPTION", std::str::from_utf8(text).unwrap())
+            .output()
+            .unwrap();
+        if !run.status.success() {
+            assert!(!out.exists());
+            return Err(String::from_utf8_lossy(&run.stderr).into_owned());
+        }
+        Ok(std::fs::read(out).unwrap())
+    }
+
     /// A release whose description fits `signed`, but which serves `served`.
     fn site(&self, version: &str, signed: &[u8], served: &[u8]) -> Site {
         let description = self.sign(&self.private, version, signed).unwrap();
@@ -313,6 +334,28 @@ fn only_the_key_of_the_app_can_sign() {
     // Pasted from Windows.
     let pasted = fixture.private.replace('\n', "\r\n");
     assert!(fixture.sign(&pasted, VERSION, b"setup").is_ok());
+}
+
+#[test]
+fn a_release_is_not_published_with_a_wrong_description() {
+    let fixture = Fixture::new();
+    let good = fixture.sign(&fixture.private, VERSION, b"setup").unwrap();
+    // As the workflow receives it: pasted text may lose the end of its last line.
+    let pasted = good.strip_suffix(b"\n").unwrap();
+    assert_eq!(fixture.check(VERSION, b"setup", pasted).unwrap(), good);
+
+    let refused = |version, installer: &[u8], description: &[u8]| {
+        let checked = fixture.check(version, installer, description);
+        assert!(checked.is_err(), "{checked:?}");
+    };
+    refused(VERSION, b"other", &good);
+    refused("0.4.0", b"setup", &good);
+    refused(VERSION, b"setup", b"");
+    let text = String::from_utf8(good.clone()).unwrap();
+    refused(VERSION, b"setup", format!("{text}{text}").as_bytes());
+    let other = Fixture::new();
+    let foreign = other.sign(&other.private, VERSION, b"setup").unwrap();
+    refused(VERSION, b"setup", &foreign);
 }
 
 #[test]

@@ -14,6 +14,9 @@ on:
         description: "Artifact name to publish"
         required: true
         default: "Retrace-Setup-0.2.0-x64"
+      update_description:
+        description: "Output of installer/sign-update.sh, if it was signed elsewhere"
+        required: false
 
 permissions:
   contents: write
@@ -39,9 +42,10 @@ jobs:
           ls -lh release-assets
 
       # Installed copies download only what is signed with the key they were built with.
-      - name: Sign the update
+      - name: Sign the update, or check its signature
         env:
           UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+          UPDATE_DESCRIPTION: ${{ inputs.update_description }}
           TAG: ${{ inputs.tag }}
         run: |
           VERSION="${TAG#v}"
@@ -50,11 +54,12 @@ jobs:
             echo "The artifact has no $EXE_FILE!" >&2
             exit 1
           fi
-          if ! grep -qv '^#' installer/update-key.pub; then
-            echo "::warning::There is no update key yet, so this release cannot be downloaded by the app."
-            exit 0
+          OUTPUT="release-assets/Retrace-$VERSION-update.txt"
+          if [ -n "$UPDATE_DESCRIPTION" ]; then
+            installer/check-update.sh "$VERSION" "$EXE_FILE" "$OUTPUT"
+          else
+            installer/sign-update.sh "$VERSION" "$EXE_FILE" "$OUTPUT"
           fi
-          installer/sign-update.sh "$VERSION" "$EXE_FILE" "release-assets/Retrace-$VERSION-update.txt"
 
       - name: Compute SHA-256 and publish release
         env:

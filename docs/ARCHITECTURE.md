@@ -67,7 +67,7 @@ The interface trims in the background and writes to a temporary file, which gets
 
 ## Updates
 
-The window asks GitHub for the newest release and downloads its installer in the background. Each release has a short description with the version, size, and checksum of the installer. The release workflow signs it with a key that only the workflow has, and `installer/update-key.pub` is the other half, built into the app. An installer that does not fit a signed description of the offered version is deleted. The file is checked again right before it runs.
+The window asks GitHub for the newest release and downloads its installer in the background. Each release has a short description with the version, size, and checksum of the installer. It is signed with a private key, either in the release workflow or before it by `installer/sign-update.sh`, and `installer/update-key.pub` is the other half, built into the app. An installer that does not fit a signed description of the offered version is deleted. The file is checked again right before it runs.
 
 The installer closes Retrace, waits for a clip that is being saved, and starts again what ran before, also when the installation failed. The user starts it from the window. If they want updates installed by themselves, the engine has `retrace-ui --install-update` do it when it starts or quits, so no recording is lost. That is tried once per download. Before the installer changes a file, it checks the free space and that every file can be replaced. The window notes the version in `installing.txt` next to the download, and the next window tells from it whether the update worked.
 

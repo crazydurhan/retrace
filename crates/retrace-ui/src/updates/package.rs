@@ -1,8 +1,8 @@
 //! Downloads the installer of a new version, and trusts it only with the right signature.
 //!
 //! Next to each installer, a release has a short description that names its version, size, and
-//! checksum. `installer/sign-update.sh` writes and signs it with a key that only the release
-//! workflow has, so an installer that somebody swapped or renamed is never run.
+//! checksum. `installer/sign-update.sh` writes and signs it with a private key, so an installer that
+//! somebody swapped or renamed is never run.
 
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
