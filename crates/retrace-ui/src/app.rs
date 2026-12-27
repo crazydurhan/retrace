@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::select::{SelectEvent, SelectState};
@@ -39,6 +39,7 @@ use retrace_ui::window_state::WindowState;
 
 use crate::views::clips::{AppChoices, app_choices, render_clips, render_fullscreen_player};
 use crate::views::dashboard::render_dashboard;
+use crate::views::motion::{self, Glide};
 use crate::views::settings::render_settings;
 use crate::views::widgets::mark;
 
@@ -100,7 +101,14 @@ pub struct RetraceApp {
     pub(crate) player: ClipPlayerController,
     pub(crate) player_snapshot: PlayerSnapshot,
     pub(crate) player_frame: Option<Arc<RenderImage>>,
+    /// When the first frame of the selected clip came.
+    pub(crate) player_frame_since: Option<Instant>,
     pending_drop_images: Vec<Arc<RenderImage>>,
+    /// The page on screen, and whether it is the full-screen player.
+    page: (AppTab, bool),
+    page_since: Instant,
+    nav_glide: Glide,
+    pub(crate) rail_glide: Glide,
     /// Whether the video fills the window.
     pub(crate) player_fullscreen: bool,
     /// Whether the controls are on the full-screen video. They hide during playback.
@@ -235,6 +243,10 @@ impl RetraceApp {
         subscriptions.push(cx.observe_window_bounds(window, |this, window, cx| {
             this.remember_window(window, cx);
         }));
+        subscriptions.push(cx.observe_window_activation(window, |_, window, cx| {
+            motion::follow_window(window, cx);
+        }));
+        motion::follow_window(window, cx);
         let app = cx.weak_entity();
         window.on_window_should_close(cx, move |_, cx| {
             let _ = app.update(cx, |app, _| app.save_window_state());
@@ -319,6 +331,11 @@ impl RetraceApp {
             player,
             player_snapshot,
             player_frame: None,
+            player_frame_since: None,
+            page: (AppTab::Dashboard, false),
+            page_since: Instant::now(),
+            nav_glide: Glide::default(),
+            rail_glide: Glide::default(),
             pending_drop_images: Vec::new(),
             player_fullscreen: false,
             player_controls_shown: true,
@@ -478,6 +495,8 @@ impl RetraceApp {
                                 if app.pending_drop_images.len() < 8 {
                                     app.pending_drop_images.push(old);
                                 }
+                            } else {
+                                app.player_frame_since = Some(Instant::now());
                             }
                             changed = true;
                         }
@@ -541,6 +560,11 @@ impl RetraceApp {
         .into_iter()
         .find(|&(width, height)| width > 0 && height > 0)
         .map_or(16.0 / 9.0, |(width, height)| width as f32 / height as f32)
+    }
+
+    /// Whether the page has been open long enough for new elements to arrive on it.
+    pub(crate) fn page_settled(&self) -> bool {
+        self.page_since.elapsed() > motion::PAGE_SETTLED
     }
 
     pub(crate) fn toggle_playback(&mut self, cx: &mut Context<Self>) {
@@ -1554,11 +1578,8 @@ impl RetraceApp {
                     } else {
                         theme::text_secondary()
                     })
-                    .bg(if active {
-                        theme::bg_window()
-                    } else {
-                        theme::bg_panel()
-                    })
+                    .relative()
+                    .children(active.then(|| self.nav_glide.target()))
                     .cursor_pointer()
                     .hover(|s| {
                         if active {
@@ -1618,7 +1639,18 @@ impl RetraceApp {
                             .child("Retrace"),
                     ),
             )
-            .children(tabs)
+            .child(
+                div()
+                    .relative()
+                    .flex()
+                    .h_full()
+                    .child(self.nav_glide.highlight(
+                        self.state.active_tab as usize,
+                        theme::bg_window(),
+                        0.0,
+                    ))
+                    .children(tabs),
+            )
             .child(
                 div()
                     .ml_auto()
@@ -1660,6 +1692,13 @@ impl Render for RetraceApp {
         }
         let fullscreen = self.player_fullscreen;
 
+        let page = (self.state.active_tab, fullscreen);
+        if self.page != page {
+            self.page = page;
+            self.page_since = Instant::now();
+        }
+        let page_id = ("page", page.0 as usize * 2 + usize::from(fullscreen));
+
         let content = match self.state.active_tab {
             _ if fullscreen => render_fullscreen_player(self, cx).into_any_element(),
             AppTab::Dashboard => render_dashboard(self, cx).into_any_element(),
@@ -1692,7 +1731,10 @@ impl Render for RetraceApp {
                     .flex_1()
                     .min_h_0()
                     .overflow_hidden()
-                    .child(content),
+                    .child(motion::page(
+                        page_id,
+                        div().flex().flex_col().size_full().child(content),
+                    )),
             )
     }
 }

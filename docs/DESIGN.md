@@ -48,7 +48,18 @@ Shared controls are in `crates/retrace-ui/src/views/widgets.rs`.
 - **Option group:** a recessed row in which the selected option is bone.
 - **Settings row:** label and description on the left, control on the right, separated by a line. No cards.
 
-The one animation is the flyback: a white line that runs from right to left. When a clip is saved, it crosses the memory strip from the present to the start of the clip. In the corner notification it uncovers the message and then writes the logo, which ends in the status color. Both follow the system setting for reduced motion.
+## Motion
+
+The flyback is a white line that runs from right to left. When a clip is saved, it crosses the memory strip from the present to the start of the clip. In the corner notification it uncovers the message and then writes the logo, which ends in the status color.
+
+All other motion answers an action and takes less than a quarter of a second. It is in `crates/retrace-ui/src/views/motion.rs`.
+
+- The highlight of a tab, settings section, or option moves to the new choice.
+- A new page fades in. A clip opens from its thumbnail.
+- Notices push the page down as they appear, and a new clip fades in at its place.
+- The memory strip grows and shrinks smoothly, and the full-screen controls slide.
+
+Nothing repeats, so an idle window draws nothing extra. Motion is off while the window is in the background and when "Animation effects" is off in the Windows settings.
 
 ## Layout
 

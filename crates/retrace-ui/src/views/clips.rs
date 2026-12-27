@@ -8,9 +8,10 @@ use gpui_kit::component::select::{SearchableVec, Select, SelectItem};
 use gpui_kit::component::slider::Slider;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AnyElement, App, ClickEvent, Context, Corners, FontWeight, InteractiveElement, IntoElement,
-    MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, canvas, div, px, relative, uniform_list,
+    AnimationExt, AnyElement, App, ClickEvent, Context, Corners, Div, FontWeight,
+    InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit,
+    ParentElement, SharedString, SpringAnimation, StatefulInteractiveElement, Styled, StyledImage,
+    Window, canvas, div, img, px, relative, uniform_list,
 };
 use retrace_gallery::ClipRecord;
 use retrace_ui::layout;
@@ -20,6 +21,7 @@ use retrace_ui::theme;
 
 use crate::app::RetraceApp;
 use crate::views::dashboard::clip_thumbnail;
+use crate::views::motion::{self, notice_arrival};
 use crate::views::widgets::{
     KeyExt, NoticeKind, danger_key, group_title, key, main_key, note, notice, option, option_group,
     text_key,
@@ -33,6 +35,8 @@ const CLIP_ROW_GAP_PX: f32 = 4.0;
 const LABEL_WIDTH_PX: f32 = 110.0;
 const HANDLE_WIDTH_PX: f32 = 14.0;
 const TIMELINE_HEIGHT_PX: f32 = 48.0;
+/// How far the full-screen controls move out of view, at least their height.
+const CONTROLS_TRAVEL_PX: f32 = 180.0;
 const TRIM_STEP_MS: i64 = 1_000;
 
 /// Choices of the app filter.
@@ -281,11 +285,18 @@ fn render_main_pane(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> AnyElemen
         } else {
             NoticeKind::Info
         };
-        pane = pane.child(notice("clips-notice", kind, message.clone()).child(
-            text_key("clips-notice-dismiss", "Dismiss").on_click(cx.listener(|this, _, _, cx| {
-                this.clips_status_banner = None;
-                cx.notify();
-            })),
+        pane = pane.child(notice_arrival(
+            ("clips-notice", 0usize),
+            app.page_settled(),
+            theme::space_md(),
+            notice("clips-notice", kind, message.clone()).child(
+                text_key("clips-notice-dismiss", "Dismiss").on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.clips_status_banner = None;
+                        cx.notify();
+                    },
+                )),
+            ),
         ));
     }
 
@@ -346,7 +357,7 @@ fn video_content(app: &RetraceApp, corner_radius: f32) -> AnyElement {
     if let Some(frame) = &app.player_frame {
         let frame = frame.clone();
         // An `img` would insist on its own proportions and grow past the space there is.
-        return canvas(
+        let video = canvas(
             |_, _, _| {},
             move |bounds, (), window, _| {
                 let place = ObjectFit::Contain.get_bounds(bounds, frame.size(0));
@@ -357,8 +368,28 @@ fn video_content(app: &RetraceApp, corner_radius: f32) -> AnyElement {
                 }
             },
         )
-        .size_full()
-        .into_any_element();
+        .size_full();
+        let opening = app
+            .player_frame_since
+            .is_some_and(|since| since.elapsed() < 2 * motion::CLIP_OPENING);
+        // Changing to full screen must not open the clip again.
+        return match &app.selected_clip {
+            Some(clip) if opening && !app.player_fullscreen => {
+                let shown = clip.clone();
+                motion::clip_opening(
+                    clip.id,
+                    move || poster(&shown),
+                    div().relative().size_full().child(video),
+                )
+                .into_any_element()
+            }
+            _ => video.into_any_element(),
+        };
+    }
+    if let (Some(clip), PlayerStatus::Loading) = (&app.selected_clip, &app.player_snapshot.status)
+        && let Some(poster) = poster(clip)
+    {
+        return poster.into_any_element();
     }
     let message = match (&app.selected_clip, &app.player_snapshot.status) {
         (None, _) => "Select a clip to play and trim it.".to_string(),
@@ -378,6 +409,21 @@ fn video_content(app: &RetraceApp, corner_radius: f32) -> AnyElement {
         .text_color(theme::text_secondary())
         .child(div().min_w_0().text_center().child(message))
         .into_any_element()
+}
+
+/// The clip's thumbnail in place of the video, until the first frame is there.
+fn poster(clip: &ClipRecord) -> Option<Div> {
+    let thumbnail = clip.thumbnail_path.as_ref().filter(|path| path.is_file())?;
+    Some(
+        div().absolute().inset_0().overflow_hidden().child(
+            img(thumbnail.clone())
+                .absolute()
+                .inset_0()
+                .size_full()
+                .rounded(px(theme::radius()))
+                .object_fit(ObjectFit::Contain),
+        ),
+    )
 }
 
 /// Tells the player how many pixels the video has, so frames are neither blurry nor wasted.
@@ -483,14 +529,13 @@ pub fn render_fullscreen_player(
                 .on_click(cx.listener(on_video_click))
                 .child(video_content(app, 0.0)),
         )
-        .children(shown.then(|| {
+        .child(
             div()
                 .id("fullscreen-controls")
                 .occlude()
                 .absolute()
                 .left_0()
                 .right_0()
-                .bottom_0()
                 .flex()
                 .flex_col()
                 .gap(px(theme::space_md()))
@@ -517,7 +562,16 @@ pub fn render_fullscreen_player(
                                 })),
                         ),
                 )
-        }))
+                .with_spring(
+                    "fullscreen-controls-slide",
+                    SpringAnimation::new(motion::SLIDE).to(if shown { 1.0 } else { 0.0 }),
+                    |controls, shown: f32| {
+                        controls
+                            .bottom(px(CONTROLS_TRAVEL_PX * (shown - 1.0)))
+                            .opacity(shown.clamp(0.0, 1.0))
+                    },
+                ),
+        )
 }
 
 /// The whole clip, with the kept range between two drag handles and the playback position.

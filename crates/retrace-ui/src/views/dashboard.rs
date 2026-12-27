@@ -5,9 +5,9 @@ use std::time::Duration;
 use gpui_kit::component::Disableable;
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::{
-    Animation, AnimationExt, AnyElement, Context, FontWeight, InteractiveElement, IntoElement,
-    ObjectFit, ParentElement, StatefulInteractiveElement, Styled, StyledImage, div, ease_out_quint,
-    img, px, relative,
+    Animation, AnimationExt, AnyElement, Context, Div, FontWeight, InteractiveElement, IntoElement,
+    ObjectFit, ParentElement, SpringAnimation, Stateful, StatefulInteractiveElement, Styled,
+    StyledImage, div, ease_out_quint, img, px, relative,
 };
 use retrace_core::ReplayState;
 use retrace_gallery::ClipRecord;
@@ -17,11 +17,14 @@ use retrace_ui::state::{UiAppState, format_clip_subtitle};
 use retrace_ui::theme;
 
 use crate::app::RetraceApp;
+use crate::views::motion::{self, arrival, notice_arrival};
 use crate::views::widgets::{
     KeyExt, NoticeKind, group_title, heading, key, main_key, note, notice, text_key,
 };
 
 const FLYBACK: Duration = Duration::from_millis(420);
+/// Share of the strip that is too small to see.
+const STRIP_EPSILON: f32 = 0.0005;
 
 /// Renders the dashboard.
 pub fn render_dashboard(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoElement {
@@ -43,7 +46,7 @@ pub fn render_dashboard(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl 
         .gap(px(theme::space_xl()))
         .p(px(theme::space_xl()))
         .overflow_y_scrollbar()
-        .children(render_notices(state, cx))
+        .children(render_notices(state, app.page_settled(), cx))
         .child(render_recorder(
             state,
             layout::strip_height(app.viewport.height.into()),
@@ -51,16 +54,22 @@ pub fn render_dashboard(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl 
         ))
         .child(render_facts(state, ui.show_telemetry_badges))
         .children(
-            ui.show_recent_clips
-                .then(|| render_recent_clips(state, grid, cx).into_any_element()),
+            ui.show_recent_clips.then(|| {
+                render_recent_clips(state, grid, app.page_settled(), cx).into_any_element()
+            }),
         )
 }
 
-fn render_notices(state: &UiAppState, cx: &mut Context<RetraceApp>) -> Vec<AnyElement> {
-    let mut notices = Vec::new();
+fn render_notices(
+    state: &UiAppState,
+    page_settled: bool,
+    cx: &mut Context<RetraceApp>,
+) -> Vec<AnyElement> {
+    let mut notices: Vec<(&'static str, AnyElement)> = Vec::new();
 
     if let Some(err) = state.last_error_banner.as_deref() {
-        notices.push(
+        notices.push((
+            "error-notice",
             notice("error-notice", NoticeKind::Error, err.to_string())
                 .child(text_key("dismiss-error", "Dismiss").on_click(cx.listener(
                     |this, _, _, cx| {
@@ -69,11 +78,12 @@ fn render_notices(state: &UiAppState, cx: &mut Context<RetraceApp>) -> Vec<AnyEl
                     },
                 )))
                 .into_any_element(),
-        );
+        ));
     }
 
     if let Some(conflict) = state.hotkey_conflict_banner() {
-        notices.push(
+        notices.push((
+            "hotkey-conflict-notice",
             notice(
                 "hotkey-conflict-notice",
                 NoticeKind::Warning,
@@ -87,11 +97,12 @@ fn render_notices(state: &UiAppState, cx: &mut Context<RetraceApp>) -> Vec<AnyEl
                 )),
             )
             .into_any_element(),
-        );
+        ));
     }
 
     if let Some(fallback) = state.encoder_fallback_banner() {
-        notices.push(
+        notices.push((
+            "encoder-fallback-notice",
             notice(
                 "encoder-fallback-notice",
                 NoticeKind::Warning,
@@ -104,22 +115,24 @@ fn render_notices(state: &UiAppState, cx: &mut Context<RetraceApp>) -> Vec<AnyEl
                 })),
             )
             .into_any_element(),
-        );
+        ));
     }
 
     if let Some(limit) = state.memory_limit_notice() {
-        notices.push(
+        notices.push((
+            "memory-limit-notice",
             notice("memory-limit-notice", NoticeKind::Warning, limit.message)
                 .children(limit.suggested_mb.map(|mb| {
                     key("raise-memory-limit-btn", format!("Allow {mb} MB"))
                         .on_click(cx.listener(move |this, _, _, cx| this.set_memory_limit(mb, cx)))
                 }))
                 .into_any_element(),
-        );
+        ));
     }
 
     if let Some(saved) = state.last_saved_clip_notice.as_deref() {
-        notices.push(
+        notices.push((
+            "clip-saved-notice",
             notice("clip-saved-notice", NoticeKind::Info, saved.to_string())
                 .child(text_key("dismiss-saved", "Dismiss").on_click(cx.listener(
                     |this, _, _, cx| {
@@ -128,11 +141,12 @@ fn render_notices(state: &UiAppState, cx: &mut Context<RetraceApp>) -> Vec<AnyEl
                     },
                 )))
                 .into_any_element(),
-        );
+        ));
     }
 
     if let Some(version) = state.available_update.as_deref() {
-        notices.push(
+        notices.push((
+            "update-notice",
             notice(
                 "update-notice",
                 NoticeKind::Info,
@@ -149,10 +163,15 @@ fn render_notices(state: &UiAppState, cx: &mut Context<RetraceApp>) -> Vec<AnyEl
                 })),
             )
             .into_any_element(),
-        );
+        ));
     }
 
     notices
+        .into_iter()
+        .map(|(id, notice)| {
+            notice_arrival((id, 0usize), page_settled, theme::space_xl(), notice).into_any_element()
+        })
+        .collect()
 }
 
 fn render_recorder(
@@ -198,7 +217,7 @@ fn render_recorder(
                 ),
         )
         .child(render_strip_scale(state, cx).mt(px(theme::space_xl())))
-        .child(render_strip(state, strip_height))
+        .child(render_strip(state, strip_height, !cx.reduce_motion()))
         .child(
             div()
                 .flex()
@@ -277,7 +296,7 @@ fn render_strip_scale(state: &UiAppState, cx: &mut Context<RetraceApp>) -> gpui_
 }
 
 /// Recording held in memory. The right edge is now, and older recording extends to the left.
-fn render_strip(state: &UiAppState, height: f32) -> impl IntoElement {
+fn render_strip(state: &UiAppState, height: f32, moves: bool) -> impl IntoElement {
     let live = state.is_buffering();
     let held = if state.connection_status.is_connected() {
         state.buffered_secs()
@@ -318,10 +337,16 @@ fn render_strip(state: &UiAppState, height: f32) -> impl IntoElement {
                 .top_0()
                 .bottom_0()
                 .right_0()
-                .w(relative(state.strip_position(target)))
                 .bg(theme::bg_panel())
                 .border_l_2()
-                .border_color(theme::text_primary()),
+                .border_color(theme::text_primary())
+                .with_spring(
+                    "strip-target",
+                    SpringAnimation::new(motion::SLIDE)
+                        .to(state.strip_position(target))
+                        .with_epsilon(STRIP_EPSILON),
+                    |part, width| part.w(relative(width)),
+                ),
         )
         .child(
             div()
@@ -329,17 +354,23 @@ fn render_strip(state: &UiAppState, height: f32) -> impl IntoElement {
                 .top_0()
                 .bottom_0()
                 .right_0()
-                .w(relative(state.strip_position(held)))
                 .bg(if live {
                     theme::signal()
                 } else {
                     theme::hex(theme::IDLE)
-                }),
+                })
+                .with_spring(
+                    "strip-held",
+                    SpringAnimation::new(motion::FILL)
+                        .to(state.strip_position(held))
+                        .with_epsilon(STRIP_EPSILON),
+                    |part, width| part.w(relative(width.max(0.0))),
+                ),
         )
         .children(ticks);
 
     // The flyback: one sweep from now back to the start of the clip that was just saved.
-    if state.last_saved_at.is_some_and(|at| at.elapsed() < FLYBACK) {
+    if moves && state.last_saved_at.is_some_and(|at| at.elapsed() < FLYBACK) {
         let end = state.strip_position(held);
         strip = strip.child(
             div()
@@ -394,6 +425,7 @@ fn render_facts(state: &UiAppState, show_pipeline: bool) -> impl IntoElement {
 fn render_recent_clips(
     state: &UiAppState,
     grid: ClipGrid,
+    page_settled: bool,
     cx: &mut Context<RetraceApp>,
 ) -> impl IntoElement {
     let header = div()
@@ -426,11 +458,13 @@ fn render_recent_clips(
                     .flex()
                     .w_full()
                     .gap(px(layout::CARD_GAP))
-                    .children(
-                        clips
-                            .iter()
-                            .map(|clip| render_clip_card(clip, grid.thumbnail_height, cx)),
-                    )
+                    .children(clips.iter().map(|clip| {
+                        arrival(
+                            ("recent-clip", clip.id as usize),
+                            page_settled,
+                            render_clip_card(clip, grid.thumbnail_height, cx),
+                        )
+                    }))
                     .children((0..empty).map(|_| div().flex_1()))
             })
             .collect::<Vec<_>>();
@@ -455,7 +489,7 @@ fn render_clip_card(
     clip: &ClipRecord,
     thumbnail_height: f32,
     cx: &mut Context<RetraceApp>,
-) -> impl IntoElement + use<> {
+) -> Stateful<Div> {
     let clip_id = clip.id;
 
     div()

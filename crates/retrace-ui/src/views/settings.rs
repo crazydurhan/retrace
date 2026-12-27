@@ -27,6 +27,7 @@ use retrace_ui::state::format_span;
 use retrace_ui::theme;
 
 use crate::app::RetraceApp;
+use crate::views::motion::{self, Glide};
 use crate::views::widgets::{
     KeyExt, NoticeKind, group_title, heading, key, main_key, note, notice, option, option_group,
     text_key, unavailable_option,
@@ -54,7 +55,7 @@ pub fn render_settings(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl I
                 .min_h_0()
                 .w_full()
                 .overflow_hidden()
-                .child(render_section_rail(&app.settings, cx))
+                .child(render_section_rail(&app.settings, &app.rail_glide, cx))
                 .child(
                     div()
                         .flex()
@@ -72,6 +73,7 @@ pub fn render_settings(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl I
 
 fn render_section_rail(
     editor: &SettingsEditorState,
+    glide: &Glide,
     cx: &mut Context<RetraceApp>,
 ) -> impl IntoElement {
     let items = SettingsSection::ALL
@@ -100,11 +102,8 @@ fn render_section_rail(
                 } else {
                     theme::text_secondary()
                 })
-                .bg(if active {
-                    theme::bg_window()
-                } else {
-                    theme::bg_panel()
-                })
+                .relative()
+                .children(active.then(|| glide.target()))
                 .cursor_pointer()
                 .hover(|s| {
                     if active {
@@ -156,7 +155,18 @@ fn render_section_rail(
         .min_h_0()
         .p(px(theme::space_md()))
         .bg(theme::bg_panel())
-        .child(div().flex().flex_col().children(items))
+        .child(
+            div()
+                .relative()
+                .flex()
+                .flex_col()
+                .child(glide.highlight(
+                    editor.section as usize,
+                    theme::bg_window(),
+                    theme::radius(),
+                ))
+                .children(items),
+        )
         .child(note(hardware).px(px(12.0)))
 }
 
@@ -250,13 +260,14 @@ fn render_section_scroll_body(app: &RetraceApp, cx: &mut Context<RetraceApp>) ->
         .overflow_y_scrollbar()
         .px(px(theme::space_xl()))
         .pb(px(theme::space_xl()))
-        .child(
+        .child(motion::page(
+            "settings-section",
             div()
                 .w_full()
                 .max_w(px(CONTENT_WIDTH_PX))
                 .mx_auto()
                 .child(body),
-        )
+        ))
 }
 
 fn render_appearance_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoElement {
@@ -796,8 +807,7 @@ fn render_encoder_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> imp
             } else {
                 backend_chips.push(
                     unavailable_option(("enc-backend-roadmap", idx + 1), label, false)
-                        .tooltip("Planned for V1.1")
-                        .into_any_element(),
+                        .tooltip("Planned for V1.1"),
                 );
             }
         }
@@ -1180,8 +1190,7 @@ fn render_audio_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl 
                 ("aud-codec-chip", 1usize),
                 "Opus, planned",
                 audio.codec == AudioCodec::Opus,
-            )
-            .into_any_element(),
+            ),
         ];
 
         let sr_chips = [(44_100u32, "44.1 kHz"), (48_000, "48 kHz")]

@@ -2,14 +2,15 @@
 
 use std::sync::{Arc, LazyLock};
 
-use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
 use gpui_kit::component::{Disableable, Selectable};
 use gpui_kit::{
-    AnyElement, App, ClickEvent, Div, ElementId, FontWeight, Image, ImageFormat,
-    InteractiveElement, IntoElement, ParentElement, SharedString, Stateful, Styled, Window, div,
-    img, px,
+    App, ClickEvent, Div, ElementId, FontWeight, Image, ImageFormat, InteractiveElement,
+    IntoElement, ParentElement, RenderOnce, SharedString, Stateful, Styled, Window, div, img, px,
 };
 use retrace_ui::theme;
+
+use crate::views::motion::Glide;
 
 static MARK: LazyLock<Arc<Image>> = LazyLock::new(|| {
     Arc::new(Image::from_bytes(
@@ -75,27 +76,27 @@ fn raised(button: Button, edge: u32) -> Button {
         .px(px(15.0))
         .font_weight(FontWeight::MEDIUM)
         .shadow(theme::key_edge(edge))
-        .active(move |s| s.shadow(theme::key_edge_pressed(edge)))
+        // The face sinks as far as its lower edge gets shorter.
+        .active(move |s| s.top(px(1.0)).shadow(theme::key_edge_pressed(edge)))
 }
 
-/// A recessed group holding mutually exclusive [`option`]s.
-pub fn option_group(options: impl IntoIterator<Item = AnyElement>) -> Div {
-    // The wrapping row keeps the well as narrow as its options.
-    div().flex().min_w_0().child(
-        div()
-            .flex()
-            .flex_wrap()
-            .min_w_0()
-            .gap(px(2.0))
-            .p(px(3.0))
-            .rounded(px(if theme::radius() > 0.0 {
-                theme::radius() + 2.0
-            } else {
-                0.0
-            }))
-            .bg(theme::bg_well())
-            .children(options),
-    )
+type OnChoose = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
+
+/// One choice inside an [`option_group`].
+pub struct Choice {
+    id: ElementId,
+    label: SharedString,
+    selected: bool,
+    on_click: Option<OnChoose>,
+    tooltip: Option<&'static str>,
+}
+
+impl Choice {
+    /// Explains the choice when the pointer rests on it.
+    pub fn tooltip(mut self, text: &'static str) -> Self {
+        self.tooltip = Some(text);
+        self
+    }
 }
 
 /// One choice inside an [`option_group`].
@@ -104,19 +105,11 @@ pub fn option(
     label: impl Into<SharedString>,
     selected: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> AnyElement {
-    let base = Button::new(id)
-        .label(label)
-        .h(px(30.0))
-        .px(px(12.0))
-        .toggled(selected)
-        .on_click(on_click);
-    if selected {
-        base.primary().font_weight(FontWeight::SEMIBOLD)
-    } else {
-        base.ghost().text_color(theme::text_secondary())
+) -> Choice {
+    Choice {
+        on_click: Some(Box::new(on_click)),
+        ..unavailable_option(id, label, selected)
     }
-    .into_any_element()
 }
 
 /// A choice that is visible but cannot be picked yet.
@@ -124,14 +117,96 @@ pub fn unavailable_option(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
     selected: bool,
-) -> Button {
-    Button::new(id)
-        .ghost()
-        .label(label)
-        .h(px(30.0))
-        .px(px(12.0))
-        .selected(selected)
-        .disabled(true)
+) -> Choice {
+    Choice {
+        id: id.into(),
+        label: label.into(),
+        selected,
+        on_click: None,
+        tooltip: None,
+    }
+}
+
+/// A recessed group holding mutually exclusive [`option`]s.
+#[derive(IntoElement)]
+pub struct OptionGroup {
+    choices: Vec<Choice>,
+}
+
+/// A recessed group holding mutually exclusive [`option`]s.
+pub fn option_group(choices: impl IntoIterator<Item = Choice>) -> OptionGroup {
+    OptionGroup {
+        choices: choices.into_iter().collect(),
+    }
+}
+
+impl RenderOnce for OptionGroup {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let Some(first) = self.choices.first() else {
+            return div();
+        };
+        let group: ElementId = (first.id.clone(), "group").into();
+        let glide = window
+            .use_keyed_state(group, cx, |_, _| Glide::default())
+            .read(cx)
+            .clone();
+        let selected = self.choices.iter().position(|choice| choice.selected);
+        if selected.is_none() {
+            glide.forget();
+        }
+        // The highlight moves behind the options, so the selected one has no fill of its own.
+        let on_highlight = ButtonCustomVariant::new(cx)
+            .color(gpui_kit::transparent_black())
+            .hover(gpui_kit::transparent_black())
+            .active(gpui_kit::transparent_black())
+            .foreground(theme::hex(theme::INK).into())
+            .hover_foreground(theme::hex(theme::INK).into());
+
+        let options = self.choices.into_iter().map(|choice| {
+            let button = Button::new(choice.id)
+                .label(choice.label)
+                .h(px(30.0))
+                .px(px(12.0));
+            let button = match choice.tooltip {
+                Some(text) => button.tooltip(text),
+                None => button,
+            };
+            let button = match choice.on_click {
+                Some(on_click) => button.toggled(choice.selected).on_click(on_click),
+                None => button.selected(choice.selected).disabled(true),
+            };
+            if choice.selected {
+                div().relative().child(glide.target()).child(
+                    button
+                        .custom(on_highlight)
+                        .font_weight(FontWeight::SEMIBOLD),
+                )
+            } else {
+                div().child(button.ghost().text_color(theme::text_secondary()))
+            }
+        });
+
+        // The wrapping row keeps the well as narrow as its options.
+        div().flex().min_w_0().child(
+            div()
+                .relative()
+                .flex()
+                .flex_wrap()
+                .min_w_0()
+                .gap(px(2.0))
+                .p(px(3.0))
+                .rounded(px(if theme::radius() > 0.0 {
+                    theme::radius() + 2.0
+                } else {
+                    0.0
+                }))
+                .bg(theme::bg_well())
+                .children(selected.map(|selected| {
+                    glide.highlight(selected, theme::hex(theme::BONE), theme::radius())
+                }))
+                .children(options.collect::<Vec<_>>()),
+        )
+    }
 }
 
 /// Page heading.
