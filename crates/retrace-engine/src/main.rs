@@ -1181,6 +1181,7 @@ mod win_main {
                 .is_none_or(|prev| emit_pts.0.saturating_sub(prev.0) >= gop_interval_us);
             let force_keyframe = pending_idr || periodic_idr;
 
+            let submitted_at = Instant::now();
             match encoder.encode(&frame, force_keyframe) {
                 Ok(packets) => {
                     if force_keyframe {
@@ -1218,7 +1219,7 @@ mod win_main {
                 }
                 Err(err) => {
                     handle.record_dropped_frames(1);
-                    let give_up = watchdog.on_error();
+                    let give_up = watchdog.on_error(submitted_at.elapsed());
                     if watchdog.is_first_error() {
                         tracing::warn!(error = %err, "video encoder frame submission failed");
                     }

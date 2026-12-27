@@ -24,6 +24,8 @@ pub mod nvenc;
 pub mod nvenc_ffi;
 pub mod onevpl;
 pub mod probe;
+#[cfg(any(windows, test))]
+mod wait;
 
 pub use amf::{AMF_DEFERRED_FEATURE, AMF_RUNTIME_DLL, AmfStubEncoder};
 pub use factory::{

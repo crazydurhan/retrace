@@ -336,6 +336,7 @@ mod win_impl {
     use std::ptr;
     use std::slice;
     use std::sync::Arc;
+    use std::time::Duration;
 
     use retrace_config::{EncoderConfig, VideoProfile};
     use retrace_core::{
@@ -361,10 +362,10 @@ mod win_impl {
         IMFMediaEvent, IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFShutdown, IMFTransform,
         MEError, METransformDrainComplete, METransformHaveOutput, METransformNeedInput,
         MF_E_NO_EVENTS_AVAILABLE, MF_E_NOTACCEPTING, MF_E_TRANSFORM_NEED_MORE_INPUT,
-        MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NO_WAIT, MF_EVENT_FLAG_NONE, MF_MT_AVG_BITRATE,
-        MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
-        MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE,
-        MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION, MFCreateDXGIDeviceManager,
+        MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NO_WAIT, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE,
+        MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG_SEQUENCE_HEADER,
+        MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_TRANSFORM_ASYNC,
+        MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION, MFCreateDXGIDeviceManager,
         MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
         MFMediaType_Video, MFSTARTUP_NOSOCKET, MFSampleExtension_CleanPoint,
         MFSampleExtension_DecodeTimestamp, MFShutdown, MFStartup, MFT_CATEGORY_VIDEO_ENCODER,
@@ -394,10 +395,15 @@ mod win_impl {
         pack_u32_pair,
     };
     use crate::probe::{infer_vendor_from_mft_name, parse_hmft_vendor_id};
+    use crate::wait::wait_for;
 
     /// Upper bound on async MF event loop iterations per frame or flush to prevent infinite
     /// waits on misbehaving drivers.
     const MAX_ASYNC_EVENT_PUMPS: usize = 512;
+
+    /// How long an encoder may take to answer. Windows itself resets a graphics card that hangs for
+    /// two seconds, so a busy but healthy one answers in time.
+    const DRIVER_ANSWER_LIMIT: Duration = Duration::from_secs(2);
 
     /// RAII guard balancing `MFStartup` with `MFShutdown`.
     pub(crate) struct MfStartupGuard;
@@ -1007,6 +1013,26 @@ mod win_impl {
             ))
         }
 
+        /// Takes the next event of the encoder, if there is one, and returns its type.
+        fn poll_event(
+            &self,
+            eg: &IMFMediaEventGenerator,
+            context: &str,
+        ) -> Result<Option<u32>, RetraceError> {
+            let event = match unsafe { eg.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
+                Ok(ev) => ev,
+                Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => return Ok(None),
+                Err(e) => return Err(self.map_err("IMFMediaEventGenerator::GetEvent", e)),
+            };
+            let ev_type = unsafe {
+                event
+                    .GetType()
+                    .map_err(|e| self.map_err("IMFMediaEvent::GetType", e))?
+            };
+            self.check_event_health(&event, ev_type, context)?;
+            Ok(Some(ev_type))
+        }
+
         fn drain_async_available_outputs(
             &mut self,
             packets: &mut Vec<EncodedVideoPacket>,
@@ -1015,17 +1041,9 @@ mod win_impl {
                 return Ok(());
             };
             for _ in 0..MAX_ASYNC_EVENT_PUMPS {
-                let event = match unsafe { eg.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
-                    Ok(ev) => ev,
-                    Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => break,
-                    Err(e) => return Err(self.map_err("IMFMediaEventGenerator::GetEvent", e)),
+                let Some(ev_type) = self.poll_event(&eg, "HMFT async output drain")? else {
+                    break;
                 };
-                let ev_type = unsafe {
-                    event
-                        .GetType()
-                        .map_err(|e| self.map_err("IMFMediaEvent::GetType", e))?
-                };
-                self.check_event_health(&event, ev_type, "HMFT async output drain")?;
                 if ev_type == METransformHaveOutput.0 as u32 {
                     if let Some(pkt) = self.drain_one_output_sample()? {
                         packets.push(pkt);
@@ -1081,21 +1099,17 @@ mod win_impl {
             if let Some(eg) = self.event_gen.clone() {
                 // Async MFT protocol: consume a cached METransformNeedInput token if we already
                 // received one during an earlier drain; otherwise pump events until one arrives,
-                // draining any METransformHaveOutput first and checking MEError/GetStatus so
-                // DeviceLost/TDR never blocks indefinitely.
+                // draining any METransformHaveOutput first. A driver that hangs sends no event at
+                // all, so every wait has a limit.
                 let mut pumps = 0usize;
                 while self.pending_need_input_tokens == 0 && pumps < MAX_ASYNC_EVENT_PUMPS {
                     pumps += 1;
-                    let event = unsafe {
-                        eg.GetEvent(MF_EVENT_FLAG_NONE)
-                            .map_err(|e| self.map_err("IMFMediaEventGenerator::GetEvent", e))?
+                    let Some(ev_type) = wait_for(DRIVER_ANSWER_LIMIT, || {
+                        self.poll_event(&eg, "HMFT async encode wait")
+                    })?
+                    else {
+                        break;
                     };
-                    let ev_type = unsafe {
-                        event
-                            .GetType()
-                            .map_err(|e| self.map_err("IMFMediaEvent::GetType", e))?
-                    };
-                    self.check_event_health(&event, ev_type, "HMFT async encode wait")?;
                     if ev_type == METransformNeedInput.0 as u32 {
                         self.pending_need_input_tokens =
                             self.pending_need_input_tokens.saturating_add(1);
@@ -1110,7 +1124,7 @@ mod win_impl {
                         return Err(RetraceError::DeviceLost);
                     }
                     return Err(RetraceError::Encoder(
-                        "async HMFT did not signal METransformNeedInput within event budget".into(),
+                        "the graphics driver does not take new frames".into(),
                     ));
                 }
                 self.pending_need_input_tokens -= 1;
@@ -1190,22 +1204,12 @@ mod win_impl {
             if let Some(eg) = self.event_gen.clone() {
                 let mut drain_completed = false;
                 for _ in 0..MAX_ASYNC_EVENT_PUMPS {
-                    let event = match unsafe { eg.GetEvent(MF_EVENT_FLAG_NONE) } {
-                        Ok(ev) => ev,
-                        Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => {
-                            drain_completed = true;
-                            break;
-                        }
-                        Err(e) => {
-                            return Err(self.map_err("IMFMediaEventGenerator::GetEvent(drain)", e));
-                        }
+                    let Some(ev_type) = wait_for(DRIVER_ANSWER_LIMIT, || {
+                        self.poll_event(&eg, "HMFT async flush drain")
+                    })?
+                    else {
+                        break;
                     };
-                    let ev_type = unsafe {
-                        event
-                            .GetType()
-                            .map_err(|e| self.map_err("IMFMediaEvent::GetType(drain)", e))?
-                    };
-                    self.check_event_health(&event, ev_type, "HMFT async flush drain")?;
                     if ev_type == METransformHaveOutput.0 as u32 {
                         if let Some(pkt) = self.drain_one_output_sample()? {
                             packets.push(pkt);
@@ -1219,10 +1223,7 @@ mod win_impl {
                     if self.is_device_lost() {
                         return Err(RetraceError::DeviceLost);
                     }
-                    tracing::warn!(
-                        max_pumps = MAX_ASYNC_EVENT_PUMPS,
-                        "async HMFT flush exhausted event budget without METransformDrainComplete or MF_E_NO_EVENTS_AVAILABLE"
-                    );
+                    tracing::warn!("the graphics driver did not finish the last frames");
                 }
             } else {
                 while let Some(pkt) = self.drain_one_output_sample()? {

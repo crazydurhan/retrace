@@ -7,12 +7,13 @@ use std::time::Duration;
 
 /// Detects an encoder that is still being fed frames but no longer produces video.
 ///
-/// Counts frames rather than wall-clock time, so pauses in capture (UAC prompts, protected
-/// content, display changes) never look like an encoder failure.
+/// Counts frames and the time spent on them, not wall-clock time, so pauses in capture (UAC
+/// prompts, protected content, display changes) never look like an encoder failure.
 #[derive(Debug, Clone)]
 pub struct EncodeWatchdog {
     fps: u32,
     failed_frames: u32,
+    failing_for: Duration,
     silent_frames: u32,
 }
 
@@ -27,6 +28,7 @@ impl EncodeWatchdog {
         Self {
             fps: fps.max(1),
             failed_frames: 0,
+            failing_for: Duration::ZERO,
             silent_frames: 0,
         }
     }
@@ -34,6 +36,7 @@ impl EncodeWatchdog {
     /// Records a submitted frame that produced at least one packet.
     pub fn on_output(&mut self) {
         self.failed_frames = 0;
+        self.failing_for = Duration::ZERO;
         self.silent_frames = 0;
     }
 
@@ -41,16 +44,19 @@ impl EncodeWatchdog {
     /// been silent for too long.
     pub fn on_silence(&mut self) -> bool {
         self.failed_frames = 0;
+        self.failing_for = Duration::ZERO;
         self.silent_frames = self.silent_frames.saturating_add(1);
         self.is_silent_too_long()
     }
 
-    /// Records a frame the encoder rejected. Returns `true` once errors have persisted for too
-    /// long.
-    pub fn on_error(&mut self) -> bool {
+    /// Records a frame the encoder rejected after `took`. Returns `true` once errors have
+    /// persisted for too long.
+    pub fn on_error(&mut self, took: Duration) -> bool {
         self.failed_frames = self.failed_frames.saturating_add(1);
         self.silent_frames = self.silent_frames.saturating_add(1);
+        self.failing_for = self.failing_for.saturating_add(took);
         self.failed_frames >= self.fps.saturating_mul(Self::MAX_FAILING_SECS)
+            || self.failing_for >= Duration::from_secs(u64::from(Self::MAX_FAILING_SECS))
             || self.is_silent_too_long()
     }
 
@@ -113,20 +119,34 @@ mod tests {
     fn persistent_encoder_errors_trip_after_one_second_of_frames() {
         let mut dog = EncodeWatchdog::new(60);
         for frame in 1..60 {
-            assert!(!dog.on_error(), "tripped early at frame {frame}");
+            assert!(
+                !dog.on_error(Duration::ZERO),
+                "tripped early at frame {frame}"
+            );
         }
-        assert!(dog.on_error());
+        assert!(dog.on_error(Duration::ZERO));
+    }
+
+    /// Each of these errors comes after a wait of two seconds, so counting frames would take
+    /// minutes.
+    #[test]
+    fn a_driver_that_does_not_answer_trips_at_once() {
+        let mut dog = EncodeWatchdog::new(60);
+        assert!(dog.on_error(Duration::from_secs(2)));
+        let mut dog = EncodeWatchdog::new(60);
+        assert!(!dog.on_error(Duration::from_millis(600)));
+        assert!(dog.on_error(Duration::from_millis(600)));
     }
 
     #[test]
     fn only_the_first_error_of_a_streak_is_reported() {
         let mut dog = EncodeWatchdog::new(60);
-        dog.on_error();
+        dog.on_error(Duration::ZERO);
         assert!(dog.is_first_error());
-        dog.on_error();
+        dog.on_error(Duration::ZERO);
         assert!(!dog.is_first_error());
         dog.on_output();
-        dog.on_error();
+        dog.on_error(Duration::ZERO);
         assert!(dog.is_first_error());
     }
 
@@ -134,7 +154,7 @@ mod tests {
     fn occasional_errors_between_good_frames_never_trip() {
         let mut dog = EncodeWatchdog::new(60);
         for _ in 0..1_000 {
-            assert!(!dog.on_error());
+            assert!(!dog.on_error(Duration::ZERO));
             dog.on_output();
         }
     }
@@ -157,7 +177,7 @@ mod tests {
         let mut dog = EncodeWatchdog::new(60);
         let tripped = (0..300).any(|n| {
             if n % 2 == 0 {
-                dog.on_error()
+                dog.on_error(Duration::ZERO)
             } else {
                 dog.on_silence()
             }
