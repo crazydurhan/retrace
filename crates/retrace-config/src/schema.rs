@@ -195,6 +195,26 @@ impl fmt::Display for CornerRadiusStyle {
     }
 }
 
+/// What the Clips page opens with.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClipsLayout {
+    /// Large thumbnails on the whole page.
+    #[default]
+    Grid,
+    /// A list next to the player.
+    List,
+}
+
+impl fmt::Display for ClipsLayout {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Grid => write!(f, "Grid"),
+            Self::List => write!(f, "List"),
+        }
+    }
+}
+
 /// Persistent GUI appearance and dashboard layout customization preferences.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -211,6 +231,8 @@ pub struct UiConfig {
     pub show_telemetry_badges: bool,
     /// Show the recent clips strip on the dashboard.
     pub show_recent_clips: bool,
+    /// What the Clips page opens with.
+    pub clips_layout: ClipsLayout,
 }
 
 impl Default for UiConfig {
@@ -222,6 +244,7 @@ impl Default for UiConfig {
             corner_radius: CornerRadiusStyle::Standard,
             show_telemetry_badges: true,
             show_recent_clips: true,
+            clips_layout: ClipsLayout::Grid,
         }
     }
 }

@@ -420,12 +420,10 @@ impl Shelf {
     }
 }
 
-/// How the user likes to see the clips.
+/// How the user left the Clips page.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LibraryView {
-    /// Large thumbnails on the whole page instead of a list next to the player.
-    pub grid: bool,
     /// Order of the clips.
     pub sort: ClipSort,
 }
@@ -661,10 +659,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let data_dir = dir.path().join("Retrace");
         assert_eq!(LibraryView::load(&data_dir), LibraryView::default());
-        let view = LibraryView {
-            grid: true,
-            sort: ClipSort::Largest,
-        };
+        let sort = ClipSort::Largest;
+        let view = LibraryView { sort };
         view.save(&data_dir).unwrap();
         assert_eq!(LibraryView::load(&data_dir), view);
         fs::write(view_path(&data_dir), b"{\"sort\":\"Best\"}").unwrap();

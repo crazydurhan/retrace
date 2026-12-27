@@ -11,7 +11,7 @@ use gpui_kit::{
     StatefulInteractiveElement, Styled, div, point, px,
 };
 use retrace_config::{
-    AccentColor, AudioMode, AudioSourceConfig, CornerRadiusStyle, MAX_AUDIO_TRACKS,
+    AccentColor, AudioMode, AudioSourceConfig, ClipsLayout, CornerRadiusStyle, MAX_AUDIO_TRACKS,
     NotificationCorner, NvencMultipass, NvencPreset, NvencTuning, SettingsMode, ThemePreset,
     UiConfig, UiDensity, VideoProfile,
 };
@@ -375,6 +375,29 @@ fn render_appearance_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> 
     })
     .collect::<Vec<_>>();
 
+    let clips_options = [ClipsLayout::List, ClipsLayout::Grid]
+        .into_iter()
+        .enumerate()
+        .map(|(idx, layout)| {
+            option(
+                ("ui-clips-layout", idx),
+                layout.to_string(),
+                ui.clips_layout == layout,
+                cx.listener(move |this, _, _, cx| {
+                    this.settings.draft.ui.clips_layout = layout;
+                    this.settings.refresh_validation();
+                    cx.notify();
+                }),
+            )
+        })
+        .collect::<Vec<_>>();
+    let clips_card = section("Clips page").child(field_row(
+        "Opens with",
+        Some("The list has the player next to it. G changes between them on the page."),
+        None,
+        option_group(clips_options),
+    ));
+
     let theme_card = section("Look")
         .child(field_row(
             "Surface",
@@ -436,6 +459,7 @@ fn render_appearance_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> 
         .flex_col()
         .gap(px(theme::space_lg()))
         .child(theme_card)
+        .child(clips_card)
         .child(layout_card)
 }
 

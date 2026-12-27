@@ -70,7 +70,7 @@ impl SettingsSection {
     pub const fn description(self) -> &'static str {
         match self {
             Self::General => "Startup behavior and system tray.",
-            Self::Appearance => "Surface, signal color, density, corners, and dashboard contents.",
+            Self::Appearance => "Surface, signal color, density, corners, and what the pages show.",
             Self::Video => "Monitor, resolution, frame rate, and HDR conversion.",
             Self::Encoder => "Hardware encoder, codec, rate control, and backend options.",
             Self::Audio => "Single mixed track by default, or six tracks with per-app routing.",
@@ -417,6 +417,7 @@ impl SettingsEditorState {
                 "accent_color",
                 "density",
                 "corner_radius",
+                "clips_layout",
                 "show_telemetry_badges",
                 "show_recent_clips",
             ],

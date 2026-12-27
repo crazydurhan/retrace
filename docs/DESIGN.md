@@ -79,6 +79,7 @@ Sizes follow the window. The rules are in `crates/retrace-ui/src/layout.rs`.
 
 - The video takes the space the controls leave and has no bars around it. Its options stand below it, or beside it where that does not make the video much smaller.
 - The dashboard shows as many recent clips as fit, and the memory strip grows with the window.
+- The Clips page opens with the grid, or with the list if the user chose it in the settings.
 - Clips on the Clips page are grouped by day while they are sorted by date, and the heading of the day stays at the top. Only the clips on screen are built, so thousands of clips cost no more than a few.
 - Settings stay at most 1080 pixels wide, so a label is never far from its control.
 - Check changes at 920×620, 1120×740, 1920×1040, and 2560×1400, and with 21:9 and 4:3 clips.

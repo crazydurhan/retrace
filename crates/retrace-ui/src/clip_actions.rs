@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use gpui_kit::{
     AsyncApp, Context, KeyDownEvent, Modifiers, MouseMoveEvent, Task, WeakEntity, Window,
 };
+use retrace_config::ClipsLayout;
 use retrace_gallery::ClipRecord;
 use retrace_ui::drag::drag_files;
 use retrace_ui::library::{ClipSort, Direction, Library};
@@ -150,10 +151,12 @@ impl RetraceApp {
         }
     }
 
-    /// Opens the Clips page as the user left it, or the player with a clip.
+    /// Opens the Clips page as chosen in the settings, or the player with a clip.
     pub(crate) fn open_clips_tab(&mut self, target_clip_id: Option<i64>, cx: &mut Context<Self>) {
         self.state.set_active_tab(AppTab::Clips);
-        self.library.grid = target_clip_id.is_none() && self.library.view.grid;
+        let prefers_grid = self.state.config.ui.clips_layout == ClipsLayout::Grid;
+        self.library.grid = target_clip_id.is_none() && prefers_grid;
+        self.library.back_to_grid = prefers_grid;
         if let Some(id) = target_clip_id {
             let recent = self.state.recent_clips.iter().find(|clip| clip.id == id);
             if let Some(found) = self.library.clips().get(id).or(recent).cloned() {
@@ -209,18 +212,12 @@ impl RetraceApp {
         cx.notify();
     }
 
-    /// Changes between the list with the player and the grid.
+    /// Changes between the list with the player and the grid until the page is opened again.
     pub(crate) fn set_clips_grid(&mut self, grid: bool, cx: &mut Context<Self>) {
-        if self.library.view.grid != grid {
-            self.library.view.grid = grid;
-            self.save_library_view();
+        if self.library.grid == grid {
+            return;
         }
-        if self.library.grid != grid {
-            self.show_grid(grid, cx);
-        }
-    }
-
-    fn show_grid(&mut self, grid: bool, cx: &mut Context<Self>) {
+        self.library.back_to_grid = false;
         let selected = self.selected_clip.as_ref().map(|clip| clip.id);
         self.library.grid = grid;
         if grid {
@@ -294,6 +291,7 @@ impl RetraceApp {
 
     fn open_listed_clip(&mut self, id: i64, cx: &mut Context<Self>) {
         if let Some(clip) = self.library.clips().get(id).cloned() {
+            self.library.back_to_grid |= self.library.grid;
             self.library.grid = false;
             self.select_gallery_clip(clip, cx);
         }
@@ -759,7 +757,7 @@ impl RetraceApp {
         match key {
             "escape" if self.player_fullscreen => self.toggle_player_fullscreen(window, cx),
             "escape" if !self.library.marks.is_empty() => self.clear_marks(cx),
-            "escape" if !grid && self.library.view.grid => self.show_grid(true, cx),
+            "escape" if !grid && self.library.back_to_grid => self.set_clips_grid(true, cx),
             "f" if playing => self.toggle_player_fullscreen(window, cx),
             "space" if playing && on_page => self.toggle_playback(cx),
             "m" if playing => self.toggle_mute(cx),

@@ -718,7 +718,7 @@ fn validate_rejects_malformed_and_reordered_duplicate_hotkeys() {
 
 #[test]
 fn ui_config_roundtrips_and_defaults_on_legacy_toml() {
-    use retrace_config::{AccentColor, CornerRadiusStyle, ThemePreset, UiDensity};
+    use retrace_config::{AccentColor, ClipsLayout, CornerRadiusStyle, ThemePreset, UiDensity};
 
     let mut cfg = RetraceConfig::default();
     assert_eq!(cfg.ui.theme_preset, ThemePreset::Obsidian);
@@ -727,6 +727,7 @@ fn ui_config_roundtrips_and_defaults_on_legacy_toml() {
     assert_eq!(cfg.ui.corner_radius, CornerRadiusStyle::Standard);
     assert!(cfg.ui.show_telemetry_badges);
     assert!(cfg.ui.show_recent_clips);
+    assert_eq!(cfg.ui.clips_layout, ClipsLayout::Grid);
 
     cfg.ui.theme_preset = ThemePreset::MidnightOled;
     cfg.ui.accent_color = AccentColor::Emerald;
@@ -734,6 +735,7 @@ fn ui_config_roundtrips_and_defaults_on_legacy_toml() {
     cfg.ui.corner_radius = CornerRadiusStyle::Rounded;
     cfg.ui.show_telemetry_badges = false;
     cfg.ui.show_recent_clips = false;
+    cfg.ui.clips_layout = ClipsLayout::List;
 
     let toml_text = toml::to_string_pretty(&cfg).expect("serialize RetraceConfig with [ui]");
     let parsed: RetraceConfig = toml::from_str(&toml_text).expect("deserialize RetraceConfig");

@@ -142,10 +142,12 @@ impl Pane {
 /// The clips on the Clips page and how the user looks at them.
 pub struct Browser {
     clips: Library,
-    /// What the user chose, which is saved.
+    /// What the user chose here, which is saved.
     pub view: LibraryView,
-    /// Whether the grid is on the page. A clip opened from the grid shows the player.
+    /// Whether the grid is on the page, or the list and the player.
     pub grid: bool,
+    /// Whether the way back from the player leads to the grid.
+    pub back_to_grid: bool,
     pub marks: Marks,
     /// The clip in the grid that keys act on.
     pub cursor: Option<i64>,
@@ -162,7 +164,8 @@ impl Browser {
         Self {
             clips: Library::default(),
             view,
-            grid: view.grid,
+            grid: false,
+            back_to_grid: false,
             marks: Marks::default(),
             cursor: None,
             sort_select,

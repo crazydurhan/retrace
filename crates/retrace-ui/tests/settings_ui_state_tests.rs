@@ -534,6 +534,7 @@ fn theme_palette_adapts_to_ui_config_presets() {
         corner_radius: CornerRadiusStyle::Rounded,
         show_telemetry_badges: false,
         show_recent_clips: false,
+        ..UiConfig::default()
     });
 
     assert_ne!(def.bg_window, oled.bg_window);
