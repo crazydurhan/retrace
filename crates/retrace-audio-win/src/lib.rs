@@ -32,10 +32,10 @@ pub use aac_encoder::{
     nearest_mf_aac_avg_bytes_per_sec,
 };
 pub use mixer::{
-    AAC_BLOCK_LEN, AAC_FRAME_SAMPLES, AudioTrackMixer, DRIFT_GAP_MIN_REANCHOR_US, DRIFT_RATIO_MAX,
-    DRIFT_RATIO_MIN, DRIFT_WINDOW_MAX_US, DriftCompensator, JITTER_HIGH_WATER_MS, JITTER_TARGET_MS,
-    MIXER_CHANNELS, MIXER_SAMPLE_RATE, MixedTrackPcm, SourceJitterBuffer, SourcePcmBlock,
-    db_to_linear, soft_clip,
+    AAC_BLOCK_LEN, AAC_FRAME_SAMPLES, AudioTrackMixer, BlockClock, BlockTick,
+    DRIFT_GAP_MIN_REANCHOR_US, DRIFT_RATIO_MAX, DRIFT_RATIO_MIN, DRIFT_WINDOW_MAX_US,
+    DriftCompensator, JITTER_HIGH_WATER_MS, JITTER_TARGET_MS, MIXER_CHANNELS, MIXER_SAMPLE_RATE,
+    MixedTrackPcm, SourceJitterBuffer, SourcePcmBlock, db_to_linear, soft_clip,
 };
 pub use os_gate::{
     PROCESS_LOOPBACK_MIN_BUILD, is_process_loopback_build, require_process_loopback_support,

@@ -233,8 +233,8 @@ mod win_impl {
 
     use crate::aac_encoder::AacTrackEncoder;
     use crate::mixer::{
-        AAC_FRAME_SAMPLES, AudioTrackMixer, DriftCompensator, MIXER_CHANNELS, SourceJitterBuffer,
-        SourcePcmBlock,
+        AAC_FRAME_SAMPLES, AudioTrackMixer, BlockClock, BlockTick, DriftCompensator,
+        MIXER_CHANNELS, SourceJitterBuffer, SourcePcmBlock,
     };
     use crate::os_gate::supports_process_loopback;
     use crate::process_loopback::{
@@ -1186,35 +1186,21 @@ mod win_impl {
             return;
         }
 
-        let sample_rate = u64::from(mixer.sample_rate());
-        let block_frames = mixer.block_frames() as u64;
-        let origin_qpc_us = qpc_now_us();
-        let mut block_index: u64 = 0;
+        let mut clock = BlockClock::new(qpc_now_us(), mixer.block_frames(), mixer.sample_rate());
         let mut source_blocks = Vec::with_capacity(source_channels.len());
 
         while !stop_flag.load(Ordering::Acquire) {
-            let block_offset_us = ((block_index.saturating_mul(block_frames))
-                .saturating_mul(ClockUs::MICROS_PER_SEC as u64)
-                / sample_rate) as i64;
-            let block_pts_us = ClockUs(origin_qpc_us.0.saturating_add(block_offset_us));
-
-            let next_offset_us = (((block_index + 1).saturating_mul(block_frames))
-                .saturating_mul(ClockUs::MICROS_PER_SEC as u64)
-                / sample_rate) as i64;
-            let next_due_qpc = ClockUs(origin_qpc_us.0.saturating_add(next_offset_us));
-
             // Pace cleanly on monotonic QPC so emitted audio matches real-time 48 kHz cadence.
-            while !stop_flag.load(Ordering::Acquire) {
-                let now = qpc_now_us();
-                let remaining_us = next_due_qpc.0.saturating_sub(now.0);
-                if remaining_us <= 0 {
-                    break;
+            let (block_pts_us, after_gap) = match clock.next_tick(qpc_now_us()) {
+                BlockTick::Wait(remaining) => {
+                    thread::sleep(remaining.min(Duration::from_millis(5)));
+                    continue;
                 }
-                let sleep_us = (remaining_us as u64).min(5_000);
-                thread::sleep(Duration::from_micros(sleep_us));
-            }
-            if stop_flag.load(Ordering::Acquire) {
-                break;
+                BlockTick::Mix { start, after_gap } => (start, after_gap),
+            };
+            if after_gap {
+                tracing::info!("sound goes on after a long stall");
+                restart_encoders(&mut encoders, &mixer.active_track_metadata());
             }
 
             let mic_override = mic_mute_override.load(Ordering::Acquire);
@@ -1245,8 +1231,6 @@ mod win_impl {
                     }
                 }
             }
-
-            block_index = block_index.saturating_add(1);
         }
 
         // Flush remaining buffered AAC frames cleanly on shutdown before RAII IMFShutdown drop.
@@ -1263,6 +1247,21 @@ mod win_impl {
                         "AAC encoder flush on shutdown failed"
                     );
                 }
+            }
+        }
+    }
+
+    /// An encoder may count time by its samples, and then its packets would stay in the past
+    /// after a gap. A new one starts at the time of its first block.
+    fn restart_encoders(encoders: &mut [AacTrackEncoder], tracks: &[AudioTrackMetadata]) {
+        for (encoder, track) in encoders.iter_mut().zip(tracks) {
+            match AacTrackEncoder::new(track.track_index, track.sample_rate, track.bitrate_kbps) {
+                Ok(restarted) => *encoder = restarted,
+                Err(err) => tracing::warn!(
+                    track_index = track.track_index,
+                    %err,
+                    "AAC encoder not restarted"
+                ),
             }
         }
     }

@@ -10,6 +10,7 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::time::Duration;
 
 use retrace_config::{AudioConfig, AudioMode, AudioSourceConfig, MAX_AUDIO_TRACKS};
 use retrace_core::{AudioCodec, AudioTrackMetadata, ClockUs};
@@ -735,6 +736,68 @@ impl DriftCompensator {
         self.clock_window.clear();
         self.window_total_frames = 0;
         self.last_packet_qpc = None;
+    }
+}
+
+/// What the mixing thread does next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockTick {
+    /// The current block is not complete yet.
+    Wait(Duration),
+    /// Mix the block that starts at `start`.
+    Mix {
+        start: ClockUs,
+        /// The block does not follow the previous one: the computer slept in between.
+        after_gap: bool,
+    },
+}
+
+/// Real-time schedule of the mixed audio blocks, on the clock the video uses.
+///
+/// A short stall is caught up block by block, so the sound has no hole. After a long one, such as
+/// sleep, there is nothing to catch up on and the schedule goes on from the current time.
+#[derive(Debug, Clone)]
+pub struct BlockClock {
+    origin_us: ClockUs,
+    next_block: u64,
+    block_frames: u64,
+    sample_rate: u64,
+}
+
+impl BlockClock {
+    const MAX_CATCH_UP_US: i64 = 5 * ClockUs::MICROS_PER_SEC;
+
+    /// Starts a schedule whose first block begins at `now`.
+    pub fn new(now: ClockUs, block_frames: usize, sample_rate: u32) -> Self {
+        Self {
+            origin_us: now,
+            next_block: 0,
+            block_frames: block_frames.max(1) as u64,
+            sample_rate: u64::from(sample_rate.max(1)),
+        }
+    }
+
+    /// Returns the block that is due at `now`, or how long to wait for it.
+    pub fn next_tick(&mut self, now: ClockUs) -> BlockTick {
+        let due = self.block_start(self.next_block + 1);
+        if now < due {
+            return BlockTick::Wait(Duration::from_micros((due.0 - now.0) as u64));
+        }
+        let after_gap = now.0 - due.0 > Self::MAX_CATCH_UP_US;
+        if after_gap {
+            let block_us = due.0 - self.block_start(self.next_block).0;
+            self.origin_us = ClockUs(now.0 - block_us);
+            self.next_block = 0;
+        }
+        let start = self.block_start(self.next_block);
+        self.next_block += 1;
+        BlockTick::Mix { start, after_gap }
+    }
+
+    fn block_start(&self, block: u64) -> ClockUs {
+        let offset_us =
+            block * self.block_frames * ClockUs::MICROS_PER_SEC as u64 / self.sample_rate;
+        self.origin_us.saturating_add(ClockUs(offset_us as i64))
     }
 }
 

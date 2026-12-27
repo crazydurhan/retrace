@@ -1,14 +1,14 @@
 use std::f32::consts::PI;
 
 use retrace_audio_win::{
-    AAC_BLOCK_LEN, AAC_FRAME_SAMPLES, AudioTrackMixer, DRIFT_RATIO_MAX, DRIFT_RATIO_MIN,
-    DriftCompensator, MIXER_CHANNELS, MIXER_SAMPLE_RATE, PROCESS_LOOPBACK_MIN_BUILD,
-    PcmSampleFormat, SourceJitterBuffer, SourcePcmBlock, aac_frame_duration_us,
-    build_aac_lc_audio_specific_config, clock_us_to_hns, convert_pcm_bytes_to_stereo_f32,
-    db_to_linear, extract_aac_audio_specific_config, f32_stereo_to_pcm16_le, hns_to_clock_us,
-    is_process_loopback_build, nearest_mf_aac_avg_bytes_per_sec, normalize_process_name,
-    process_name_matches, select_root_process_id, soft_clip, supports_process_loopback,
-    validate_audio_capture_config,
+    AAC_BLOCK_LEN, AAC_FRAME_SAMPLES, AudioTrackMixer, BlockClock, BlockTick, DRIFT_RATIO_MAX,
+    DRIFT_RATIO_MIN, DriftCompensator, MIXER_CHANNELS, MIXER_SAMPLE_RATE,
+    PROCESS_LOOPBACK_MIN_BUILD, PcmSampleFormat, SourceJitterBuffer, SourcePcmBlock,
+    aac_frame_duration_us, build_aac_lc_audio_specific_config, clock_us_to_hns,
+    convert_pcm_bytes_to_stereo_f32, db_to_linear, extract_aac_audio_specific_config,
+    f32_stereo_to_pcm16_le, hns_to_clock_us, is_process_loopback_build,
+    nearest_mf_aac_avg_bytes_per_sec, normalize_process_name, process_name_matches,
+    select_root_process_id, soft_clip, supports_process_loopback, validate_audio_capture_config,
 };
 use retrace_config::{AudioConfig, AudioMode, AudioSourceConfig};
 use retrace_core::{AudioCodec, ClockUs};
@@ -776,4 +776,63 @@ fn short_wasapi_loopback_silence_gaps_never_bias_drift_compensator() {
         fast_ratio > 1.001 && fast_ratio <= DRIFT_RATIO_MAX,
         "expected continuous fast clock to steer drift_ratio into (1.001, 1.005], got {fast_ratio}"
     );
+}
+
+/// Runs the clock the way the mixing thread does. Returns when each block mixed until `until`
+/// starts, and how many of them came after a gap.
+fn blocks_until(clock: &mut BlockClock, now: &mut i64, until: i64) -> (Vec<i64>, usize) {
+    let mut blocks = Vec::new();
+    let mut gaps = 0;
+    while *now < until {
+        match clock.next_tick(ClockUs(*now)) {
+            BlockTick::Wait(wait) => *now += wait.as_micros() as i64,
+            BlockTick::Mix { start, after_gap } => {
+                blocks.push(start.0);
+                gaps += usize::from(after_gap);
+            }
+        }
+    }
+    (blocks, gaps)
+}
+
+#[test]
+fn sound_blocks_follow_the_clock_without_drift() {
+    let mut now = 5_000_000;
+    let mut clock = BlockClock::new(ClockUs(now), 1024, 48_000);
+    let (blocks, gaps) = blocks_until(&mut clock, &mut now, 5_000_000 + 3600 * 1_000_000);
+    assert_eq!(gaps, 0);
+    assert_eq!(blocks[0], 5_000_000);
+    assert_eq!(blocks[375], 5_000_000 + 8_000_000);
+    assert_eq!(*blocks.last().unwrap(), 5_000_000 + 3_599_957_333);
+}
+
+#[test]
+fn sound_catches_up_after_a_short_stall() {
+    let mut now = 0;
+    let mut clock = BlockClock::new(ClockUs(now), 1024, 48_000);
+    let (mut blocks, _) = blocks_until(&mut clock, &mut now, 1_000_000);
+    now += 2_000_000;
+    let (caught_up, gaps) = blocks_until(&mut clock, &mut now, 4_000_000);
+    blocks.extend(caught_up);
+    assert_eq!(gaps, 0);
+    for pair in blocks.windows(2) {
+        assert!((21_333..=21_334).contains(&(pair[1] - pair[0])), "{pair:?}");
+    }
+}
+
+#[test]
+fn sound_goes_on_from_now_after_sleep() {
+    let mut now = 0;
+    let mut clock = BlockClock::new(ClockUs(now), 1024, 48_000);
+    let (before, _) = blocks_until(&mut clock, &mut now, 10_000_000);
+    let awake = now + 8 * 3600 * 1_000_000;
+    now = awake;
+    let (after, gaps) = blocks_until(&mut clock, &mut now, awake + 1_000_000);
+    assert_eq!(gaps, 1);
+    assert!(after.len() <= 48, "{} blocks in one second", after.len());
+    assert!(after[0] > *before.last().unwrap());
+    assert!((awake - 21_334..=awake).contains(&after[0]));
+    for pair in after.windows(2) {
+        assert!((21_333..=21_334).contains(&(pair[1] - pair[0])), "{pair:?}");
+    }
 }
