@@ -53,14 +53,14 @@ function Get-CleanStops {
         Select-String -SimpleMatch "retrace-engine stopped").Count
 }
 
-function Get-Retrace([string]$Name) {
-    return @(Get-Process -Name $Name -ErrorAction SilentlyContinue)
+function Test-Running([string]$Name) {
+    return $null -ne (Get-Process -Name $Name -ErrorAction SilentlyContinue)
 }
 
 # Updates as the app does it and returns whether an engine runs afterwards.
 function Invoke-Update([string]$State, [string[]]$More = @()) {
     Invoke-Setup $Setup (@("/LANG=turkish", "/UPDATE=$State") + $More) | Out-Host
-    return Wait-Until { (Get-Retrace "retrace-engine").Count -gt 0 } -Seconds 5
+    return Wait-Until { (Test-Running "retrace-engine") } -Seconds 5
 }
 
 function Test-Takeover([string]$Text) {
@@ -88,7 +88,7 @@ try {
     Assert ($p.WaitForExit(120000) -and $p.ExitCode -ne 0) "an update that cannot replace a file fails"
     $lock.Dispose()
     Assert ((Get-Hashes) -eq $old) "a failed update changes no file"
-    Assert (Wait-Until { (Get-Retrace "retrace-engine").Count -gt 0 }) "the old version starts again"
+    Assert (Wait-Until { (Test-Running "retrace-engine") }) "the old version starts again"
 
     $env:RETRACE_TEST_SETUP = (Resolve-Path $Setup).Path
     cargo test -p retrace-ui --test real_update -- --ignored | Out-Host
@@ -97,8 +97,8 @@ try {
     Assert (Test-Takeover "was_recording.*true") "the new engine records again"
     Assert ((Get-Content -Path $config -Raw) -match "fps = 48") "the settings are kept"
     $attempt = Join-Path $env:LOCALAPPDATA "Retrace\updates\installing.txt"
-    Assert (Wait-Until { (Get-Retrace "retrace-ui").Count -gt 0 -and -not (Test-Path -Path $attempt) }) "the window opens and tells that it worked"
-    Get-Retrace "retrace-ui" | Stop-Process -Force
+    Assert (Wait-Until { (Test-Running "retrace-ui") -and -not (Test-Path -Path $attempt) }) "the window opens and tells that it worked"
+    Get-Process -Name "retrace-ui" | Stop-Process -Force
     Invoke-Setup (Join-Path $App "unins000.exe")
     Assert (Wait-Until { -not (Test-Path -LiteralPath (Join-Path $App "retrace-engine.exe")) }) "an updated Retrace can be uninstalled"
     Get-ChildItem -Path $Logs -Filter "retrace-engine.*.log" | Remove-Item
@@ -118,14 +118,14 @@ try {
     Assert (Invoke-Update "recording") "an update starts the engine again"
     Assert $engine.HasExited "the update closed the old engine"
     Assert (Test-Takeover "was_recording.*true") "the new engine records again"
-    Assert ((Get-Retrace "retrace-ui").Count -eq 0) "no window opens if none was open"
+    Assert (-not (Test-Running "retrace-ui")) "no window opens if none was open"
 
     $windowLogs = Join-Path $Logs "retrace-ui.*.log"
     Remove-Item -Path $windowLogs -ErrorAction SilentlyContinue
     Assert (Invoke-Update "idle" @("/WINDOW=1")) "an update starts an engine that did not record"
     Assert (Test-Takeover "was_recording.*false") "it does not record now either"
     Assert (Wait-Until { Test-Path -Path $windowLogs }) "the window opens again"
-    Get-Retrace "retrace-ui" | Stop-Process -Force
+    Get-Process -Name "retrace-ui" | Stop-Process -Force
 
     # Nothing is downloaded, so the window's program has nothing to do and ends without a window.
     $helper = Start-Process -FilePath (Join-Path $App "retrace-ui.exe") -ArgumentList "--install-update", "start" -PassThru
@@ -133,8 +133,8 @@ try {
 
     Assert (-not (Invoke-Update "quit")) "after quitting, an update leaves Retrace closed"
     Assert (Invoke-Update "start") "an update at the start goes on starting"
-    Get-Retrace "retrace-engine" | Stop-Process -Force
-    Assert (Wait-Until { (Get-Retrace "retrace-engine").Count -eq 0 }) "the engine is closed for the next step"
+    Get-Process -Name "retrace-engine" | Stop-Process -Force
+    Assert (Wait-Until { -not (Test-Running "retrace-engine") }) "the engine is closed for the next step"
 
     $engine = @(Start-Engine)[-1]
     # As if turned on in the app's settings.
