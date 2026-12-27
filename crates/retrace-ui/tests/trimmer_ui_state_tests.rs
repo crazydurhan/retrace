@@ -598,7 +598,10 @@ fn a_joined_clip_belongs_to_the_first_one() {
     clips[0].named = true;
 
     let joined = join_and_register_clips(dir.path(), &clips, &TrimProgress::default()).unwrap();
-    assert_eq!(joined.file_path, dir.path().join("Final_joined.mp4"));
+    assert_eq!(
+        joined.file_path,
+        clips[0].file_path.with_file_name("Final_joined.mp4")
+    );
     assert_eq!(joined.app_name, "CS2");
     assert!(joined.named);
     assert!(joined.duration_ms > clips[0].duration_ms.max(clips[1].duration_ms));
