@@ -1,7 +1,10 @@
 //! Re-encodes the video of a trimmed clip, so that it can start at any frame.
 
 use std::ffi::CStr;
+use std::mem::ManuallyDrop;
+use std::ops::{Deref, DerefMut};
 use std::ptr;
+use std::sync::{Mutex, MutexGuard};
 
 use ffmpeg_next::ffi;
 use retrace_core::RetraceError;
@@ -61,10 +64,43 @@ const H264: &[Candidate] = &[
     plain(c"libx264"),
 ];
 
+/// Held while an encoder is opened or closed. FFmpeg starts and stops Media Foundation for each
+/// one, and two trims that did so at the same moment have locked each other up for good.
+static ENCODER_LIFECYCLE: Mutex<()> = Mutex::new(());
+
+fn lock_lifecycle() -> MutexGuard<'static, ()> {
+    ENCODER_LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// An open encoder, which is closed under [`ENCODER_LIFECYCLE`].
+struct Encoder(ManuallyDrop<CodecCtxGuard>);
+
+impl Deref for Encoder {
+    type Target = CodecCtxGuard;
+
+    fn deref(&self) -> &CodecCtxGuard {
+        &self.0
+    }
+}
+
+impl DerefMut for Encoder {
+    fn deref_mut(&mut self) -> &mut CodecCtxGuard {
+        &mut self.0
+    }
+}
+
+impl Drop for Encoder {
+    fn drop(&mut self) {
+        let _turn = lock_lifecycle();
+        // SAFETY: this is the only place that drops it, and it is not used afterwards.
+        unsafe { ManuallyDrop::drop(&mut self.0) };
+    }
+}
+
 /// Decodes the packets of a source video stream and encodes the frames inside a time range.
 pub(crate) struct VideoReencoder {
     decoder: CodecCtxGuard,
-    encoder: CodecCtxGuard,
+    encoder: Encoder,
     scaler: SwsScaler,
     decoded: AvFrameGuard,
     converted: AvFrameGuard,
@@ -115,11 +151,12 @@ impl VideoReencoder {
             _ => &[],
         };
         let mut opened = None;
+        let turn = lock_lifecycle();
         for candidate in same_codec.iter().chain(H264) {
             match open_encoder(candidate, decoder.as_ptr(), frame_rate, bit_rate) {
                 Ok(encoder) => {
                     tracing::info!(encoder = ?candidate.name, bit_rate, "re-encoding a clip");
-                    opened = Some(encoder);
+                    opened = Some(Encoder(ManuallyDrop::new(encoder)));
                     break;
                 }
                 Err(err) => {
@@ -127,6 +164,7 @@ impl VideoReencoder {
                 }
             }
         }
+        drop(turn);
         let encoder = opened.ok_or_else(|| {
             RetraceError::Media("no video encoder works on this computer".to_string())
         })?;

@@ -123,6 +123,7 @@ jobs:
         run: cargo build --release --workspace
 
       - name: Run workspace unit/integration tests
+        timeout-minutes: 20
         env:
           RUSTFLAGS: "-C link-arg=/STACK:16777216"
           RUST_MIN_STACK: "16777216"

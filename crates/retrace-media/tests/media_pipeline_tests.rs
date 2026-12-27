@@ -875,6 +875,31 @@ fn trim_reports_progress_and_stops_without_leaving_a_file() {
     assert_eq!(names, ["done_false.mp4", "done_true.mp4", "source.mp4"]);
 }
 
+/// Opening and closing encoders in parallel has locked up Media Foundation.
+#[test]
+fn trims_at_the_same_time_all_finish() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = generate_ffmpeg_fixture_mp4(dir.path(), "source.mp4", 2, 1);
+    std::thread::scope(|scope| {
+        for thread in 0..4 {
+            let (src, dir) = (&src, dir.path());
+            scope.spawn(move || {
+                for round in 0..5 {
+                    let res = LosslessTrimmer::trim_clip_exact(
+                        src,
+                        &dir.join(format!("{thread}_{round}.mp4")),
+                        ClockUs(500_000),
+                        ClockUs(700_000),
+                        AudioExportMode::MuteAll,
+                    )
+                    .unwrap();
+                    assert_eq!(res.video_packet_count, 6);
+                }
+            });
+        }
+    });
+}
+
 #[test]
 fn a_missing_file_and_a_full_disk_are_told_apart() {
     let dir = tempfile::tempdir().unwrap();
