@@ -34,6 +34,7 @@ use retrace_ui::settings::{
 use retrace_ui::state::{AppTab, ConnectionStatus, UiAppState, default_data_dir};
 use retrace_ui::theme;
 use retrace_ui::trouble::{Problem, Remedy};
+use retrace_ui::updates::UpdateCheck;
 use retrace_ui::window_state::WindowState;
 
 use crate::clip_actions::{Trash, UNDO_TIME, Undo};
@@ -926,16 +927,27 @@ impl RetraceApp {
 
     /// Looks for a new version once per window, if the user allows it.
     fn look_for_update(&mut self, cx: &mut Context<Self>) {
-        if self._update_task.is_some() || !self.state.config.general.check_for_updates {
+        if self._update_task.is_none() && self.state.config.general.check_for_updates {
+            self.look_for_update_now(cx);
+        }
+    }
+
+    pub(crate) fn look_for_update_now(&mut self, cx: &mut Context<Self>) {
+        if self.state.update_check == UpdateCheck::Running {
             return;
         }
+        self.state.update_check = UpdateCheck::Running;
+        cx.notify();
         self._update_task = Some(cx.spawn(async move |this, cx| {
-            let newer = cx
+            let found = cx
                 .background_executor()
-                .spawn(async { retrace_ui::updates::newer_version() })
+                .spawn(async { retrace_ui::updates::look() })
                 .await;
             let _ = this.update(cx, |app, cx| {
-                app.state.available_update = newer;
+                if let UpdateCheck::Newer(version) = &found {
+                    app.state.available_update = Some(version.clone());
+                }
+                app.state.update_check = found;
                 cx.notify();
             });
         }));

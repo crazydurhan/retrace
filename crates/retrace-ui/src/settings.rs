@@ -36,7 +36,7 @@ pub fn process_loopback_needs() -> &'static str {
     )
 }
 
-/// The 8 settings sections rendered in the left navigation rail.
+/// The settings sections rendered in the left navigation rail.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SettingsSection {
     #[default]
@@ -48,11 +48,12 @@ pub enum SettingsSection {
     ReplayBuffer,
     Hotkeys,
     Notifications,
+    Updates,
 }
 
 impl SettingsSection {
-    /// Ordered list of all 8 settings sections.
-    pub const ALL: [Self; 8] = [
+    /// Ordered list of all settings sections.
+    pub const ALL: [Self; 9] = [
         Self::General,
         Self::Appearance,
         Self::Video,
@@ -61,6 +62,7 @@ impl SettingsSection {
         Self::ReplayBuffer,
         Self::Hotkeys,
         Self::Notifications,
+        Self::Updates,
     ];
 
     /// Name of the section.
@@ -74,16 +76,14 @@ impl SettingsSection {
             Self::ReplayBuffer => tr("Clips", "Klipler"),
             Self::Hotkeys => tr("Shortcuts", "Kısayollar"),
             Self::Notifications => tr("Notifications", "Bildirimler"),
+            Self::Updates => tr("Updates", "Güncellemeler"),
         }
     }
 
     /// What the section is for.
     pub fn description(self) -> &'static str {
         match self {
-            Self::General => tr(
-                "Language, startup, and updates.",
-                "Dil, başlangıç ve güncellemeler.",
-            ),
+            Self::General => tr("Language and startup.", "Dil ve başlangıç."),
             Self::Appearance => tr(
                 "Colors, density, corners, and what the pages show.",
                 "Renkler, sıklık, köşeler ve sayfalarda görünenler.",
@@ -111,6 +111,10 @@ impl SettingsSection {
             Self::Notifications => tr(
                 "What you see and hear when a clip is saved.",
                 "Klip kaydedilince çıkan bildirim ve ses.",
+            ),
+            Self::Updates => tr(
+                "Your version, and how Retrace looks for a newer one.",
+                "Sürümün ve yenisinin nasıl denetlendiği.",
             ),
         }
     }
@@ -147,6 +151,7 @@ impl SettingsSection {
             Self::ReplayBuffer => "replay",
             Self::Hotkeys => "hotkeys",
             Self::Notifications => "notifications",
+            Self::Updates => "updates",
         }
     }
 }
@@ -533,12 +538,7 @@ impl SettingsEditorState {
         let adv = self.is_advanced();
         match section {
             SettingsSection::General => {
-                vec![
-                    "start_with_windows",
-                    "record_when",
-                    "start_minimized",
-                    "check_for_updates",
-                ]
+                vec!["start_with_windows", "record_when", "start_minimized"]
             }
             SettingsSection::Appearance => vec![
                 "theme_preset",
@@ -610,6 +610,7 @@ impl SettingsEditorState {
                 }
                 fields
             }
+            SettingsSection::Updates => vec!["check_for_updates"],
             SettingsSection::Notifications => {
                 let mut fields = vec!["overlay_enabled", "corner", "chime_enabled"];
                 if adv {

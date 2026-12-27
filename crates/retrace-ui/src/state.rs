@@ -12,6 +12,7 @@ use retrace_gallery::{ClipRecord, GalleryFilter, GalleryStore};
 use retrace_ipc::{EngineEvent, EngineTelemetry};
 
 use crate::trouble::Problem;
+use crate::updates::UpdateCheck;
 
 /// Maximum number of recent clip thumbnail cards displayed on the Control Center dashboard.
 pub const MAX_RECENT_CLIPS: usize = 32;
@@ -115,6 +116,8 @@ pub struct UiAppState {
     pub last_saved_clip: Option<SavedClip>,
     /// Newer version that can be downloaded, until the user dismisses it.
     pub available_update: Option<String>,
+    /// What the last look for a newer version found.
+    pub update_check: UpdateCheck,
     /// What the engine could not do for the user.
     pub problem: Option<Problem>,
     /// When the latest clip was saved, used to run the strip's flyback animation once.
@@ -151,6 +154,7 @@ impl UiAppState {
             last_recovery_detail: None,
             last_saved_clip: None,
             available_update: None,
+            update_check: UpdateCheck::default(),
             problem: None,
             last_saved_at: None,
             last_saved_seq: 0,

@@ -3,6 +3,8 @@
 //! The release page redirects to the newest version, so a single request that sends nothing about
 //! the user is enough. Nothing is downloaded or installed.
 
+use retrace_core::tr;
+
 /// Opens the newest release in a browser.
 pub const RELEASE_PAGE: &str = "https://github.com/crazydurhan/retrace/releases/latest";
 
@@ -26,17 +28,73 @@ fn is_newer(version: &str, current: &str) -> bool {
     }
 }
 
-/// Returns the newest version if it is newer than this one. Blocks until GitHub answers.
-pub fn newer_version() -> Option<String> {
-    match newest_release_address() {
-        Ok(address) => version_in(&address)
-            .filter(|version| is_newer(version, env!("CARGO_PKG_VERSION")))
-            .map(str::to_string),
-        Err(err) => {
-            tracing::debug!(error = %err, "could not look for a new version");
-            None
+/// What is known about newer versions.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub enum UpdateCheck {
+    /// GitHub has not been asked since the window opened.
+    #[default]
+    NotYet,
+    Running,
+    UpToDate,
+    Newer(String),
+    Failed,
+}
+
+impl UpdateCheck {
+    fn from_answer(address: std::io::Result<String>, current: &str) -> Self {
+        let address = match address {
+            Ok(address) => address,
+            Err(err) => {
+                tracing::debug!(error = %err, "could not look for a new version");
+                return Self::Failed;
+            }
+        };
+        match version_in(&address) {
+            Some(version) if is_newer(version, current) => Self::Newer(version.to_string()),
+            Some(_) => Self::UpToDate,
+            None => {
+                tracing::debug!(address, "the newest release has no usable version");
+                Self::Failed
+            }
         }
     }
+
+    /// Says in the settings what the check found.
+    pub fn describe(&self) -> String {
+        match self {
+            Self::NotYet => tr("Not checked yet.", "Henüz denetlenmedi.").to_string(),
+            Self::Running => tr("Asking GitHub…", "GitHub'a soruluyor…").to_string(),
+            Self::UpToDate => tr(
+                "You have the newest version.",
+                "En yeni sürümü kullanıyorsun.",
+            )
+            .to_string(),
+            Self::Newer(version) => {
+                tr!(
+                    "Retrace {version} is available.",
+                    "Retrace {version} çıktı."
+                )
+            }
+            Self::Failed => tr(
+                "Could not ask GitHub. Check your connection and try again.",
+                "GitHub'a sorulamadı. Bağlantını denetleyip yeniden dene.",
+            )
+            .to_string(),
+        }
+    }
+}
+
+/// Address of the release notes of this version.
+pub fn notes_of_this_version() -> String {
+    format!(
+        "https://github.com/crazydurhan/retrace/releases/tag/v{}",
+        env!("CARGO_PKG_VERSION")
+    )
+}
+
+/// Asks for the newest version. Blocks until GitHub answers.
+pub fn look() -> UpdateCheck {
+    UpdateCheck::from_answer(newest_release_address(), env!("CARGO_PKG_VERSION"))
 }
 
 #[cfg(not(windows))]
@@ -132,6 +190,24 @@ mod tests {
         assert_eq!(
             version_in("https://github.com/crazydurhan/retrace/releases"),
             None
+        );
+    }
+
+    #[test]
+    fn a_check_tells_what_it_found() {
+        let found = |version: &str| {
+            let address = format!("https://github.com/crazydurhan/retrace/releases/tag/v{version}");
+            UpdateCheck::from_answer(Ok(address), "0.2.0")
+        };
+        assert_eq!(found("0.3.0"), UpdateCheck::Newer("0.3.0".to_string()));
+        assert_eq!(found("0.2.0"), UpdateCheck::UpToDate);
+        assert_eq!(found("0.1.1"), UpdateCheck::UpToDate);
+        // Neither an error nor an address without a version means that this one is the newest.
+        assert_eq!(found("next"), UpdateCheck::Failed);
+        let offline = Err(std::io::ErrorKind::NotConnected.into());
+        assert_eq!(
+            UpdateCheck::from_answer(offline, "0.2.0"),
+            UpdateCheck::Failed
         );
     }
 

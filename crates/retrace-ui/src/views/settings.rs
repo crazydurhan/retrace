@@ -26,6 +26,7 @@ use retrace_ui::settings::{
 use retrace_ui::state::{ConnectionStatus, format_span, track_label};
 use retrace_ui::theme;
 use retrace_ui::trouble::{Problem, Remedy};
+use retrace_ui::updates::{self, UpdateCheck};
 
 use crate::app::RetraceApp;
 use crate::views::motion::{self, Glide};
@@ -263,6 +264,7 @@ fn render_section_scroll_body(app: &RetraceApp, cx: &mut Context<RetraceApp>) ->
         SettingsSection::ReplayBuffer => render_replay_section(app, cx).into_any_element(),
         SettingsSection::Hotkeys => render_hotkeys_section(app, cx).into_any_element(),
         SettingsSection::Notifications => render_notifications_section(app, cx).into_any_element(),
+        SettingsSection::Updates => render_updates_section(app, cx).into_any_element(),
     };
 
     scroll_area(
@@ -572,24 +574,12 @@ fn render_general_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> imp
             cx, |config| &mut config.general.start_minimized,
         ));
 
-    let updates = section(tr("Updates", "Güncellemeler")).child(setting_switch_row(
-        "gen-check-for-updates",
-        tr("Look for new versions", "Yeni sürümleri denetle"),
-        tr(
-            "Asks GitHub when this window opens, and tells you on the dashboard. Nothing is downloaded by itself.",
-            "Bu pencere açılınca GitHub'a sorar ve ana sayfada haber verir. Kendiliğinden bir şey indirmez.",
-        ),
-        cfg.check_for_updates,
-        cx, |config| &mut config.general.check_for_updates,
-    ));
-
     div()
         .flex()
         .flex_col()
         .gap(px(theme::space_lg()))
         .child(language)
         .child(card)
-        .child(updates)
         .child(
             section(tr("First steps", "İlk adımlar")).child(field_row(
                 tr("Setup", "Kurulum"),
@@ -2350,6 +2340,80 @@ fn render_notifications_section(
     }
 
     out
+}
+
+fn render_updates_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoElement {
+    let check = &app.state.update_check;
+    let version = env!("CARGO_PKG_VERSION");
+
+    let mut keys = div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(theme::space_sm()));
+    if matches!(check, UpdateCheck::Newer(_)) {
+        keys = keys.child(
+            key(
+                "upd-open-release",
+                tr("Open download page", "İndirme sayfasını aç"),
+            )
+            .on_click(|_, _, cx| cx.open_url(updates::RELEASE_PAGE)),
+        );
+    }
+    let keys = keys
+        .child(
+            key("upd-check-now", tr("Check now", "Şimdi denetle"))
+                .disabled(*check == UpdateCheck::Running)
+                .on_click(cx.listener(|this, _, _, cx| this.look_for_update_now(cx))),
+        )
+        .child(
+            text_key("upd-notes", tr("What's new", "Yenilikler"))
+                .on_click(|_, _, cx| cx.open_url(&updates::notes_of_this_version())),
+        );
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(theme::space_lg()))
+        .child(
+            section(tr("Version", "Sürüm")).child(field_row(
+                tr("Installed version", "Yüklü sürüm"),
+                None,
+                None,
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(theme::space_md()))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .pt(px(7.0))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(format!("Retrace {version}")),
+                            )
+                            .child(note(check.describe())),
+                    )
+                    .child(keys),
+            )),
+        )
+        .child(
+            section(tr("Automatic", "Otomatik")).child(setting_switch_row(
+                "upd-check-for-updates",
+                tr("Look for new versions", "Yeni sürümleri denetle"),
+                tr(
+                    "Asks GitHub when this window opens, and tells you on the dashboard. Nothing is downloaded by itself.",
+                    "Bu pencere açılınca GitHub'a sorar ve ana sayfada haber verir. Kendiliğinden bir şey indirmez.",
+                ),
+                app.settings.draft.general.check_for_updates,
+                cx,
+                |config| &mut config.general.check_for_updates,
+            )),
+        )
 }
 
 /// A titled group of settings rows.

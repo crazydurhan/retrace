@@ -46,6 +46,7 @@ fn sections_have_their_labels() {
             "Clips",
             "Shortcuts",
             "Notifications",
+            "Updates",
         ]
     );
 }

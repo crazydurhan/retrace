@@ -29,6 +29,7 @@ fn the_window_speaks_turkish() {
             "Klipler",
             "Kısayollar",
             "Bildirimler",
+            "Güncellemeler",
         ]
     );
 
