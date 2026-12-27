@@ -553,13 +553,7 @@ fn a_clip_keeps_its_time_when_it_gets_a_name() {
 
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("2026-12-22_20-00-00_CS2.mp4");
-    let made = std::process::Command::new("ffmpeg")
-        .args(["-loglevel", "error", "-f", "lavfi", "-i"])
-        .args(["testsrc2=size=160x90:rate=30:duration=1", "-c:v", "mpeg4"])
-        .arg(&file)
-        .status()
-        .unwrap();
-    assert!(made.success());
+    make_test_clip(&file);
     let data = dir.path().join("data");
     let clip = GalleryStore::open(&data.join("gallery.db"), &data.join("thumbs"))
         .unwrap()
@@ -571,4 +565,42 @@ fn a_clip_keeps_its_time_when_it_gets_a_name() {
     assert_eq!(recorded_at(&named), recorded_at(&clip));
     let dated = rename_clip(&data, &named, "2026-12-22_20-00-00_CS2").unwrap();
     assert_eq!(recorded_at(&dated), recorded_at(&clip));
+}
+
+#[cfg(feature = "ffmpeg")]
+fn make_test_clip(file: &Path) {
+    let made = std::process::Command::new("ffmpeg")
+        .args(["-loglevel", "error", "-f", "lavfi", "-i"])
+        .args(["testsrc2=size=160x90:rate=30:duration=1", "-c:v", "mpeg4"])
+        .arg(file)
+        .status()
+        .unwrap();
+    assert!(made.success());
+}
+
+#[cfg(feature = "ffmpeg")]
+#[test]
+fn a_joined_clip_belongs_to_the_first_one() {
+    use retrace_gallery::GalleryStore;
+    use retrace_media::TrimProgress;
+    use retrace_ui::player::join_and_register_clips;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut store =
+        GalleryStore::open(&dir.path().join("gallery.db"), &dir.path().join("thumbs")).unwrap();
+    let mut clips = Vec::new();
+    for (name, app) in [("Final", "CS2"), ("2026-12-27_10-00-00_Apex", "Apex")] {
+        let file = dir.path().join(format!("{name}.mp4"));
+        make_test_clip(&file);
+        clips.push(store.register_clip(&file, app).unwrap());
+    }
+    store.mark_named(clips[0].id).unwrap();
+    clips[0].named = true;
+
+    let joined = join_and_register_clips(dir.path(), &clips, &TrimProgress::default()).unwrap();
+    assert_eq!(joined.file_path, dir.path().join("Final_joined.mp4"));
+    assert_eq!(joined.app_name, "CS2");
+    assert!(joined.named);
+    assert!(joined.duration_ms > clips[0].duration_ms.max(clips[1].duration_ms));
+    assert!(clips.iter().all(|clip| clip.file_path.exists()));
 }

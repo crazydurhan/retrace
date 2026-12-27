@@ -883,15 +883,16 @@ fn render_actions(
                 .items_center()
                 .gap(px(theme::space_sm()))
                 .child(trim)
-                .child(
+                // The progress takes its place as well.
+                .children(app.trimmed_percent().is_none().then(|| {
                     key("discord-btn", tr("Fit for Discord", "Discord'a sığdır"))
                         .off_when(!can_trim)
                         .tooltip(tr(
                             "Makes a copy of the marked part under 10 MB, ready to paste",
                             "İşaretli kısmın 10 MB altı bir kopyasını yapar, yapıştırman yeter",
                         ))
-                        .on_click(cx.listener(|this, _, _, cx| this.fit_for_discord(cx))),
-                )
+                        .on_click(cx.listener(|this, _, _, cx| this.fit_for_discord(cx)))
+                }))
                 .child(
                     key("copy-clip-btn", tr("Copy file", "Dosyayı kopyala"))
                         .off_when(!has_clip)

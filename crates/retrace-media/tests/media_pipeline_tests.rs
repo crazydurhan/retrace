@@ -10,7 +10,7 @@ use retrace_core::{
 };
 use retrace_media::{
     AudioExportMode, ClipDecoder, ClipMuxer, DecodedVideoFrame, LosslessTrimmer, Thumbnailer,
-    TrimProgress, TrimVideo,
+    TrimProgress, TrimVideo, join_clips,
 };
 
 fn detect_h264_encoder() -> &'static str {
@@ -1328,4 +1328,99 @@ fn decoder_and_trimmer_handle_errors_and_hw_fallback_cleanly() {
     ));
     assert!(!out.exists());
     assert!(!dir.path().join("bad_out.mp4.retrace.tmp").exists());
+}
+
+/// How loud a file is in a part of it, in decibels.
+fn mean_volume(file: &Path, start: f32, secs: f32) -> f32 {
+    let output = Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-ss",
+            &start.to_string(),
+            "-t",
+            &secs.to_string(),
+            "-i",
+        ])
+        .arg(file)
+        .args(["-vn", "-af", "volumedetect", "-f", "null", "-"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&output.stderr).into_owned();
+    let volume = text.split("mean_volume: ").nth(1).expect(&text);
+    volume.split(' ').next().unwrap().parse().unwrap()
+}
+
+#[test]
+fn different_clips_are_joined() {
+    let dir = tempfile::tempdir().unwrap();
+    let wide = generate_ffmpeg_fixture_mp4(dir.path(), "wide.mp4", 2, 2);
+    // Another shape, size, rate, container, and no sound.
+    let square = dir.path().join("square.mkv");
+    let made = Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i"])
+        .args(["color=white:size=240x240:rate=60:duration=1", "-c:v"])
+        .args([detect_h264_encoder(), "-pix_fmt", "yuv420p"])
+        .arg(&square)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let join = |clips: &[&PathBuf], name: &str, progress: &TrimProgress| {
+        let clips: Vec<_> = clips.iter().map(|clip| clip.to_path_buf()).collect();
+        let dest = dir.path().join(name);
+        join_clips(&clips, &dest, progress).map(|()| dest)
+    };
+
+    let progress = TrimProgress::default();
+    let joined = join(&[&square, &wide, &square, &wide], "joined.mp4", &progress).unwrap();
+    assert_eq!(progress.fraction(), 1.0);
+    let mut decoder = ClipDecoder::open(&joined, false).unwrap();
+    let info = decoder.probe_info();
+    assert_eq!((info.width, info.height), (640, 360));
+    assert_eq!(info.audio_tracks.len(), 1);
+    assert!((5_900..=6_150).contains(&info.duration_ms), "{info:?}");
+
+    let mut frames = Vec::new();
+    while let Some(frame) = decoder.next_video_frame().unwrap() {
+        frames.push((frame.pts_us.0, frame));
+    }
+    assert_eq!(frames.len(), 2 * (60 + 60));
+    let gaps = frames.windows(2).map(|pair| pair[1].0 - pair[0].0);
+    let gaps: Vec<_> = gaps.collect();
+    assert!(
+        gaps.iter().all(|gap| (10_000..60_000).contains(gap)),
+        "{gaps:?}"
+    );
+    // The square one stands in the middle between black edges, also after the wide one.
+    for at_us in [500_000, 3_500_000] {
+        let (_, frame) = frames.iter().find(|(pts, _)| *pts >= at_us).unwrap();
+        let pixel = |x: usize| frame.rgba[(180 * 640 + x) * 4];
+        assert!(
+            pixel(20) < 30 && pixel(620) < 30,
+            "{} {}",
+            pixel(20),
+            pixel(620)
+        );
+        assert!(pixel(320) > 220, "{}", pixel(320));
+    }
+
+    // Sound only where the clips have some.
+    for (start, loud) in [(0.1, false), (1.2, true), (3.2, false), (4.3, true)] {
+        let volume = mean_volume(&joined, start, 0.6);
+        assert_eq!(volume > -40.0, loud, "{volume} dB at {start} s");
+    }
+
+    let silent = join(&[&square, &square], "silent.mp4", &TrimProgress::default()).unwrap();
+    let info = ClipDecoder::open(&silent, false).unwrap().probe_info();
+    assert!(info.audio_tracks.is_empty());
+
+    let stopped = TrimProgress::default();
+    stopped.cancel();
+    let err = join(&[&wide, &wide], "stopped.mp4", &stopped).unwrap_err();
+    assert!(matches!(err, RetraceError::Cancelled));
+    let gone = dir.path().join("gone.mp4");
+    let err = join(&[&wide, &gone], "gone_joined.mp4", &TrimProgress::default()).unwrap_err();
+    assert_eq!(err.code(), "NOT_FOUND");
+    assert!(join(&[&wide], "one.mp4", &TrimProgress::default()).is_err());
+    assert!(join(&[&wide, &square], "wide.mp4", &TrimProgress::default()).is_err());
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 4);
 }

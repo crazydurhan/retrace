@@ -67,6 +67,8 @@ The interface trims in the background and writes to a temporary file, which gets
 
 A copy for Discord is an H.264 MP4 with one audio track. Its length decides the bit rate, and the bit rate decides how far the picture and frame rate are reduced (`fit.rs`). A file that is still too large is made again with a lower rate.
 
+Joining clips encodes them again as one MP4, because they can differ in codec, size, and frame rate. The most detailed clip decides the size of the picture, and clips of another shape get black edges. All audio tracks of a clip are mixed into one (`join.rs`).
+
 A name that the user gives a clip is the name of its file. The gallery changes its entry and the file in one step, so the clip stays the same one and keeps its marks.
 
 ## Installation

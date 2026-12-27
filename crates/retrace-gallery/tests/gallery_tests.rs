@@ -218,7 +218,7 @@ fn parse_app_name_handles_standard_multi_word_and_trimmed_filenames() {
         "Unknown"
     );
     assert_eq!(
-        parse_app_name_from_filename("2026-12-22_20-00-00_Oyun_trimmed_discord_2.mp4"),
+        parse_app_name_from_filename("2026-12-22_20-00-00_Oyun_trimmed_joined_discord_2.mp4"),
         "Oyun"
     );
     assert_eq!(

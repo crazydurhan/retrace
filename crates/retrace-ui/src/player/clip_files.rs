@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use chrono::Local;
 use retrace_core::{ClockUs, RetraceError};
 use retrace_gallery::{ClipRecord, GalleryFilter, GalleryStore, parse_timestamp_from_filename};
-use retrace_media::{AudioExportMode, LosslessTrimmer, TrimProgress, TrimVideo};
+use retrace_media::{AudioExportMode, LosslessTrimmer, TrimProgress, TrimVideo, join_clips};
 
 use crate::library::recorded_at;
 
@@ -31,6 +31,11 @@ pub fn next_trimmed_path(src: &Path) -> PathBuf {
 /// Path for a copy for Discord next to `src`. It is always an MP4.
 pub fn next_discord_path(src: &Path) -> PathBuf {
     next_copy_path(src, "discord", "mp4")
+}
+
+/// Path for a clip made of several, next to `first`. It is always an MP4.
+pub fn next_joined_path(first: &Path) -> PathBuf {
+    next_copy_path(first, "joined", "mp4")
 }
 
 /// A sibling of `src` that does not exist yet, with `suffix` added to the name.
@@ -107,6 +112,28 @@ pub fn trim_and_register_clip(
     let mut store = GalleryStore::open(&data_dir.join("gallery.db"), &data_dir.join("thumbs"))?;
     let mut clip = store.register_clip(&result.output_path, &request.app_name)?;
     if request.named {
+        store.mark_named(clip.id)?;
+        clip.named = true;
+    }
+    Ok(clip)
+}
+
+/// Writes one clip that plays `clips` one after the other, next to the first of them, and registers
+/// it in `gallery.db`.
+pub fn join_and_register_clips(
+    data_dir: &Path,
+    clips: &[ClipRecord],
+    progress: &TrimProgress,
+) -> Result<ClipRecord, RetraceError> {
+    let first = clips
+        .first()
+        .ok_or_else(|| RetraceError::InvalidArgument("there are no clips to join".into()))?;
+    let dest = next_joined_path(&first.file_path);
+    let files: Vec<_> = clips.iter().map(|clip| clip.file_path.clone()).collect();
+    join_clips(&files, &dest, progress)?;
+    let mut store = GalleryStore::open(&data_dir.join("gallery.db"), &data_dir.join("thumbs"))?;
+    let mut clip = store.register_clip(&dest, &first.app_name)?;
+    if first.named {
         store.mark_named(clip.id)?;
         clip.named = true;
     }

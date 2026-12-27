@@ -580,10 +580,12 @@ fn strip_timestamp_prefix(stem: &str) -> &str {
         .unwrap_or(rest)
 }
 
-/// Repeatedly strips what Retrace adds to the names of copies: `_trimmed` and `_discord`, with or
-/// without a number (case-insensitive).
+/// Repeatedly strips what Retrace adds to the names of copies: `_trimmed`, `_discord`, and
+/// `_joined`, with or without a number (case-insensitive).
 fn strip_copy_suffixes(mut s: &str) -> &str {
-    while let Some(shorter) = strip_suffix(s, b"_trimmed").or_else(|| strip_suffix(s, b"_discord"))
+    while let Some(shorter) = ["_trimmed", "_discord", "_joined"]
+        .iter()
+        .find_map(|suffix| strip_suffix(s, suffix.as_bytes()))
     {
         s = shorter;
     }

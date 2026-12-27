@@ -21,6 +21,8 @@ pub mod decoder;
 mod ff;
 #[cfg_attr(not(feature = "ffmpeg"), allow(dead_code))]
 mod fit;
+#[cfg(feature = "ffmpeg")]
+mod join;
 pub mod muxer;
 #[cfg(feature = "ffmpeg")]
 mod reencode;
@@ -29,6 +31,8 @@ pub mod trimmer;
 
 pub use decoder::{ClipDecoder, ClipProbeInfo, DecodedVideoFrame, ProbedAudioTrack};
 pub use fit::longest_that_fits_ms;
+#[cfg(feature = "ffmpeg")]
+pub use join::join_clips;
 pub use muxer::{ClipMuxer, SavedClipMeta};
 pub use thumbnail::Thumbnailer;
 pub use trimmer::{AudioExportMode, LosslessTrimmer, TrimProgress, TrimResult, TrimVideo};
@@ -224,6 +228,16 @@ pub(crate) fn paths_refer_to_same_file(src: &Path, dest: &Path) -> Result<bool, 
     }
 
     Ok(false)
+}
+
+/// Joins nothing, because this build has no FFmpeg.
+#[cfg(not(feature = "ffmpeg"))]
+pub fn join_clips(
+    _clips: &[std::path::PathBuf],
+    _dest: &Path,
+    _progress: &TrimProgress,
+) -> Result<(), RetraceError> {
+    Err(ffmpeg_disabled_error("join_clips"))
 }
 
 /// Enforces strictly monotonic per-stream DTS values and preserves `pts >= dts` after

@@ -22,9 +22,9 @@ use smallvec::smallvec;
 pub(crate) use self::clip_files::normalize_win_path;
 pub use self::clip_files::{
     DISCORD_MAX_BYTES, GallerySnapshot, TrimRequest, copy_files_to_clipboard,
-    delete_clips_from_store, forget_missing_clips, load_gallery_snapshot, next_discord_path,
-    next_trimmed_path, rename_clip, reveal_in_file_manager, set_clips_kept,
-    strip_windows_verbatim_prefix, trim_and_register_clip,
+    delete_clips_from_store, forget_missing_clips, join_and_register_clips, load_gallery_snapshot,
+    next_discord_path, next_joined_path, next_trimmed_path, rename_clip, reveal_in_file_manager,
+    set_clips_kept, strip_windows_verbatim_prefix, trim_and_register_clip,
 };
 pub use self::selection::{
     ClipsFilterState, DEFAULT_DOWNMIX_BITRATE_KBPS, MIN_TRIM_WINDOW_MS, TrimRangeState,

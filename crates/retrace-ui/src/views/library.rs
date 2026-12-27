@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use chrono::{Local, NaiveDate};
+use gpui_kit::component::Disableable;
 use gpui_kit::component::input::Input;
 use gpui_kit::component::scroll::Scrollbar;
 use gpui_kit::component::select::{SearchableVec, Select, SelectItem, SelectState};
@@ -41,6 +42,8 @@ const CARD_INSET_PX: f32 = layout::CARD_GAP / 2.0;
 const CARD_TEXT_PX: f32 = 66.0;
 /// The bar for selected clips below the list and below the grid.
 const LIST_BAR_PX: f32 = 96.0;
+/// What a second row of keys adds to the bar in the list.
+const LIST_BAR_ROW_PX: f32 = 42.0;
 const GRID_BAR_PX: f32 = 60.0;
 
 /// Choices of the app filter.
@@ -287,7 +290,16 @@ impl Browser {
     }
 
     fn bar_height(&self) -> f32 {
-        if self.grid { GRID_BAR_PX } else { LIST_BAR_PX }
+        // It keeps its size while it slides away.
+        let count = match self.marks.len() {
+            0 => self.marked.get().0,
+            count => count,
+        };
+        match (self.grid, count) {
+            (true, _) => GRID_BAR_PX,
+            (false, 0 | 1) => LIST_BAR_PX,
+            (false, _) => LIST_BAR_PX + LIST_BAR_ROW_PX,
+        }
     }
 }
 
@@ -846,6 +858,15 @@ fn render_marks_bar(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl Into
     )
     .tooltip("Ctrl+C")
     .on_click(cx.listener(|this, _, _, cx| this.copy_clips(this.chosen_clips(), cx)));
+    let join = (count > 1).then(|| {
+        key("join-marked-btn", tr("Join", "Birleştir"))
+            .tooltip(tr(
+                "Makes one clip of them, oldest first",
+                "En eskisinden başlayıp hepsini tek klip yapar",
+            ))
+            .disabled(app.trim_job.is_some())
+            .on_click(cx.listener(|this, _, _, cx| this.join_marked_clips(cx)))
+    });
     let keep = keep.map(|(_, keep)| {
         let label = match (keep, browser.grid) {
             (false, _) => tr("Stop keeping", "Saklama"),
@@ -878,7 +899,14 @@ fn render_marks_bar(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl Into
             .child(summary)
             .child(all)
             .child(clear)
-            .child(actions.ml_auto().child(copy).children(keep).child(delete))
+            .child(
+                actions
+                    .ml_auto()
+                    .child(copy)
+                    .children(join)
+                    .children(keep)
+                    .child(delete),
+            )
     } else {
         bar.flex_col()
             .justify_center()
@@ -893,7 +921,19 @@ fn render_marks_bar(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl Into
                     .child(summary)
                     .child(clear.h(px(30.0))),
             )
-            .child(actions.child(copy).children(keep).child(delete))
+            .map(|bar| match join {
+                None => bar.child(actions.child(copy).children(keep).child(delete)),
+                // Four keys are too wide for one row.
+                Some(join) => {
+                    let row = || div().flex().gap(px(theme::space_sm()));
+                    bar.child(row().child(copy.flex_1()).child(join.flex_1()))
+                        .child(
+                            row()
+                                .children(keep.map(|keep| keep.flex_1()))
+                                .child(delete.flex_1()),
+                        )
+                }
+            })
     };
     bar.with_spring(
         ("marks-bar-slide", usize::from(browser.grid)),

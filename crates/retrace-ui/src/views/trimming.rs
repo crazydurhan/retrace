@@ -12,18 +12,20 @@ use retrace_ui::state::AppTab;
 use retrace_ui::theme;
 
 use crate::app::RetraceApp;
+use crate::trimming::JobKind;
 use crate::views::motion::{self, arrival};
 use crate::views::widgets::{heading, key, note, text_key};
 
 fn trimming_label(app: &RetraceApp, done: u32) -> String {
     let done = percent(done);
-    if app.trims_for_discord() {
-        return tr!(
+    match app.job_kind() {
+        Some(JobKind::Discord) => tr!(
             "Fitting for Discord {done}",
             "Discord'a sığdırılıyor {done}"
-        );
+        ),
+        Some(JobKind::Join) => tr!("Joining {done}", "Birleştiriliyor {done}"),
+        _ => tr!("Trimming {done}", "Kırpılıyor {done}"),
     }
-    tr!("Trimming {done}", "Kırpılıyor {done}")
 }
 
 pub fn progress_bar(id: &'static str, done: u32, label: Option<String>) -> Div {

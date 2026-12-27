@@ -51,6 +51,8 @@ pub(crate) mod pipeline {
         pcm_queue: VecDeque<f32>,
         /// Next expected stereo frame index relative to `rebase_origin_us`.
         cursor_frames: i64,
+        /// First output frame that belongs to this source.
+        start_frame: i64,
         eof: bool,
     }
 
@@ -97,48 +99,7 @@ pub(crate) mod pipeline {
                 ));
             }
 
-            // 1. Open one decoder per selected source audio stream.
-            let mut tracks = Vec::with_capacity(selected_src_streams.len());
-            for &sidx in selected_src_streams {
-                let (codecpar, tb) = unsafe {
-                    if sidx >= (*ictx.as_ptr()).nb_streams as usize {
-                        return Err(RetraceError::InvalidArgument(format!(
-                            "source audio stream index {sidx} out of range"
-                        )));
-                    }
-                    let st = *(*ictx.as_ptr()).streams.add(sidx);
-                    ((*st).codecpar, (*st).time_base)
-                };
-
-                let decoder_codec = unsafe { ffi::avcodec_find_decoder((*codecpar).codec_id) };
-                if decoder_codec.is_null() {
-                    return Err(RetraceError::Media(format!(
-                        "no decoder available for source audio stream {sidx}"
-                    )));
-                }
-                let mut dec_ctx = unsafe { CodecCtxGuard::alloc(decoder_codec)? };
-                let rc =
-                    unsafe { ffi::avcodec_parameters_to_context(dec_ctx.as_mut_ptr(), codecpar) };
-                if rc < 0 {
-                    return Err(av_err(rc, "avcodec_parameters_to_context(audio)"));
-                }
-                let rc = unsafe {
-                    ffi::avcodec_open2(dec_ctx.as_mut_ptr(), decoder_codec, ptr::null_mut())
-                };
-                if rc < 0 {
-                    return Err(av_err(rc, "avcodec_open2(audio decoder)"));
-                }
-
-                tracks.push(TrackDecodeState {
-                    src_stream_index: sidx,
-                    src_time_base: tb,
-                    decoder: dec_ctx,
-                    resampler: StereoF32Resampler::new(),
-                    pcm_queue: VecDeque::new(),
-                    cursor_frames: 0,
-                    eof: false,
-                });
-            }
+            let tracks = Self::open_tracks(ictx, selected_src_streams)?;
 
             // 2. Explicitly select FFmpeg's built-in LGPL native "aac" encoder.
             let enc_codec = unsafe { ffi::avcodec_find_encoder_by_name(c"aac".as_ptr()) };
@@ -217,6 +178,116 @@ pub(crate) mod pipeline {
                 enc_pkt: AvPacketGuard::alloc()?,
                 resample_scratch: Vec::new(),
             })
+        }
+
+        /// Opens one decoder per selected source audio stream.
+        fn open_tracks(
+            ictx: &ffmpeg_next::format::context::Input,
+            selected_src_streams: &[usize],
+        ) -> Result<Vec<TrackDecodeState>, RetraceError> {
+            let mut tracks = Vec::with_capacity(selected_src_streams.len());
+            for &sidx in selected_src_streams {
+                let (codecpar, tb) = unsafe {
+                    if sidx >= (*ictx.as_ptr()).nb_streams as usize {
+                        return Err(RetraceError::InvalidArgument(format!(
+                            "source audio stream index {sidx} out of range"
+                        )));
+                    }
+                    let st = *(*ictx.as_ptr()).streams.add(sidx);
+                    ((*st).codecpar, (*st).time_base)
+                };
+
+                let decoder_codec = unsafe { ffi::avcodec_find_decoder((*codecpar).codec_id) };
+                if decoder_codec.is_null() {
+                    return Err(RetraceError::Media(format!(
+                        "no decoder available for source audio stream {sidx}"
+                    )));
+                }
+                let mut dec_ctx = unsafe { CodecCtxGuard::alloc(decoder_codec)? };
+                let rc =
+                    unsafe { ffi::avcodec_parameters_to_context(dec_ctx.as_mut_ptr(), codecpar) };
+                if rc < 0 {
+                    return Err(av_err(rc, "avcodec_parameters_to_context(audio)"));
+                }
+                let rc = unsafe {
+                    ffi::avcodec_open2(dec_ctx.as_mut_ptr(), decoder_codec, ptr::null_mut())
+                };
+                if rc < 0 {
+                    return Err(av_err(rc, "avcodec_open2(audio decoder)"));
+                }
+
+                tracks.push(TrackDecodeState {
+                    src_stream_index: sidx,
+                    src_time_base: tb,
+                    decoder: dec_ctx,
+                    resampler: StereoF32Resampler::new(),
+                    pcm_queue: VecDeque::new(),
+                    cursor_frames: 0,
+                    start_frame: 0,
+                    eof: false,
+                });
+            }
+            Ok(tracks)
+        }
+
+        /// Goes on with the audio of another clip, or with silence if it has none. The one before
+        /// it has to be ended.
+        pub(crate) fn start_source(
+            &mut self,
+            ictx: &ffmpeg_next::format::context::Input,
+            src_streams: &[usize],
+            rebase_origin_us: i64,
+            end_us: i64,
+        ) -> Result<(), RetraceError> {
+            self.set_rebase_window(rebase_origin_us, end_us);
+            if src_streams.is_empty() {
+                return Ok(());
+            }
+            let ended = std::mem::replace(&mut self.tracks, Self::open_tracks(ictx, src_streams)?);
+            // What did not fill a whole AAC frame comes first, already mixed.
+            let mut queues: Vec<_> = ended
+                .into_iter()
+                .map(|t| (t.cursor_frames, t.pcm_queue))
+                .collect();
+            let cursor = queues.iter().map(|(cursor, _)| *cursor).max().unwrap_or(0);
+            let slices: Vec<&[f32]> = queues
+                .iter_mut()
+                .map(|(_, queue)| &*queue.make_contiguous())
+                .collect();
+            let rest = slices.iter().map(|queue| queue.len()).max().unwrap_or(0);
+            let mut mixed = vec![0.0; rest];
+            mix_stereo_f32_tracks(&slices, &mut mixed);
+            for track in &mut self.tracks {
+                track.start_frame = cursor;
+                track.cursor_frames = cursor;
+                track.pcm_queue.extend(&mixed);
+                mixed.fill(0.0);
+            }
+            Ok(())
+        }
+
+        /// Takes the last samples of a clip out of the decoders and adds silence up to its end.
+        pub(crate) fn end_source(
+            &mut self,
+            octx: &mut ffmpeg_next::format::context::Output,
+        ) -> Result<(), RetraceError> {
+            self.flush_tracks()?;
+            let end = self.max_output_frames.unwrap_or(0);
+            loop {
+                let mut complete = true;
+                for track in &mut self.tracks {
+                    // A second at a time, because a silent clip can be long.
+                    let silence = (end - track.cursor_frames).clamp(0, DOWNMIX_SAMPLE_RATE.into());
+                    let samples = silence as usize * usize::from(DOWNMIX_CHANNELS);
+                    track.pcm_queue.extend(std::iter::repeat_n(0.0, samples));
+                    track.cursor_frames += silence;
+                    complete &= track.cursor_frames >= end;
+                }
+                self.encode_ready_frames(octx, false)?;
+                if complete {
+                    return Ok(());
+                }
+            }
         }
 
         /// Binds the actual post-`write_header` time base for the output audio stream.
@@ -307,9 +378,23 @@ pub(crate) mod pipeline {
             mut self,
             octx: &mut ffmpeg_next::format::context::Output,
         ) -> Result<usize, RetraceError> {
+            self.flush_tracks()?;
+            let mut written_packets = self.encode_ready_frames(octx, true)?;
+
+            // Flush native AAC encoder and write all delayed packets.
+            let flush_rc =
+                unsafe { ffi::avcodec_send_frame(self.encoder.as_mut_ptr(), ptr::null()) };
+            if flush_rc < 0 && flush_rc != ffi::AVERROR_EOF {
+                return Err(av_err(flush_rc, "avcodec_send_frame(aac flush)"));
+            }
+            written_packets += self.drain_encoded_packets(octx)?;
+
+            Ok(written_packets)
+        }
+
+        fn flush_tracks(&mut self) -> Result<(), RetraceError> {
             let rebase_origin_us = self.rebase_origin_us.unwrap_or(0);
             let max_output_frames = self.max_output_frames;
-            let mut written_packets = 0usize;
 
             for track in &mut self.tracks {
                 if !track.eof {
@@ -337,18 +422,7 @@ pub(crate) mod pipeline {
                     track.eof = true;
                 }
             }
-
-            written_packets += self.encode_ready_frames(octx, true)?;
-
-            // Flush native AAC encoder and write all delayed packets.
-            let flush_rc =
-                unsafe { ffi::avcodec_send_frame(self.encoder.as_mut_ptr(), ptr::null()) };
-            if flush_rc < 0 && flush_rc != ffi::AVERROR_EOF {
-                return Err(av_err(flush_rc, "avcodec_send_frame(aac flush)"));
-            }
-            written_packets += self.drain_encoded_packets(octx)?;
-
-            Ok(written_packets)
+            Ok(())
         }
 
         unsafe fn drain_decoded_frames_for_track(
@@ -430,8 +504,8 @@ pub(crate) mod pipeline {
                     ((numer - 500_000) / 1_000_000) as i64
                 };
 
-                if target_frame < 0 {
-                    skip_frames = (-target_frame).min(total_frames);
+                if target_frame < track.start_frame {
+                    skip_frames = (track.start_frame - target_frame).min(total_frames);
                 } else if target_frame > track.cursor_frames + GAP_TOLERANCE_FRAMES {
                     let gap_frames = match max_output_frames {
                         Some(limit) => target_frame.min(limit).saturating_sub(track.cursor_frames),

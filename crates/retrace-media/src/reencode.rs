@@ -98,7 +98,15 @@ impl Drop for Encoder {
     }
 }
 
-/// Decodes the packets of a source video stream and encodes the frames inside a time range.
+/// A part of a video stream, and where it stands in the output.
+pub(crate) struct Source<'a> {
+    pub(crate) ictx: &'a ffmpeg_next::format::context::Input,
+    pub(crate) stream: usize,
+    pub(crate) range_us: (i64, i64),
+    pub(crate) offset_us: i64,
+}
+
+/// Decodes the packets of source video streams and encodes the frames inside a time range of each.
 pub(crate) struct VideoReencoder {
     decoder: CodecCtxGuard,
     encoder: Encoder,
@@ -111,7 +119,10 @@ pub(crate) struct VideoReencoder {
     out_stream: usize,
     start_us: i64,
     end_us: i64,
+    offset_us: i64,
     frame_us: i64,
+    /// The picture still has something from before this source around its edges.
+    clear_edges: bool,
     /// Earliest source time of the next frame, if the output has fewer frames than the source.
     next_due_us: Option<i64>,
     last_pts: Option<i64>,
@@ -125,12 +136,16 @@ impl VideoReencoder {
     /// Opens the first encoder that works on this computer and adds its stream to `octx`. With
     /// `fit`, that is always H.264, which every chat and browser plays.
     pub(crate) fn new(
-        ictx: &ffmpeg_next::format::context::Input,
-        stream: usize,
-        range_us: (i64, i64),
+        source: Source<'_>,
         fit: Option<&FitPlan>,
         octx: &mut ffmpeg_next::format::context::Output,
     ) -> Result<Self, RetraceError> {
+        let Source {
+            ictx,
+            stream,
+            range_us,
+            offset_us,
+        } = source;
         let in_stream = unsafe { *(*ictx.as_ptr()).streams.add(stream) };
         let source_rate = frame_rate(in_stream);
         let (src_time_base, codec_id) =
@@ -222,7 +237,9 @@ impl VideoReencoder {
             out_stream,
             start_us: range_us.0,
             end_us: range_us.1,
-            frame_us: (1_000_000 * i64::from(frame_rate.den) / i64::from(frame_rate.num)).max(1),
+            offset_us,
+            frame_us: frame_us(frame_rate),
+            clear_edges: true,
             next_due_us: slower.map(|_| i64::MIN),
             last_pts: None,
             dts: MonotonicDtsTracker::default(),
@@ -246,15 +263,51 @@ impl VideoReencoder {
         self.reached_us
     }
 
-    /// Decodes one source packet, or drains the decoder and the encoder with `None`.
+    /// Goes on with another video, which may have another size, rate, and codec. The one before it
+    /// has to be ended.
+    pub(crate) fn start_source(&mut self, source: Source<'_>) -> Result<(), RetraceError> {
+        let stream = unsafe { *(*source.ictx.as_ptr()).streams.add(source.stream) };
+        self.decoder = open_decoder(stream)?;
+        self.src_time_base = unsafe { (*stream).time_base };
+        (self.start_us, self.end_us) = source.range_us;
+        self.offset_us = source.offset_us;
+        self.reached_us = self.start_us;
+        self.frame_us = frame_us(frame_rate(stream));
+        self.clear_edges = true;
+        Ok(())
+    }
+
+    /// Decodes one source packet.
     pub(crate) fn push(
         &mut self,
-        packet: Option<&mut AvPacketGuard>,
+        packet: &mut AvPacketGuard,
         octx: &mut ffmpeg_next::format::context::Output,
     ) -> Result<(), RetraceError> {
-        let draining = packet.is_none();
-        let raw = packet.map_or(ptr::null(), |packet| packet.as_mut_ptr().cast_const());
-        let rc = unsafe { ffi::avcodec_send_packet(self.decoder.as_mut_ptr(), raw) };
+        self.decode(packet.as_mut_ptr(), octx)
+    }
+
+    /// Takes the last frames out of the decoder.
+    pub(crate) fn end_source(
+        &mut self,
+        octx: &mut ffmpeg_next::format::context::Output,
+    ) -> Result<(), RetraceError> {
+        self.decode(ptr::null(), octx)
+    }
+
+    /// Takes the last packets out of the encoder.
+    pub(crate) fn finish(
+        &mut self,
+        octx: &mut ffmpeg_next::format::context::Output,
+    ) -> Result<(), RetraceError> {
+        self.send(ptr::null(), octx)
+    }
+
+    fn decode(
+        &mut self,
+        packet: *const ffi::AVPacket,
+        octx: &mut ffmpeg_next::format::context::Output,
+    ) -> Result<(), RetraceError> {
+        let rc = unsafe { ffi::avcodec_send_packet(self.decoder.as_mut_ptr(), packet) };
         // All frames are taken out after each packet, so the decoder is never full here.
         if rc < 0 {
             return Err(av_err(rc, "avcodec_send_packet(trim)"));
@@ -273,9 +326,6 @@ impl VideoReencoder {
             if let Some(pts) = self.pts_in_range() {
                 self.encode(pts, octx)?;
             }
-        }
-        if draining {
-            self.send(ptr::null(), octx)?;
         }
         Ok(())
     }
@@ -307,7 +357,7 @@ impl VideoReencoder {
             }
             self.next_due_us = Some(due.saturating_add(self.frame_us).max(pts_us));
         }
-        let pts = rescale_from_us((pts_us - self.start_us).max(0), TIME_BASE);
+        let pts = rescale_from_us((pts_us - self.start_us).max(0) + self.offset_us, TIME_BASE);
         let pts = self.last_pts.map_or(pts, |last| pts.max(last + 1));
         self.last_pts = Some(pts);
         Some(pts)
@@ -325,9 +375,15 @@ impl VideoReencoder {
             if rc < 0 {
                 return Err(av_err(rc, "av_frame_make_writable"));
             }
-            self.scaler.convert_frame(self.decoded.as_ptr(), frame)?;
-            (*frame).pts = pts;
             (*frame).color_range = (*self.encoder.as_ptr()).color_range;
+            let mut inner = AvFrameGuard::alloc()?;
+            let whole = centered(self.decoded.as_ptr(), frame, inner.as_mut_ptr());
+            if std::mem::take(&mut self.clear_edges) && !whole {
+                blacken(frame);
+            }
+            self.scaler
+                .convert_frame(self.decoded.as_ptr(), inner.as_mut_ptr())?;
+            (*frame).pts = pts;
             (*frame).colorspace = (*self.encoder.as_ptr()).colorspace;
             (*frame).color_primaries = (*self.encoder.as_ptr()).color_primaries;
             (*frame).color_trc = (*self.encoder.as_ptr()).color_trc;
@@ -384,6 +440,79 @@ struct Picture {
     size: (i32, i32),
     frame_rate: ffi::AVRational,
     bit_rate: i64,
+}
+
+fn frame_us(rate: ffi::AVRational) -> i64 {
+    (1_000_000 * i64::from(rate.den) / i64::from(rate.num)).max(1)
+}
+
+/// Makes `inner` the largest part in the middle of `frame` that has the shape of `picture`, without
+/// buffers of its own. Returns whether that is all of it.
+///
+/// # Safety
+/// All must be valid frames, `frame` an NV12 or YUV420P one that outlives the use of `inner`.
+unsafe fn centered(
+    picture: *const ffi::AVFrame,
+    frame: *const ffi::AVFrame,
+    inner: *mut ffi::AVFrame,
+) -> bool {
+    unsafe {
+        let size = ((*frame).width, (*frame).height);
+        let (width, height) = fitted_size(((*picture).width, (*picture).height), size);
+        // Chroma has half the resolution, so everything has to be even.
+        let (x, y) = (((size.0 - width) / 2) & !1, ((size.1 - height) / 2) & !1);
+        (*inner).format = (*frame).format;
+        ((*inner).width, (*inner).height) = (width, height);
+        (*inner).linesize = (*frame).linesize;
+        let nv12 = (*frame).format == ffi::AVPixelFormat::AV_PIX_FMT_NV12 as i32;
+        for plane in 0..if nv12 { 2 } else { 3 } {
+            let (x, y) = match plane {
+                0 => (x, y),
+                _ if nv12 => (x, y / 2),
+                _ => (x / 2, y / 2),
+            };
+            let start = y as isize * (*frame).linesize[plane] as isize + x as isize;
+            (*inner).data[plane] = (*frame).data[plane].offset(start);
+        }
+        (width, height) == size
+    }
+}
+
+/// The largest even size with the shape of `picture` inside `frame`. A difference of a few pixels
+/// is no reason for black edges.
+fn fitted_size(picture: (i32, i32), frame: (i32, i32)) -> (i32, i32) {
+    let (picture_w, picture_h) = (i64::from(picture.0.max(1)), i64::from(picture.1.max(1)));
+    let (frame_w, frame_h) = (i64::from(frame.0), i64::from(frame.1));
+    let width = (frame_h * picture_w / picture_h).min(frame_w);
+    let height = (frame_w * picture_h / picture_w).min(frame_h);
+    if frame_w - width <= 8 && frame_h - height <= 8 {
+        return frame;
+    }
+    (((width as i32) & !1).max(2), ((height as i32) & !1).max(2))
+}
+
+/// # Safety
+/// `frame` must be a valid, writable NV12 or YUV420P frame.
+unsafe fn blacken(frame: *mut ffi::AVFrame) {
+    unsafe {
+        let full_range = (*frame).color_range == ffi::AVColorRange::AVCOL_RANGE_JPEG;
+        let black = if full_range { 0 } else { 16 };
+        for plane in 0..3 {
+            let data = (*frame).data[plane];
+            if data.is_null() {
+                break;
+            }
+            let (value, rows) = match plane {
+                0 => (black, (*frame).height),
+                _ => (128, (*frame).height / 2),
+            };
+            ptr::write_bytes(
+                data,
+                value,
+                (*frame).linesize[plane] as usize * rows as usize,
+            );
+        }
+    }
 }
 
 fn per_sec(rate: ffi::AVRational) -> f64 {
@@ -491,5 +620,18 @@ fn open_encoder(
             return Err(av_err(rc, "avcodec_open2"));
         }
         Ok(encoder)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pictures_of_another_shape_keep_it() {
+        assert_eq!(fitted_size((1280, 720), (1920, 1080)), (1920, 1080));
+        assert_eq!(fitted_size((3440, 1440), (1920, 1080)), (1920, 802));
+        assert_eq!(fitted_size((1024, 768), (1920, 1080)), (1440, 1080));
+        assert_eq!(fitted_size((1366, 768), (1920, 1080)), (1920, 1080));
     }
 }

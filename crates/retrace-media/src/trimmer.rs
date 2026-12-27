@@ -89,7 +89,7 @@ impl TrimProgress {
     }
 
     #[cfg(feature = "ffmpeg")]
-    fn reach(&self, position_us: i64, start_us: i64, end_us: i64) {
+    pub(crate) fn reach(&self, position_us: i64, start_us: i64, end_us: i64) {
         let part = (position_us - start_us) as f64 / (end_us - start_us).max(1) as f64;
         let done = (part.clamp(0.0, 1.0) * 1_000.0) as u32;
         self.done.fetch_max(done, Ordering::Relaxed);
@@ -407,7 +407,7 @@ fn write_trim(
         probe_duration_us, read_stream_title, rescale_from_us, rescale_to_us, set_stream_title,
         write_header_for_container, write_shareable_mp4_header,
     };
-    use crate::reencode::VideoReencoder;
+    use crate::reencode::{Source, VideoReencoder};
     use crate::{MonotonicDtsTracker, TempFileGuard};
 
     init_ffmpeg()?;
@@ -524,9 +524,12 @@ fn write_trim(
         let mut reencoder = None;
         let out_video_idx = if exact {
             reencoder = Some(VideoReencoder::new(
-                &ictx,
-                video_stream_idx,
-                (start_us.0, end_us.0),
+                Source {
+                    ictx: &ictx,
+                    stream: video_stream_idx,
+                    range_us: (start_us.0, end_us.0),
+                    offset_us: 0,
+                },
                 fit,
                 &mut octx,
             )?);
@@ -741,7 +744,7 @@ fn write_trim(
                 }
 
                 if let Some(reencoder) = &mut reencoder {
-                    reencoder.push(Some(&mut read_pkt), &mut octx)?;
+                    reencoder.push(&mut read_pkt, &mut octx)?;
                     continue;
                 }
 
@@ -823,7 +826,8 @@ fn write_trim(
         }
 
         if let Some(reencoder) = &mut reencoder {
-            reencoder.push(None, &mut octx)?;
+            reencoder.end_source(&mut octx)?;
+            reencoder.finish(&mut octx)?;
             video_packet_count = reencoder.frames();
             max_video_end_us = reencoder.reached_us();
         }
