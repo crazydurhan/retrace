@@ -142,12 +142,12 @@ jobs:
           RUSTFLAGS: "-C link-arg=/STACK:16777216"
           RUST_MIN_STACK: "16777216"
         run: |
-          $old = Join-Path $env:RUNNER_TEMP "Retrace-Setup-0.2.0-x64.exe"
-          Invoke-WebRequest "https://github.com/crazydurhan/retrace/releases/download/v0.2.0/Retrace-Setup-0.2.0-x64.exe" -OutFile $old
-          if ((Get-FileHash $old).Hash -ne "c9250c0d9679cd70686ee81cab002ceb09535fd83c82b1df3dd58aa19a96811b") {
-            throw "This is not the installer of 0.2.0"
+          $old = Join-Path $env:RUNNER_TEMP "Retrace-Setup-0.3.0-x64.exe"
+          Invoke-WebRequest "https://github.com/crazydurhan/retrace/releases/download/v0.3.0/Retrace-Setup-0.3.0-x64.exe" -OutFile $old
+          if ((Get-FileHash $old).Hash -ne "8466663e454cb02db5704599db5f2eafbf7a9f6e81b16399ffcaa17b5152d8dd") {
+            throw "This is not the installer of 0.3.0"
           }
-          ./installer/smoke-test.ps1 -Setup installer/Output/Retrace-Setup-0.3.0-x64.exe -OldSetup $old -Pictures setup-pictures
+          ./installer/smoke-test.ps1 -Setup installer/Output/Retrace-Setup-0.4.0-x64.exe -OldSetup $old -Pictures setup-pictures
 
       - name: Upload pictures of the setup window
         if: always()
@@ -160,6 +160,6 @@ jobs:
       - name: Upload Windows setup installer artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Retrace-Setup-0.3.0-x64
-          path: installer/Output/Retrace-Setup-0.3.0-x64.exe
+          name: Retrace-Setup-0.4.0-x64
+          path: installer/Output/Retrace-Setup-0.4.0-x64.exe
           if-no-files-found: error
