@@ -10,6 +10,7 @@
 use retrace_core::{CaptureTarget, ClockUs, MonitorInfo};
 
 pub mod cursor;
+pub mod geometry;
 pub mod hdr_tonemap;
 pub mod optimus;
 pub mod pacer;
@@ -24,6 +25,7 @@ pub mod processor;
 #[cfg(windows)]
 pub mod wgc;
 
+pub use geometry::{PictureArea, fit, output_size};
 pub use hdr_tonemap::{
     HDR_TO_SDR_HLSL, SCRGB_REFERENCE_WHITE_NITS, compute_sdr_white_scale,
     sdr_white_level_nits_from_raw, tonemap_scrgb_pixel,

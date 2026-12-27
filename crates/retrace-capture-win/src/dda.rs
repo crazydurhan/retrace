@@ -27,6 +27,7 @@ use windows::core::{Error as WinError, Interface};
 
 use crate::CaptureSessionConfig;
 use crate::cursor::CursorOverlay;
+use crate::geometry::output_size;
 use crate::hdr_tonemap::{HdrToneMapper, SCRGB_REFERENCE_WHITE_NITS};
 use crate::monitor::{
     map_d3d_err, qpc_now_us, query_monitor_is_hdr_fresh, query_output_is_hdr,
@@ -154,7 +155,7 @@ impl DxgiDda1Capture {
         config: CaptureSessionConfig,
         encode_target: Option<EncodeDeviceTarget>,
     ) -> Result<Self, RetraceError> {
-        let mut instance = Self::build_session(config, encode_target, None)?;
+        let mut instance = Self::build_session(config, encode_target, None, None)?;
         tracing::info!(
             monitor_id = %instance.monitor.id,
             monitor_name = %instance.monitor.name,
@@ -173,6 +174,7 @@ impl DxgiDda1Capture {
         config: CaptureSessionConfig,
         encode_target: Option<EncodeDeviceTarget>,
         hdr_hint: Option<bool>,
+        current_size: Option<(u32, u32)>,
     ) -> Result<Self, RetraceError> {
         let mut resolved = resolve_dxgi_output(&config.target)?;
         let capture_luid = resolved.info.adapter_luid;
@@ -207,13 +209,13 @@ impl DxgiDda1Capture {
 
         let duplication = create_output_duplication(&resolved.output, &device)?;
 
-        let out_width = even_dimension(config.output_width.unwrap_or(resolved.info.width));
-        let out_height = even_dimension(config.output_height.unwrap_or(resolved.info.height));
+        let native = (resolved.info.width, resolved.info.height);
+        let (out_width, out_height) = output_size(&config, native, current_size);
         let processor = D3d11VideoProcessor::new(
             device.clone(),
             context.clone(),
-            resolved.info.width,
-            resolved.info.height,
+            native.0,
+            native.1,
             out_width,
             out_height,
         )?;
@@ -258,6 +260,11 @@ impl DxgiDda1Capture {
     /// Returns metadata for the currently duplicated monitor.
     pub fn monitor(&self) -> &MonitorInfo {
         &self.monitor
+    }
+
+    /// Returns the size `(width, height)` of the recorded frames.
+    pub fn output_dimensions(&self) -> (u32, u32) {
+        self.processor.output_dimensions()
     }
 
     /// Returns the active Optimus transfer mode (`SameAdapterZeroCopy` or `CrossAdapterSharedTexture`).
@@ -406,9 +413,13 @@ impl CaptureBackend for DxgiDda1Capture {
         // so Windows does not reject the new session with DXGI_ERROR_NOT_CURRENTLY_AVAILABLE.
         self.duplication = None;
 
-        let rebuilt =
-            Self::build_session(self.config.clone(), self.encode_target.clone(), hdr_hint)
-                .map_err(retrace_to_capture_error)?;
+        let rebuilt = Self::build_session(
+            self.config.clone(),
+            self.encode_target.clone(),
+            hdr_hint,
+            Some(self.output_dimensions()),
+        )
+        .map_err(retrace_to_capture_error)?;
         *self = rebuilt;
         Ok(())
     }
@@ -521,10 +532,4 @@ fn retrace_to_capture_error(err: RetraceError) -> CaptureError {
         RetraceError::DeviceLost => CaptureError::DeviceRemoved,
         other => CaptureError::Transient(other.to_string()),
     }
-}
-
-#[inline]
-const fn even_dimension(dim: u32) -> u32 {
-    let even = dim & !1;
-    if even < 2 { 2 } else { even }
 }

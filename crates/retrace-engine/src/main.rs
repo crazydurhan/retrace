@@ -761,6 +761,13 @@ mod win_main {
             }
         }
 
+        fn output_dimensions(&self) -> (u32, u32) {
+            match &self.inner {
+                WinCaptureInner::Dda(c) => c.output_dimensions(),
+                WinCaptureInner::Wgc(c) => c.output_dimensions(),
+            }
+        }
+
         fn repeat_last_frame(&self, pts_us: ClockUs) -> Option<VideoFrame> {
             match &self.inner {
                 WinCaptureInner::Dda(c) => c.repeat_last_frame(pts_us),
@@ -940,8 +947,7 @@ mod win_main {
 
         let mut capture = WinCaptureBackend::open(session_cfg, encode_target)?;
         let active_mon = capture.monitor().clone();
-        let out_width = (cfg.video.output_width.unwrap_or(active_mon.width) & !1).max(2);
-        let out_height = (cfg.video.output_height.unwrap_or(active_mon.height) & !1).max(2);
+        let (out_width, out_height) = capture.output_dimensions();
 
         let mut provider = WindowsEncoderProvider::with_probed_capabilities(encode_device)?;
         let init_params = EncoderInitParams {
@@ -1160,7 +1166,7 @@ mod win_main {
                 continue;
             };
 
-            // If display mode changed output dimensions mid-session, rebuild encoder cleanly.
+            // The screen became larger than the recording, so the encoder has to start over.
             if frame.width != out_width || frame.height != out_height {
                 if let Some(mut audio) = audio_pipeline.take() {
                     let _ = audio.stop();

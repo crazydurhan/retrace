@@ -33,6 +33,7 @@ use windows::core::{Error as WinError, Interface, factory};
 
 use crate::CaptureSessionConfig;
 use crate::dda::{EncodeDeviceTarget, create_capture_d3d11_device};
+use crate::geometry::output_size;
 use crate::hdr_tonemap::{HdrToneMapper, SCRGB_REFERENCE_WHITE_NITS};
 use crate::monitor::{
     map_d3d_err, qpc_now_us, query_monitor_is_hdr_fresh, query_monitor_is_hdr_with_factory,
@@ -94,7 +95,7 @@ impl WgcMonitorCapture {
         encode_target: Option<EncodeDeviceTarget>,
     ) -> Result<Self, RetraceError> {
         ensure_winrt_initialized()?;
-        let instance = Self::build_session(config, encode_target, None)?;
+        let instance = Self::build_session(config, encode_target, None, None)?;
         tracing::info!(
             monitor_id = %instance.monitor.id,
             monitor_name = %instance.monitor.name,
@@ -111,6 +112,7 @@ impl WgcMonitorCapture {
         config: CaptureSessionConfig,
         encode_target: Option<EncodeDeviceTarget>,
         hdr_hint: Option<bool>,
+        current_size: Option<(u32, u32)>,
     ) -> Result<Self, RetraceError> {
         let mut resolved = resolve_dxgi_output(&config.target)?;
         let capture_luid = resolved.info.adapter_luid;
@@ -192,8 +194,7 @@ impl WgcMonitorCapture {
 
         let in_width = (item_size.Width.max(2)) as u32;
         let in_height = (item_size.Height.max(2)) as u32;
-        let out_width = even_dimension(config.output_width.unwrap_or(in_width));
-        let out_height = even_dimension(config.output_height.unwrap_or(in_height));
+        let (out_width, out_height) = output_size(&config, (in_width, in_height), current_size);
 
         let processor = D3d11VideoProcessor::new(
             device.clone(),
@@ -242,6 +243,11 @@ impl WgcMonitorCapture {
     /// Returns metadata for the currently captured monitor.
     pub fn monitor(&self) -> &MonitorInfo {
         &self.monitor
+    }
+
+    /// Returns the size `(width, height)` of the recorded frames.
+    pub fn output_dimensions(&self) -> (u32, u32) {
+        self.processor.output_dimensions()
     }
 
     /// Re-emits the most recently captured GPU NV12 texture stamped with `pts_us` for static
@@ -400,9 +406,13 @@ impl CaptureBackend for WgcMonitorCapture {
         let _ = self.session.Close();
         let _ = self.frame_pool.Close();
 
-        let rebuilt =
-            Self::build_session(self.config.clone(), self.encode_target.clone(), hdr_hint)
-                .map_err(retrace_to_capture_error)?;
+        let rebuilt = Self::build_session(
+            self.config.clone(),
+            self.encode_target.clone(),
+            hdr_hint,
+            Some(self.output_dimensions()),
+        )
+        .map_err(retrace_to_capture_error)?;
         *self = rebuilt;
         Ok(())
     }
@@ -489,10 +499,4 @@ fn retrace_to_capture_error(err: RetraceError) -> CaptureError {
         RetraceError::DeviceLost => CaptureError::DeviceRemoved,
         other => CaptureError::Transient(other.to_string()),
     }
-}
-
-#[inline]
-const fn even_dimension(dim: u32) -> u32 {
-    let even = dim & !1;
-    if even < 2 { 2 } else { even }
 }

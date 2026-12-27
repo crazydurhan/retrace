@@ -5,7 +5,8 @@ use retrace_core::RetraceError;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV,
-    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_VIDEO_COLOR, D3D11_VIDEO_COLOR_0,
+    D3D11_VIDEO_COLOR_RGBA, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
     D3D11_VIDEO_PROCESSOR_COLOR_SPACE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
     D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0,
     D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0,
@@ -20,6 +21,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 use windows::core::Interface;
 
+use crate::geometry::fit;
 use crate::monitor::map_d3d_err;
 
 /// Number of output NV12 textures kept in a small ring so callers can hand a surface to an
@@ -32,7 +34,8 @@ struct OutputSlot {
 }
 
 /// Converts 8-bit RGB (`BGRA8` / `RGBA8`) D3D11 textures to `NV12` (BT.709 studio range)
-/// with optional GPU scaling entirely on the graphics adapter.
+/// with optional GPU scaling entirely on the graphics adapter. A picture of another shape than the
+/// output is centered on black.
 pub struct D3d11VideoProcessor {
     device: ID3D11Device,
     video_device: ID3D11VideoDevice,
@@ -170,7 +173,17 @@ impl D3d11VideoProcessor {
             right: self.input_width as i32,
             bottom: self.input_height as i32,
         };
+        let picture = fit(
+            (self.input_width, self.input_height),
+            (self.output_width, self.output_height),
+        );
         let dst_rect = RECT {
+            left: picture.left as i32,
+            top: picture.top as i32,
+            right: (picture.left + picture.width) as i32,
+            bottom: (picture.top + picture.height) as i32,
+        };
+        let target_rect = RECT {
             left: 0,
             top: 0,
             right: self.output_width as i32,
@@ -207,7 +220,7 @@ impl D3d11VideoProcessor {
             self.video_context.VideoProcessorSetOutputTargetRect(
                 &self.processor,
                 true,
-                Some(&dst_rect),
+                Some(&target_rect),
             );
             let res =
                 self.video_context
@@ -322,6 +335,18 @@ fn create_processor(
     unsafe {
         // Disable driver auto-enhancement filters to preserve pixel accuracy and minimize latency.
         video_context.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
+
+        let black = D3D11_VIDEO_COLOR {
+            Anonymous: D3D11_VIDEO_COLOR_0 {
+                RGBA: D3D11_VIDEO_COLOR_RGBA {
+                    R: 0.0,
+                    G: 0.0,
+                    B: 0.0,
+                    A: 1.0,
+                },
+            },
+        };
+        video_context.VideoProcessorSetOutputBackgroundColor(&processor, false, &black);
 
         if let Some(vc1) = video_context1 {
             vc1.VideoProcessorSetStreamColorSpace1(
