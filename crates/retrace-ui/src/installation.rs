@@ -10,7 +10,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use retrace_config::{ConfigStore, RetraceConfig};
+use retrace_config::{
+    AudioConfig, AudioSourceConfig, ConfigError, ConfigStore, RetraceConfig, validate_config,
+};
 use retrace_core::{Language, tr};
 
 use crate::updates::is_newer;
@@ -112,7 +114,12 @@ impl Report {
     }
 }
 
-fn installer_args(folder: Option<&Path>, language: Language, report: &Path) -> Vec<OsString> {
+fn installer_args(
+    folder: Option<&Path>,
+    answers: Option<&Answers>,
+    language: Language,
+    report: &Path,
+) -> Vec<OsString> {
     let language = match language {
         Language::English => "/LANG=english",
         Language::Turkish => "/LANG=turkish",
@@ -135,14 +142,16 @@ fn installer_args(folder: Option<&Path>, language: Language, report: &Path) -> V
     };
     args.push(with_path("/REPORT=", report));
     args.extend(folder.map(|folder| with_path("/DIR=", folder)));
+    args.extend(answers.map(|answers| with_path("/TASKS=", Path::new(&answers.tasks()))));
     args
 }
 
-/// Installs Retrace and returns the folder it is in, or a message for the user. Blocks until the
+/// Installs Retrace, with `answers` the first time, and returns the folder it is in, or a message for the user. Blocks until the
 /// installer has finished, and meanwhile calls `on_percent`.
 pub fn install(
     installer: &Path,
     folder: Option<&Path>,
+    answers: Option<&Answers>,
     language: Language,
     on_percent: impl Fn(u32),
 ) -> Result<PathBuf, String> {
@@ -152,7 +161,7 @@ pub fn install(
         std::thread::current().id()
     ));
     let _ = std::fs::remove_file(&report);
-    let result = run(installer, folder, language, &report, on_percent);
+    let result = run(installer, folder, answers, language, &report, on_percent);
     let _ = std::fs::remove_file(&report);
     result
 }
@@ -160,6 +169,7 @@ pub fn install(
 fn run(
     installer: &Path,
     folder: Option<&Path>,
+    answers: Option<&Answers>,
     language: Language,
     report: &Path,
     on_percent: impl Fn(u32),
@@ -172,7 +182,7 @@ fn run(
         )
     };
     let mut process = Command::new(installer)
-        .args(installer_args(folder, language, report))
+        .args(installer_args(folder, answers, language, report))
         .spawn()
         .map_err(could_not_start)?;
     let mut percent = 0;
@@ -203,21 +213,121 @@ fn run(
     }
 }
 
-/// Writes the language picked during the installation to the settings at `path`.
-pub fn remember_language(path: &Path, code: &str) {
-    let settings = if path.exists() {
-        ConfigStore::read(path)
-    } else {
-        Some(RetraceConfig::default())
-    };
-    // Settings that cannot be read are left to the app, which keeps a copy of them.
-    let Some(mut settings) = settings else {
-        return;
-    };
-    settings.general.language = code.to_string();
-    if let Err(err) = ConfigStore::save_atomic(path, &settings) {
-        tracing::warn!(error = %err, "could not save the language");
+/// What the user wants, asked before the first installation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Answers {
+    pub settings: RetraceConfig,
+    /// Windows keeps this one, not the settings file.
+    pub start_with_windows: bool,
+    pub desktop_icon: bool,
+}
+
+impl Answers {
+    /// The recommended answers, or those from the settings of an earlier installation.
+    pub fn suggested(earlier: Option<RetraceConfig>) -> Self {
+        let is_new = earlier.is_none();
+        let mut answers = Self {
+            settings: earlier.unwrap_or_default(),
+            start_with_windows: true,
+            desktop_icon: false,
+        };
+        if is_new {
+            // A voice is recorded only if someone asks for it.
+            answers.set_records_microphone(false);
+        }
+        answers
     }
+
+    pub fn records_microphone(&self) -> bool {
+        let mut sources = self.settings.audio.sources.iter();
+        sources
+            .any(|source| matches!(source, AudioSourceConfig::Microphone { .. }) && !source.muted())
+    }
+
+    pub fn set_records_microphone(&mut self, on: bool) {
+        let sources = &mut self.settings.audio.sources;
+        let mut found = false;
+        for source in sources.iter_mut() {
+            if let AudioSourceConfig::Microphone { muted, .. } = source {
+                *muted = !on;
+                found = true;
+            }
+        }
+        if on && !found {
+            let usual = AudioConfig::default().sources.into_iter();
+            sources.extend(
+                usual.filter(|source| matches!(source, AudioSourceConfig::Microphone { .. })),
+            );
+        }
+    }
+
+    /// Uses `chord` for saving clips. Returns whether that works together with the other settings.
+    pub fn use_shortcut(&mut self, chord: String) -> bool {
+        let before = std::mem::replace(&mut self.settings.hotkeys.save_replay, chord);
+        let fits = validate_config(&self.settings).is_ok();
+        if !fits {
+            self.settings.hotkeys.save_replay = before;
+        }
+        fits
+    }
+
+    /// Memory that the recording takes, in MB and rounded.
+    pub fn memory_mb(&self) -> u32 {
+        const STEP: u32 = 25;
+        let kbps = self.settings.encoder.bitrate_kbps + self.settings.audio.bitrate_kbps;
+        let mb = u64::from(kbps) * u64::from(self.settings.replay.duration_secs) / 8_000;
+        let steps = (mb as f32 / STEP as f32).round() as u32;
+        steps.max(1) * STEP
+    }
+
+    /// Writes the settings to `path`. The engine reads them when the installation ends.
+    pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
+        if path.exists() && ConfigStore::read(path).is_none() {
+            let _ = std::fs::rename(path, ConfigStore::backup_path_for(path));
+        }
+        ConfigStore::save_atomic(path, &self.settings)
+    }
+
+    fn tasks(&self) -> OsString {
+        let tasks = [
+            (self.start_with_windows, "autostart"),
+            (self.desktop_icon, "desktopicon"),
+        ];
+        let wanted = tasks
+            .into_iter()
+            .filter_map(|(on, task)| on.then_some(task));
+        wanted.collect::<Vec<_>>().join(",").into()
+    }
+}
+
+/// Free space on the drive of `folder`, which need not exist yet.
+pub fn free_bytes(folder: &Path) -> Option<u64> {
+    let folder = folder.ancestors().find(|folder| folder.is_dir())?;
+    free_bytes_at(folder)
+}
+
+#[cfg(windows)]
+fn free_bytes_at(folder: &Path) -> Option<u64> {
+    use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    use windows::core::HSTRING;
+
+    let mut free = 0;
+    // SAFETY: the pointer is to a value that outlives the call.
+    unsafe {
+        GetDiskFreeSpaceExW(
+            &HSTRING::from(folder.as_os_str()),
+            Some(&raw mut free),
+            None,
+            None,
+        )
+    }
+    .ok()?;
+    Some(free)
+}
+
+#[cfg(not(windows))]
+fn free_bytes_at(_folder: &Path) -> Option<u64> {
+    None
 }
 
 #[cfg(test)]
@@ -293,6 +403,7 @@ mod tests {
         let args = |folder: Option<&str>| {
             installer_args(
                 folder.map(Path::new),
+                None,
                 Language::Turkish,
                 Path::new("report.txt"),
             )
@@ -307,22 +418,97 @@ mod tests {
     }
 
     #[test]
-    fn the_chosen_language_reaches_the_app() {
+    fn recommended_answers_do_not_record_the_microphone() {
+        let mut answers = Answers::suggested(None);
+        assert!(answers.start_with_windows);
+        assert!(!answers.desktop_icon);
+        assert!(!answers.records_microphone());
+        assert!(!answers.settings.general.setup_done);
+        // The sound of the game stays on either way.
+        let muted = |answers: &Answers| {
+            let sources = answers.settings.audio.sources.iter();
+            sources.map(|source| source.muted()).collect::<Vec<_>>()
+        };
+        assert_eq!(muted(&answers), [false, true]);
+        answers.set_records_microphone(true);
+        assert!(answers.records_microphone());
+        assert_eq!(muted(&answers), [false, false]);
+    }
+
+    #[test]
+    fn earlier_settings_are_the_suggestion() {
+        let mut earlier = RetraceConfig::default();
+        earlier.replay.duration_secs = 120;
+        assert_eq!(Answers::suggested(Some(earlier.clone())).settings, earlier);
+    }
+
+    #[test]
+    fn a_microphone_that_was_removed_comes_back() {
+        let mut earlier = RetraceConfig::default();
+        earlier.audio.sources.truncate(1);
+        let mut answers = Answers::suggested(Some(earlier));
+        assert!(!answers.records_microphone());
+        answers.set_records_microphone(true);
+        assert!(answers.records_microphone());
+    }
+
+    #[test]
+    fn a_shortcut_has_to_fit_the_other_settings() {
+        let mut answers = Answers::suggested(None);
+        assert!(answers.use_shortcut("Alt+F10".to_string()));
+        assert!(!answers.use_shortcut("nonsense".to_string()));
+        assert_eq!(answers.settings.hotkeys.save_replay, "Alt+F10");
+    }
+
+    #[test]
+    fn a_longer_replay_takes_more_memory() {
+        let mut answers = Answers::suggested(None);
+        let mut memory = |secs| {
+            answers.settings.replay.duration_secs = secs;
+            answers.memory_mb()
+        };
+        assert_eq!([30, 60, 120, 300].map(&mut memory), [75, 150, 300, 750]);
+    }
+
+    #[test]
+    fn answers_reach_the_app() {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("config.toml");
-        remember_language(&path, "tr");
-        assert_eq!(ConfigStore::read(&path).unwrap().general.language, "tr");
+        let mut answers = Answers::suggested(None);
+        answers.settings.general.language = "tr".to_string();
+        answers.save(&path).unwrap();
+        assert_eq!(ConfigStore::read(&path), Some(answers.settings.clone()));
 
-        // Settings of an earlier installation stay.
-        std::fs::write(&path, "[video]\nfps = 48").unwrap();
-        remember_language(&path, "en");
-        let settings = ConfigStore::read(&path).unwrap();
-        assert_eq!(settings.general.language, "en");
-        assert_eq!(settings.video.fps, 48);
-
+        // A file that cannot be read is kept next to the new one.
         std::fs::write(&path, "nonsense").unwrap();
-        remember_language(&path, "tr");
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "nonsense");
+        answers.save(&path).unwrap();
+        assert_eq!(ConfigStore::read(&path), Some(answers.settings));
+        let backup = std::fs::read_to_string(ConfigStore::backup_path_for(&path));
+        assert_eq!(backup.unwrap(), "nonsense");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn free_space_is_known_for_a_folder_that_does_not_exist_yet() {
+        let folder = tempfile::tempdir().unwrap();
+        assert!(free_bytes(&folder.path().join("new/clips")).unwrap() > 0);
+    }
+
+    #[test]
+    fn the_installer_learns_what_belongs_to_windows() {
+        let tasks = |start_with_windows, desktop_icon| {
+            let answers = Answers {
+                start_with_windows,
+                desktop_icon,
+                ..Answers::suggested(None)
+            };
+            let args = installer_args(None, Some(&answers), Language::English, Path::new("r"));
+            args.last().unwrap().clone()
+        };
+        // Without this argument the installer would take its own suggestion.
+        assert_eq!(tasks(false, false), "/TASKS=");
+        assert_eq!(tasks(true, false), "/TASKS=autostart");
+        assert_eq!(tasks(true, true), "/TASKS=autostart,desktopicon");
     }
 
     /// Runs `script` in place of the installer.
@@ -336,7 +522,7 @@ mod tests {
         std::fs::write(&installer, format!("#!/bin/sh\n{find_report}\n{script}\n")).unwrap();
         std::fs::set_permissions(&installer, std::fs::Permissions::from_mode(0o755)).unwrap();
         let seen = std::cell::RefCell::new(Vec::new());
-        let result = install(&installer, None, Language::English, |percent| {
+        let result = install(&installer, None, None, Language::English, |percent| {
             seen.borrow_mut().push(percent);
         });
         (result, seen.into_inner())
@@ -360,6 +546,6 @@ mod tests {
         // The installer may end without a word, or before it was done.
         assert!(install_with("exit 4").0.unwrap_err().contains('4'));
         assert!(install_with("echo done /apps >> $r; exit 1").0.is_err());
-        assert!(install(Path::new("/missing"), None, Language::English, |_| ()).is_err());
+        assert!(install(Path::new("/missing"), None, None, Language::English, |_| ()).is_err());
     }
 }

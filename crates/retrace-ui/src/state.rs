@@ -18,7 +18,7 @@ use crate::updates::UpdateCheck;
 pub const MAX_RECENT_CLIPS: usize = 32;
 
 /// Preset replay lengths marked along the dashboard memory strip.
-const QUICK_DURATIONS: [u32; 4] = [30, 60, 120, 300];
+pub const QUICK_DURATIONS: [u32; 4] = [30, 60, 120, 300];
 
 /// Top-level navigation tabs in the Retrace desktop window.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]

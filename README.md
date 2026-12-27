@@ -40,7 +40,7 @@ The yellow strip is the recording held in memory, with the present at the right 
 
 **Everyday use**
 
-- Opens with a short setup the first time: your shortcut, the folder for clips, and a test clip.
+- The installer asks how you want to record, or installs with the recommended settings. Then you save a test clip.
 - Saves settings as you change them, and you can undo each change.
 - Says what to do when a file is missing, the drive is full, or the engine is off.
 - Speaks English and Turkish, in the window, the tray, and the notifications.

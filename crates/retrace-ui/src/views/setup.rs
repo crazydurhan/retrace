@@ -1,8 +1,8 @@
-//! The first steps in a new installation: the shortcut, the folder, and a clip to try both.
+//! The first step in a new installation: a clip to try it out. The installer has asked the rest.
 
 use gpui_kit::component::{Icon, IconName, Sizable};
 use gpui_kit::{Context, FontWeight, IntoElement, ParentElement, Styled, div, px};
-use retrace_core::{Language, ReplayState, language, tr};
+use retrace_core::{ReplayState, tr};
 use retrace_ui::layout;
 use retrace_ui::settings::HotkeyCaptureSlot;
 use retrace_ui::state::ConnectionStatus;
@@ -14,8 +14,8 @@ use crate::views::dashboard::render_strip;
 use crate::views::motion::thumbnail;
 use crate::views::notices::{NoticeKind, notice, problem_notices};
 use crate::views::scroll::scroll_area;
-use crate::views::settings::{field_row, folder_control, hotkey_recorder_row};
-use crate::views::widgets::{KeyExt, heading, key, main_key, mark, note, option, option_group};
+use crate::views::settings::hotkey_recorder_row;
+use crate::views::widgets::{KeyExt, heading, key, main_key, mark, note};
 
 const CONTENT_WIDTH_PX: f32 = 820.0;
 const STRIP_HEIGHT_PX: f32 = 56.0;
@@ -24,9 +24,10 @@ const STRIP_HEIGHT_PX: f32 = 56.0;
 pub fn render_setup(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoElement {
     let state = &app.state;
     let mut notices = problem_notices(app, cx);
+    let conflict = state.hotkey_conflict_banner();
     notices.extend(
-        state
-            .hotkey_conflict_banner()
+        conflict
+            .clone()
             .map(|conflict| notice("setup-hotkey-conflict", NoticeKind::Warning, conflict)),
     );
     let hotkey = &app.settings.draft.hotkeys.save_replay;
@@ -36,38 +37,32 @@ pub fn render_setup(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl Into
         format!("{}. {}", state.status_headline(), state.status_detail())
     };
 
+    let headline = if state.last_saved_clip.is_some() {
+        tr("Your first clip is ready", "İlk klibin hazır").to_string()
+    } else if state.is_buffering() {
+        tr!("Press {hotkey} now", "Şimdi {hotkey} tuşlarına bas")
+    } else {
+        tr("Save a test clip", "Bir deneme klibi kaydet").to_string()
+    };
+
     let rows = div()
         .flex()
         .flex_col()
-        .child(hotkey_recorder_row(
-            app,
-            HotkeyCaptureSlot::SaveReplay,
-            tr("Shortcut", "Kısayol"),
-            tr(
-                "Works in every game. Click the box to change it.",
-                "Her oyunda çalışır. Değiştirmek için kutuya tıkla.",
-            ),
-            Some(hotkey.as_str()),
-            cx,
-        ))
-        .child(field_row(
-            tr("Clips folder", "Klip klasörü"),
-            Some(tr(
-                "A drive with free space is best.",
-                "Boş yeri olan bir sürücü en iyisi.",
-            )),
-            None,
-            folder_control(app, "setup-folder", cx),
-        ))
-        .child(field_row(
-            tr("Try it", "Dene"),
-            Some(tr(
-                "Saves what your screen just showed.",
-                "Ekranında az önce olanı kaydeder.",
-            )),
-            None,
-            render_trial(app, cx),
-        ));
+        // Another program has the shortcut, so it has to be changed here.
+        .children(conflict.is_some().then(|| {
+            hotkey_recorder_row(
+                app,
+                HotkeyCaptureSlot::SaveReplay,
+                tr("Shortcut", "Kısayol"),
+                tr(
+                    "Works in every game. Click the box to change it.",
+                    "Her oyunda çalışır. Değiştirmek için kutuya tıkla.",
+                ),
+                Some(hotkey.as_str()),
+                cx,
+            )
+        }))
+        .child(render_trial(app, cx));
 
     let page = div()
         .flex()
@@ -87,10 +82,7 @@ pub fn render_setup(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl Into
                 .flex()
                 .flex_col()
                 .gap(px(4.0))
-                .child(heading(tr(
-                    "What just happened is already recorded",
-                    "Az önce olan zaten kayıtta",
-                )))
+                .child(heading(headline))
                 .child(
                     note(tr(
                         "Retrace keeps the newest part of your screen recording in memory. Press the shortcut after a good moment, and it becomes a clip.",
@@ -124,28 +116,12 @@ pub fn render_setup(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl Into
         .flex()
         .flex_col()
         .size_full()
-        .child(render_bar(cx))
+        .child(render_bar())
         .child(scroll_area("setup-scroll", page))
 }
 
-/// The name and the language, where the tabs are later.
-fn render_bar(cx: &mut Context<RetraceApp>) -> impl IntoElement + use<> {
-    let languages = [
-        (Language::English, "en", "English"),
-        (Language::Turkish, "tr", "Türkçe"),
-    ]
-    .into_iter()
-    .map(|(each, code, name)| {
-        option(
-            ("setup-language", each as usize),
-            name,
-            language() == each,
-            cx.listener(move |this, _, _, cx| {
-                this.edit_settings(|config| config.general.language = code.to_string(), cx);
-            }),
-        )
-    })
-    .collect::<Vec<_>>();
+/// The name, where the tabs are later.
+fn render_bar() -> impl IntoElement + use<> {
     div()
         .flex()
         .flex_shrink_0()
@@ -168,7 +144,6 @@ fn render_bar(cx: &mut Context<RetraceApp>) -> impl IntoElement + use<> {
                         .child("Retrace"),
                 ),
         )
-        .child(option_group(languages))
 }
 
 /// What to do for a first clip, and the clip once it is there.
@@ -240,10 +215,5 @@ fn render_trial(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoElem
     if state.buffered_secs() == 0 {
         return line().child(note(tr("Ready in a moment", "Birazdan hazır")));
     }
-    let hotkey = &app.settings.draft.hotkeys.save_replay;
-    line().child(
-        div()
-            .font_weight(FontWeight::SEMIBOLD)
-            .child(tr!("Press {hotkey} now", "Şimdi {hotkey} tuşlarına bas")),
-    )
+    line().child(note(tr("The clip appears here.", "Klip burada görünecek.")))
 }

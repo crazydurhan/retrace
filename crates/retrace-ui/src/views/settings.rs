@@ -586,14 +586,14 @@ fn render_general_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> imp
         .child(card)
         .child(
             section(tr("First steps", "İlk adımlar")).child(field_row(
-                tr("Setup", "Kurulum"),
+                tr("Test clip", "Deneme klibi"),
                 Some(tr(
-                    "Shortcut, folder, and a test clip.",
-                    "Kısayol, klasör ve deneme klibi.",
+                    "Checks that your shortcut saves what just happened.",
+                    "Kısayolunun az önce olanı kaydettiğini gösterir.",
                 )),
                 None,
                 div().flex().child(
-                    key("gen-open-setup", tr("Open setup", "Kurulumu aç"))
+                    key("gen-open-setup", tr("Try it", "Dene"))
                         .on_click(cx.listener(|this, _, _, cx| this.open_setup(cx))),
                 ),
             )),

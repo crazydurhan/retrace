@@ -1,19 +1,24 @@
 //! Pages of the setup window.
 
+use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Icon, IconName, Sizable};
 use gpui_kit::{
     AnyElement, Context, Div, FontWeight, InteractiveElement, IntoElement, ParentElement,
     PathBuilder, StatefulInteractiveElement, Styled, Window, WindowControlArea, canvas, div, point,
-    px,
+    px, relative,
 };
-use retrace_core::{Language, language, tr};
-use retrace_ui::installation::Occasion;
+use retrace_config::InstallUpdates;
+use retrace_core::{Language, file_size, language, tr};
+use retrace_ui::installation::{Answers, Occasion};
+use retrace_ui::state::{QUICK_DURATIONS, format_span};
 use retrace_ui::theme;
 
-use crate::installer::{Installer, Page, title};
+use crate::installer::{Folder, Installer, Page, Step, title};
 use crate::views::motion::page;
 use crate::views::scroll::scroll_area;
-use crate::views::widgets::{heading, key, main_key, mark, note, option, option_group, text_key};
+use crate::views::widgets::{
+    Choice, heading, key, main_key, mark, note, option, option_group, text_key,
+};
 
 const BAR_HEIGHT_PX: f32 = 44.0;
 const SIDE_WIDTH_PX: f32 = 344.0;
@@ -29,6 +34,14 @@ const LICENSES: [&str; 2] = [
 pub(crate) fn render_installer(this: &Installer, cx: &mut Context<Installer>) -> impl IntoElement {
     let (name, content) = match &this.page {
         Page::Welcome => ("welcome", beside_mark(100.0, render_welcome(this, cx))),
+        Page::Questions(step) => {
+            let name = match step {
+                Step::Recording => "recording",
+                Step::Clips => "clips",
+                Step::Computer => "computer",
+            };
+            (name, render_questions(this, *step, cx))
+        }
         Page::Licenses => ("licenses", render_licenses(cx)),
         // The same page for both, so that nothing moves when the last file is there.
         Page::Installing | Page::Opening => ("installing", render_progress(this)),
@@ -58,8 +71,14 @@ pub(crate) fn render_installer(this: &Installer, cx: &mut Context<Installer>) ->
         .size_full()
         .bg(theme::bg_window())
         .text_color(theme::text_primary())
+        .track_focus(&this.focus)
+        .on_key_down(cx.listener(|this, event, _, cx| this.on_key(event, cx)))
         .child(render_bar(this))
-        .child(page(name, point(1.0, 0.0), content.flex_1().min_h_0()))
+        .child(page(
+            name,
+            point(this.direction, 0.0),
+            content.flex_1().min_h_0(),
+        ))
 }
 
 /// The title and the window's own keys.
@@ -127,7 +146,7 @@ fn beside_mark(percent: f32, content: Div) -> Div {
                 .justify_center()
                 .w(px(SIDE_WIDTH_PX))
                 .bg(theme::bg_panel())
-                .child(written_mark(percent)),
+                .child(written_mark(MARK_PX, percent)),
         )
         .child(content.flex_1().min_w_0().justify_center().px(px(48.0)))
 }
@@ -206,7 +225,7 @@ fn render_welcome(this: &Installer, cx: &mut Context<Installer>) -> Div {
         .map(|problem| note(problem).text_color(theme::hex(theme::ERROR_TEXT)));
     let choose = first.then(|| {
         link("folder", tr("Installation folder", "Kurulum klasörü"))
-            .on_click(cx.listener(|this, _, _, cx| this.choose_folder(cx)))
+            .on_click(cx.listener(|this, _, _, cx| this.choose_folder(Folder::Retrace, cx)))
     });
     column(div())
         .child(title_line(headline))
@@ -220,6 +239,16 @@ fn render_welcome(this: &Installer, cx: &mut Context<Installer>) -> Div {
                 .mt(px(8.0))
                 .on_click(cx.listener(|this, _, _, cx| this.install(cx))),
         )
+        .children(first.then(|| {
+            tall(key(
+                "choose",
+                tr("Choose my settings", "Ayarlarımı seçeyim"),
+            ))
+            .w_full()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.show(Page::Questions(Step::Recording), cx);
+            }))
+        }))
         .children(folder)
         .children(problem)
         .child(
@@ -253,6 +282,452 @@ fn render_languages(cx: &mut Context<Installer>) -> impl IntoElement + use<> {
         )
     });
     option_group(languages)
+}
+
+/// One page of questions with the keys below it.
+fn render_questions(this: &Installer, step: Step, cx: &mut Context<Installer>) -> Div {
+    let (headline, hint, rows) = match step {
+        Step::Recording => (
+            tr("What should be recorded?", "Ne kaydedilsin?"),
+            tr(
+                "You can change all of this in the settings later.",
+                "Hepsini sonra ayarlardan değiştirebilirsin.",
+            ),
+            render_recording(this, cx),
+        ),
+        Step::Clips => (
+            tr("Which keys, and where to?", "Klipler nereye, hangi tuşla?"),
+            tr(
+                "The shortcut works in every game.",
+                "Kısayol her oyunda çalışır.",
+            ),
+            render_clips(this, cx),
+        ),
+        Step::Computer => (
+            tr("How should it run?", "Bilgisayarında nasıl çalışsın?"),
+            tr(
+                "Recording goes on in the system tray when you close the window.",
+                "Pencereyi kapatsan da kayıt sistem tepsisinde sürer.",
+            ),
+            render_computer(this, cx),
+        ),
+    };
+    let index = Step::ALL.iter().position(|each| *each == step).unwrap_or(0);
+    let place = [
+        tr("Step 1 of 3", "Üç adımdan ilki"),
+        tr("Step 2 of 3", "Üç adımdan ikincisi"),
+        tr("Last step", "Son adım"),
+    ][index];
+    let go_on = if step == Step::Computer {
+        tr("Install", "Kur")
+    } else {
+        tr("Continue", "Devam")
+    };
+    div()
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .px(px(44.0))
+                .pt(px(28.0))
+                .child(heading(headline).text_size(px(29.0)).line_height(px(34.0)))
+                .child(text(hint).mt(px(4.0)).mb(px(20.0)))
+                .child(rows),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .justify_between()
+                .h(px(80.0))
+                .px(px(44.0))
+                .bg(theme::bg_panel())
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(12.0))
+                        .child(written_mark(34.0, [30.0, 64.0, 88.0][index]))
+                        .child(note(place)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(10.0))
+                        .child(tall(key("questions-back", tr("Back", "Geri"))).on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                this.go_back(step, cx);
+                            }),
+                        ))
+                        .child(tall(main_key("questions-on", go_on)).on_click(cx.listener(
+                            move |this, _, _, cx| {
+                                this.go_on(step, cx);
+                            },
+                        ))),
+                ),
+        )
+}
+
+fn row(
+    label: &'static str,
+    hint: impl Into<gpui_kit::SharedString>,
+    problem: Option<gpui_kit::SharedString>,
+    control: impl IntoElement,
+) -> Div {
+    let hint = match problem {
+        Some(problem) => note(problem).text_color(theme::hex(theme::ERROR_TEXT)),
+        None => note(hint),
+    };
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(24.0))
+        .min_h(px(78.0))
+        .border_t_1()
+        .border_color(theme::line())
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .min_w(px(180.0))
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .text_size(px(16.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(label),
+                )
+                .child(hint),
+        )
+        .child(div().flex().flex_shrink_0().child(control))
+}
+
+/// An option that puts `value` into the answers.
+fn answer<T: Copy + PartialEq + 'static>(
+    id: (&'static str, usize),
+    label: impl Into<gpui_kit::SharedString>,
+    now: T,
+    value: T,
+    set: fn(&mut Answers, T),
+    cx: &mut Context<Installer>,
+) -> Choice {
+    option(
+        id,
+        label,
+        now == value,
+        cx.listener(move |this, _, _, cx| {
+            set(&mut this.answers, value);
+            cx.notify();
+        }),
+    )
+}
+
+fn switch(
+    id: &'static str,
+    on: bool,
+    set: fn(&mut Answers, bool),
+    cx: &mut Context<Installer>,
+) -> Switch {
+    Switch::new(id)
+        .checked(on)
+        .on_click(cx.listener(move |this, on: &bool, _, cx| {
+            set(&mut this.answers, *on);
+            cx.notify();
+        }))
+}
+
+fn render_recording(this: &Installer, cx: &mut Context<Installer>) -> Div {
+    let settings = &this.answers.settings;
+    let secs = settings.replay.duration_secs;
+    let mut lengths = QUICK_DURATIONS.to_vec();
+    if !lengths.contains(&secs) {
+        lengths.push(secs);
+        lengths.sort_unstable();
+    }
+    let lengths = lengths.into_iter().map(|each| {
+        let set = |answers: &mut Answers, secs| answers.settings.replay.duration_secs = secs;
+        answer(
+            ("length", each as usize),
+            format_span(each),
+            secs,
+            each,
+            set,
+            cx,
+        )
+    });
+    let lengths = option_group(lengths.collect::<Vec<_>>());
+
+    let general = &settings.general;
+    // Whether games start the recording, and whether it starts with Retrace.
+    let now = (
+        general.record_in_games,
+        general.auto_start_buffer && !general.record_in_games,
+    );
+    let when = [
+        ((true, false), tr("While a game runs", "Oyun açıkken")),
+        ((false, true), tr("Always", "Her zaman")),
+        ((false, false), tr("When I start it", "Ben başlatınca")),
+    ];
+    let hint = match now {
+        (true, _) => tr(
+            "Stops after the game is closed.",
+            "Oyun kapanınca kayıt da durur.",
+        ),
+        (_, true) => tr(
+            "The desktop and the browser are recorded too.",
+            "Masaüstü ve tarayıcı da kayda girer.",
+        ),
+        _ => tr(
+            "You start each recording yourself.",
+            "Kaydı her seferinde sen açarsın.",
+        ),
+    };
+    let when = when.into_iter().enumerate().map(|(index, (value, label))| {
+        let set = |answers: &mut Answers, (in_games, at_start): (bool, bool)| {
+            answers.settings.general.record_in_games = in_games;
+            answers.settings.general.auto_start_buffer = at_start || in_games;
+        };
+        answer(("when", index), label, now, value, set, cx)
+    });
+    let when = option_group(when.collect::<Vec<_>>());
+
+    let [.., longest] = QUICK_DURATIONS;
+    let span = format_span(longest.max(secs));
+    let strip = div()
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .mb(px(12.0))
+        .child(
+            div()
+                .flex()
+                .justify_end()
+                .h(px(56.0))
+                .rounded(px(theme::radius()))
+                .overflow_hidden()
+                .bg(theme::bg_well())
+                .child(div().h_full().w(relative(this.strip)).bg(theme::signal())),
+        )
+        .child(
+            div()
+                .flex()
+                .justify_between()
+                .child(note(tr!("{span} ago", "{span} önce")))
+                .child(note(tr("now", "şimdi"))),
+        );
+    let mb = this.answers.memory_mb();
+    div()
+        .child(strip)
+        .child(row(
+            tr("How much stays in memory?", "Ne kadarı bellekte kalsın?"),
+            tr!(
+                "Takes about {mb} MB of memory.",
+                "Yaklaşık {mb} MB bellek kullanır."
+            ),
+            None,
+            lengths,
+        ))
+        .child(row(
+            tr("When should it record?", "Ne zaman kaydetsin?"),
+            hint,
+            None,
+            when,
+        ))
+        .child(row(
+            tr("Record my microphone too", "Mikrofonum da kaydedilsin"),
+            tr(
+                "Your own voice is in the clips.",
+                "Kendi sesin de klipte olur.",
+            ),
+            None,
+            switch(
+                "microphone",
+                this.answers.records_microphone(),
+                Answers::set_records_microphone,
+                cx,
+            ),
+        ))
+}
+
+fn render_clips(this: &Installer, cx: &mut Context<Installer>) -> Div {
+    let replay = &this.answers.settings.replay;
+    let shortcut = if this.listening {
+        tr("Press the keys", "Tuşlara bas").to_string()
+    } else {
+        this.answers.settings.hotkeys.save_replay.clone()
+    };
+    let border = if this.listening {
+        theme::text_primary()
+    } else {
+        theme::line()
+    };
+    let shortcut = div()
+        .id("shortcut")
+        .flex()
+        .items_center()
+        .justify_center()
+        .min_w(px(170.0))
+        .h(px(KEY_HEIGHT_PX))
+        .px(px(16.0))
+        .rounded(px(theme::radius()))
+        .border_1()
+        .border_color(border)
+        .bg(theme::bg_well())
+        .text_size(px(16.0))
+        .font_weight(FontWeight::MEDIUM)
+        .cursor_pointer()
+        .hover(|s| s.border_color(theme::text_secondary()))
+        .on_click(cx.listener(|this, _, window, cx| this.listen(window, cx)))
+        .child(shortcut);
+
+    let folder = div()
+        .flex()
+        .items_center()
+        .gap(px(10.0))
+        .child(
+            div()
+                .max_w(px(330.0))
+                .px(px(14.0))
+                .py(px(9.0))
+                .rounded(px(theme::radius()))
+                .bg(theme::bg_well())
+                .text_sm()
+                .truncate()
+                .child(replay.output_dir.display().to_string()),
+        )
+        .child(
+            key("clips-folder", tr("Change", "Değiştir"))
+                .on_click(cx.listener(|this, _, _, cx| this.choose_folder(Folder::Clips, cx))),
+        );
+    let space = match this.free_bytes.map(file_size) {
+        Some(free) => tr!("{free} are free there.", "Orada {free} boş yer var."),
+        None => tr(
+            "A drive with free space is best.",
+            "Boş yeri olan bir sürücü en iyisi.",
+        )
+        .to_string(),
+    };
+
+    let limit = replay.max_clips_gb;
+    let mut limits = vec![None, Some(50), Some(100)];
+    if !limits.contains(&limit) {
+        limits.push(limit);
+        limits.sort_unstable();
+    }
+    let limits = limits.into_iter().map(|each| {
+        let label = each.map_or(tr("No limit", "Sınırsız").to_string(), |gb| {
+            format!("{gb} GB")
+        });
+        let set = |answers: &mut Answers, limit| answers.settings.replay.max_clips_gb = limit;
+        answer(
+            ("limit", each.unwrap_or(0) as usize),
+            label,
+            limit,
+            each,
+            set,
+            cx,
+        )
+    });
+    let limits = option_group(limits.collect::<Vec<_>>());
+
+    div()
+        .child(row(
+            tr("Shortcut for saving", "Kaydetme kısayolu"),
+            if this.listening {
+                tr("Press Esc to cancel.", "Vazgeçmek için Esc'ye bas.")
+            } else {
+                tr(
+                    "Click the box to change it, then press the new keys.",
+                    "Değiştirmek için kutuya tıkla, yeni tuşlara bas.",
+                )
+            },
+            this.shortcut_problem.clone(),
+            shortcut,
+        ))
+        .child(row(
+            tr("Clips folder", "Klip klasörü"),
+            space,
+            this.folder_problem.clone(),
+            folder,
+        ))
+        .child(row(
+            tr("Space for clips", "Klipler ne kadar yer kaplasın?"),
+            tr(
+                "When it is full, the oldest clips are deleted. Clips that you keep stay.",
+                "Dolunca en eski klipler silinir. Sakladıkların kalır.",
+            ),
+            None,
+            limits,
+        ))
+}
+
+fn render_computer(this: &Installer, cx: &mut Context<Installer>) -> Div {
+    let updates = this.answers.settings.general.install_updates;
+    let choices = [
+        (
+            InstallUpdates::OnRequest,
+            tr("When I ask for it", "Ben isteyince"),
+        ),
+        (
+            InstallUpdates::OnStartOrQuit,
+            tr("When it starts or quits", "Açılışta ya da kapanışta"),
+        ),
+    ];
+    let choices = choices
+        .into_iter()
+        .enumerate()
+        .map(|(index, (value, label))| {
+            let set = |answers: &mut Answers, when| answers.settings.general.install_updates = when;
+            answer(("updates", index), label, updates, value, set, cx)
+        });
+    let choices = option_group(choices.collect::<Vec<_>>());
+    div()
+        .child(row(
+            tr("Start with Windows", "Windows açılınca başlasın"),
+            tr(
+                "In the background, without a window.",
+                "Arka planda, pencere açmadan.",
+            ),
+            None,
+            switch(
+                "autostart",
+                this.answers.start_with_windows,
+                |answers, on| answers.start_with_windows = on,
+                cx,
+            ),
+        ))
+        .child(row(
+            tr("Icon on the desktop", "Masaüstüne simge koy"),
+            tr(
+                "The Start menu gets one either way.",
+                "Başlat menüsüne her durumda eklenir.",
+            ),
+            None,
+            switch(
+                "desktop-icon",
+                this.answers.desktop_icon,
+                |answers, on| answers.desktop_icon = on,
+                cx,
+            ),
+        ))
+        .child(row(
+            tr(
+                "When to install updates?",
+                "Güncellemeler ne zaman kurulsun?",
+            ),
+            tr(
+                "Never by itself during a recording.",
+                "Kayıt sürerken kendiliğinden kurulmaz.",
+            ),
+            None,
+            choices,
+        ))
 }
 
 fn render_licenses(cx: &mut Context<Installer>) -> Div {
@@ -293,7 +768,7 @@ fn render_progress(this: &Installer) -> Div {
         .items_center()
         .justify_center()
         .gap(px(26.0))
-        .child(written_mark(this.drawn))
+        .child(written_mark(MARK_PX, this.drawn))
         .child(
             div()
                 .flex()
@@ -348,7 +823,7 @@ const STROKES: [Stroke; 6] = [
 ];
 
 /// The mark, drawn as far as `percent`. The rest of it is dim.
-fn written_mark(percent: f32) -> AnyElement {
+fn written_mark(size: f32, percent: f32) -> AnyElement {
     canvas(
         |_, _, _| {},
         move |bounds, (), window, _| {
@@ -395,7 +870,7 @@ fn written_mark(percent: f32) -> AnyElement {
             }
         },
     )
-    .w(px(MARK_PX))
-    .h(px(MARK_PX))
+    .w(px(size))
+    .h(px(size))
     .into_any_element()
 }

@@ -130,14 +130,18 @@ function Close-Setup {
     Assert (Wait-Until { -not (Test-Wizard) }) "the installer is closed"
 }
 
-# Installs in Retrace's window. The key is the main one of its first page.
-function Install-InWindow([int]$KeyY, [string]$Name) {
+# Installs in Retrace's window by clicking at these places, one after the other.
+function Install-InWindow([string]$Name, [int[][]]$Clicks) {
     $p = Open-Setup
     $window = Get-SetupWindow
-    Save-Picture $window "$Name-1"
-    Invoke-Click $window 600 $KeyY
-    Start-Sleep -Milliseconds 1200
-    Save-Picture $window "$Name-2"
+    $number = 0
+    Save-Picture $window "$Name-$number"
+    foreach ($click in $Clicks) {
+        Invoke-Click $window $click[0] $click[1]
+        Start-Sleep -Milliseconds 1200
+        $number++
+        Save-Picture $window "$Name-$number"
+    }
     Assert ($p.WaitForExit(120000)) "the installer ends"
     Assert (Test-Path -LiteralPath (Join-Path $App "retrace-engine.exe")) "Retrace is installed"
     Assert (Wait-Until { (Test-Running "retrace-ui") -and (Test-Running "retrace-engine") }) "Retrace opens and records"
@@ -160,17 +164,32 @@ try {
     Assert (Wait-Until { Test-Wizard }) "the installer's own pages appear if the window fails"
     Close-Setup
 
-    Install-InWindow 389 "install"
-    Assert (Test-Autostart) "installing in the window registers autostart"
-    Install-InWindow 415 "again"
+    # The recommended settings.
+    $config = Join-Path $env:APPDATA "Retrace\config.toml"
+    $icon = Join-Path ([Environment]::GetFolderPath("Desktop")) "Retrace.lnk"
+    Install-InWindow "install" @(, @(600, 359))
+    Assert (Test-Autostart) "the recommended settings register autostart"
+    Assert (-not (Test-Path -LiteralPath $icon)) "they put no icon on the desktop"
+    Assert ((Get-Content -Path $config -Raw) -match "duration_secs = 60\b") "the answers are in the settings"
+    Install-InWindow "again" @(, @(600, 415))
     Get-Process -Name "retrace-ui" | Stop-Process -Force
     Invoke-Setup (Join-Path $App "unins000.exe")
     Assert (Wait-Until { -not (Test-Path -LiteralPath (Join-Path $App "retrace-engine.exe")) }) "it can be uninstalled"
+    Remove-Item -Path $config
+
+    # Choose my settings, 2 min, continue, continue, no autostart, desktop icon, install.
+    Install-InWindow "ask" @(@(600, 418), @(733, 286), @(780, 560), @(780, 560), @(798, 192), @(798, 270), @(790, 560))
+    Assert (-not (Test-Autostart)) "autostart can be declined"
+    Assert (Test-Path -LiteralPath $icon) "an icon on the desktop can be asked for"
+    Assert ((Get-Content -Path $config -Raw) -match "duration_secs = 120\b") "the chosen length is in the settings"
+    Get-Process -Name "retrace-ui" | Stop-Process -Force
+    Invoke-Setup (Join-Path $App "unins000.exe")
+    Assert (Wait-Until { -not (Test-Path -LiteralPath (Join-Path $App "retrace-engine.exe")) }) "it can be uninstalled again"
+    Assert (-not (Test-Path -LiteralPath $icon)) "the icon is gone too"
     Get-ChildItem -Path $Logs -Filter "retrace-engine.*.log" | Remove-Item
 
     # From the last release to this version, by the code that the window runs.
     Invoke-Setup $OldSetup
-    $config = Join-Path $env:APPDATA "Retrace\config.toml"
     New-Item -ItemType Directory -Force -Path (Split-Path $config) | Out-Null
     Set-Content -Path $config -Value "[video]`nfps = 48"
     $engine = @(Start-Engine)[-1]

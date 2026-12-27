@@ -67,7 +67,7 @@ The interface trims in the background and writes to a temporary file, which gets
 
 ## Installation
 
-A double click on the installer opens a window of Retrace in place of the pages of Inno Setup. The installer unpacks `retrace-ui.exe` to a temporary folder, runs it as `retrace-setup.exe --setup`, and waits. The window runs the same installer again without pages. That one installs the files and writes each step to a report file, from which the window draws the progress and any problem. Then the window opens the app and closes.
+A double click on the installer opens a window of Retrace in place of the pages of Inno Setup. The installer unpacks `retrace-ui.exe` to a temporary folder, runs it as `retrace-setup.exe --setup`, and waits. The window runs the same installer again without pages. That one installs the files and writes each step to a report file, from which the window draws the progress and any problem. Then the window opens the app and closes. The first time, the answers are written to the settings file before the installation, because the engine starts at its end. Starting with Windows and the desktop icon are tasks of the installer.
 
 If the window ends with an error or does not appear within 20 seconds, the installer shows its own pages. `/CLASSIC=1` asks for them directly. Silent runs, such as updates, never open the window.
 
