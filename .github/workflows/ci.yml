@@ -240,10 +240,10 @@ jobs:
       - name: Install, update, and uninstall
         timeout-minutes: 15
         run: |
-          $old = Join-Path $env:RUNNER_TEMP "Retrace-Setup-0.4.0-x64.exe"
-          Invoke-WebRequest "https://github.com/crazydurhan/retrace/releases/download/v0.4.0/Retrace-Setup-0.4.0-x64.exe" -OutFile $old
-          if ((Get-FileHash $old).Hash -ne "a11ab020e291ac1a50b552cc44886bb6aa3eadc54efd4e99ee69413222dc0b1f") {
-            throw "This is not the installer of 0.4.0"
+          $old = Join-Path $env:RUNNER_TEMP "Retrace-Setup-0.5.0-x64.exe"
+          Invoke-WebRequest "https://github.com/crazydurhan/retrace/releases/download/v0.5.0/Retrace-Setup-0.5.0-x64.exe" -OutFile $old
+          if ((Get-FileHash $old).Hash -ne "9ff17677ff0a019f74462be43d5978f83e7cc43c8b9c13abdeccd1afc068f959") {
+            throw "This is not the installer of 0.5.0"
           }
           $setup = "built/Retrace-Setup-${{ needs.windows-installer.outputs.version }}-x64.exe"
           ./installer/smoke-test.ps1 -Setup $setup -OldSetup $old -UpdateTest built/real_update.exe -Part ${{ matrix.part }} -Pictures setup-pictures

@@ -84,13 +84,8 @@ jobs:
 
           ### What's new
 
-          - A finished clip is not lost when another program holds the file, and if your clips folder cannot be used, the clip goes to another folder and Retrace tells you where
-          - Retrace warns you before the disk is full
-          - The shortcut also works while you hold Shift or Ctrl to run or crouch
-          - Muting the microphone is shown in the corner, the tray, and the window, and it stays muted after a crash or an update
-          - A separate sound tells you when something goes wrong, such as a clip that could not be saved
-          - Games from Epic, Riot, Xbox, GOG, EA, and Ubisoft are recognized, not only those from Steam
-          - If the settings file cannot be used, Retrace tells you and keeps a copy of a damaged one
+          - "Fit for Discord" makes a copy of the marked part under 10 MB and puts it on the clipboard, ready to paste
+          - Give a clip a name with F2. Its file gets the same name, and you can search for it
 
           If you have 0.3.0 or newer, Retrace offers this version itself. If you have 0.2.0 or older, download and run it by hand once. Your settings and clips are kept.
 
