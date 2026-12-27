@@ -393,7 +393,7 @@ fn render_appearance_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> 
         .collect::<Vec<_>>();
     let clips_card = section("Clips page").child(field_row(
         "Opens with",
-        Some("The list has the player next to it. G changes between them on the page."),
+        Some("Clips open from the grid. The list has the player next to it."),
         None,
         option_group(clips_options),
     ));
@@ -2056,7 +2056,7 @@ const CLIP_KEYS: [(&str, &str); 16] = [
     ("I, O", "Start or end the trim here"),
     ("F", "Full screen"),
     ("M", "Mute"),
-    ("G", "List or grid"),
+    ("Enter", "Open the clip in the grid"),
     ("Esc", "Back, or clear the selection"),
     ("Ctrl+F", "Search"),
     ("Ctrl+C", "Copy the file"),

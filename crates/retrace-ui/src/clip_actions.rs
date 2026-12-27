@@ -212,20 +212,12 @@ impl RetraceApp {
         cx.notify();
     }
 
-    /// Changes between the list with the player and the grid until the page is opened again.
-    pub(crate) fn set_clips_grid(&mut self, grid: bool, cx: &mut Context<Self>) {
-        if self.library.grid == grid {
-            return;
-        }
-        self.library.back_to_grid = false;
+    /// Leaves the player for the grid that the clip was opened from.
+    pub(crate) fn back_to_grid(&mut self, cx: &mut Context<Self>) {
         let selected = self.selected_clip.as_ref().map(|clip| clip.id);
-        self.library.grid = grid;
-        if grid {
-            self.player.pause();
-            self.library.cursor = selected;
-        } else if selected.is_none() {
-            self.select_after_load(cx);
-        }
+        self.player.pause();
+        self.library.grid = true;
+        self.library.cursor = selected;
         if let Some(id) = selected {
             self.library.reveal(id, false);
         }
@@ -291,7 +283,6 @@ impl RetraceApp {
 
     fn open_listed_clip(&mut self, id: i64, cx: &mut Context<Self>) {
         if let Some(clip) = self.library.clips().get(id).cloned() {
-            self.library.back_to_grid |= self.library.grid;
             self.library.grid = false;
             self.select_gallery_clip(clip, cx);
         }
@@ -757,7 +748,7 @@ impl RetraceApp {
         match key {
             "escape" if self.player_fullscreen => self.toggle_player_fullscreen(window, cx),
             "escape" if !self.library.marks.is_empty() => self.clear_marks(cx),
-            "escape" if !grid && self.library.back_to_grid => self.set_clips_grid(true, cx),
+            "escape" if !grid && self.library.back_to_grid => self.back_to_grid(cx),
             "f" if playing => self.toggle_player_fullscreen(window, cx),
             "space" if playing && on_page => self.toggle_playback(cx),
             "m" if playing => self.toggle_mute(cx),
@@ -765,7 +756,6 @@ impl RetraceApp {
             "o" if playing => self.set_trim_bound_to_playhead(false, cx),
             // What follows would happen out of sight.
             _ if self.player_fullscreen => return false,
-            "g" => self.set_clips_grid(!grid, cx),
             "home" | "end" => {
                 let clips = self.library.clips().clips();
                 let clip = if key == "home" {

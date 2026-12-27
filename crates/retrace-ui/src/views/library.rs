@@ -28,7 +28,7 @@ use crate::app::RetraceApp;
 use crate::views::clips::render_notices;
 use crate::views::motion::{self, Glide, Regroup, arrival, hover_fill, thumbnail};
 use crate::views::scroll::{WheelGlide, WheelLayer};
-use crate::views::widgets::{group_title, key, note, option, option_group, text_key};
+use crate::views::widgets::{group_title, key, note, text_key};
 
 const ROW_HEIGHT_PX: f32 = 76.0;
 const ROW_GAP_PX: f32 = 4.0;
@@ -146,7 +146,7 @@ pub struct Browser {
     pub view: LibraryView,
     /// Whether the grid is on the page, or the list and the player.
     pub grid: bool,
-    /// Whether the way back from the player leads to the grid.
+    /// Whether clips open from the grid, so that there is a way back to it.
     pub back_to_grid: bool,
     pub marks: Marks,
     /// The clip in the grid that keys act on.
@@ -312,7 +312,11 @@ pub fn render_list(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoE
                         .justify_between()
                         .pl(px(6.0))
                         .child(clip_count(app).truncate())
-                        .child(view_options(app, cx)),
+                        .children(app.library.back_to_grid.then(|| {
+                            text_key("clips-back-btn", "Back")
+                                .tooltip("Esc")
+                                .on_click(cx.listener(|this, _, _, cx| this.back_to_grid(cx)))
+                        })),
                 )
                 .child(Input::new(&app.clips_search_input).cleanable(true))
                 .child(
@@ -354,8 +358,7 @@ pub fn render_grid(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoE
                 .child(Input::new(&app.clips_search_input).cleanable(true)),
         )
         .children(app_filter(app).map(|select| div().w(px(200.0)).min_w_0().child(select)))
-        .child(div().w(px(130.0)).flex_shrink_0().child(sort_filter(app)))
-        .child(div().ml_auto().flex_shrink_0().child(view_options(app, cx)));
+        .child(div().w(px(130.0)).flex_shrink_0().child(sort_filter(app)));
     div()
         .relative()
         .flex()
@@ -390,26 +393,6 @@ fn clip_count(app: &RetraceApp) -> Div {
     } else {
         format!("{shown} clips")
     })
-}
-
-fn view_options(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoElement + use<> {
-    let grid = app.library.grid;
-    option_group([
-        option(
-            "clips-view-list",
-            "List",
-            !grid,
-            cx.listener(|this, _, _, cx| this.set_clips_grid(false, cx)),
-        )
-        .tooltip("G"),
-        option(
-            "clips-view-grid",
-            "Grid",
-            grid,
-            cx.listener(|this, _, _, cx| this.set_clips_grid(true, cx)),
-        )
-        .tooltip("G"),
-    ])
 }
 
 /// Filters by app. One app needs no filter.
