@@ -20,10 +20,7 @@ pub mod tray;
 pub use chime::{
     EMBEDDED_CHIME_WAV, ParsedWavPcm, parse_pcm16_wav, pcm16_to_le_bytes, scale_pcm16_volume,
 };
-pub use filename::{
-    FALLBACK_APP_NAME, is_windows_reserved_name, render_clip_filename, render_clip_stem,
-    sanitize_filename_component, unique_clip_path,
-};
+pub use filename::{FALLBACK_APP_NAME, render_clip_filename, render_clip_stem, unique_clip_path};
 pub use hotkey::{
     HotkeyAction, HotkeyChord, HotkeyEvent, HotkeyKey, HotkeyModifiers, parse_hotkey_chord,
 };

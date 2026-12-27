@@ -9,6 +9,7 @@
 mod app;
 mod clip_actions;
 mod installer;
+mod renaming;
 mod settings_actions;
 mod trimming;
 mod uninstaller;

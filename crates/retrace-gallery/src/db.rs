@@ -5,14 +5,14 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use retrace_core::RetraceError;
-use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, params};
+use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, TransactionBehavior, params};
 
 use crate::ClipRecord;
 
 /// Canonical column projection shared across all `SELECT` queries returning [`ClipRecord`].
 pub(crate) const CLIP_SELECT_COLUMNS: &str = "id, file_path, file_name, app_name, \
     created_at_unix, duration_ms, size_bytes, width, height, fps, codec, \
-    audio_track_names, thumbnail_path, recorded, kept";
+    audio_track_names, thumbnail_path, recorded, kept, named";
 
 /// Busy timeout applied to SQLite connections so concurrent `retrace-engine` writes and
 /// `retrace-ui` reads wait briefly instead of failing immediately with `SQLITE_BUSY`.
@@ -67,6 +67,7 @@ impl UpsertClipParams {
             thumbnail_path: self.thumbnail_path.map(PathBuf::from),
             recorded: false,
             kept: false,
+            named: false,
         }
     }
 }
@@ -174,7 +175,8 @@ pub(crate) fn init_schema(conn: &Connection) -> Result<(), RetraceError> {
             audio_track_names TEXT NOT NULL,
             thumbnail_path TEXT,
             recorded INTEGER NOT NULL DEFAULT 0,
-            kept INTEGER NOT NULL DEFAULT 0
+            kept INTEGER NOT NULL DEFAULT 0,
+            named INTEGER NOT NULL DEFAULT 0
         );
 
         CREATE INDEX IF NOT EXISTS idx_clips_created_at
@@ -186,7 +188,7 @@ pub(crate) fn init_schema(conn: &Connection) -> Result<(), RetraceError> {
     .map_err(|err| sqlite_err("failed to initialize gallery schema", err))?;
 
     // Databases from older versions lack these.
-    for column in ["recorded", "kept"] {
+    for column in ["recorded", "kept", "named"] {
         if has_column(conn, column)? {
             continue;
         }
@@ -227,6 +229,44 @@ pub(crate) fn set_kept(conn: &Connection, id: i64, kept: bool) -> Result<(), Ret
     )
     .map_err(|err| sqlite_err("failed to update kept clip", err))?;
     Ok(())
+}
+
+/// Marks a clip as named by the user.
+pub(crate) fn mark_named(conn: &Connection, id: i64) -> Result<(), RetraceError> {
+    conn.execute("UPDATE clips SET named = 1 WHERE id = ?1", params![id])
+        .map_err(|err| sqlite_err("failed to mark clip as named", err))?;
+    Ok(())
+}
+
+/// Gives a clip another path and file name if `rename_file` succeeds.
+pub(crate) fn rename_clip(
+    conn: &mut Connection,
+    id: i64,
+    (file_path, file_name): (&str, &str),
+    created_at_unix: i64,
+    rename_file: impl FnOnce() -> Result<(), RetraceError>,
+) -> Result<(), RetraceError> {
+    let failed = |err| sqlite_err("failed to rename clip", err);
+    // It is locked from here on, so that a sync elsewhere cannot add the new file as another clip.
+    let change = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(failed)?;
+    // A clip that had this name before and is gone.
+    change
+        .execute(
+            "DELETE FROM clips WHERE file_path = ?1 AND id <> ?2",
+            params![file_path, id],
+        )
+        .map_err(failed)?;
+    change
+        .execute(
+            "UPDATE clips SET file_path = ?1, file_name = ?2, created_at_unix = ?3, named = 1
+             WHERE id = ?4",
+            params![file_path, file_name, created_at_unix, id],
+        )
+        .map_err(failed)?;
+    rename_file()?;
+    change.commit().map_err(failed)
 }
 
 /// Returns `(id, file_path, size_bytes)` of recorded clips that are not kept, oldest first.
@@ -528,6 +568,7 @@ pub(crate) fn row_to_clip_record(row: &Row<'_>) -> rusqlite::Result<ClipRecord> 
         thumbnail_path: thumbnail_path.map(PathBuf::from),
         recorded: row.get(13)?,
         kept: row.get(14)?,
+        named: row.get(15)?,
     })
 }
 

@@ -218,6 +218,10 @@ fn parse_app_name_handles_standard_multi_word_and_trimmed_filenames() {
         "Unknown"
     );
     assert_eq!(
+        parse_app_name_from_filename("2026-12-22_20-00-00_Oyun_trimmed_discord_2.mp4"),
+        "Oyun"
+    );
+    assert_eq!(
         parse_app_name_from_filename("custom_clip_name.mp4"),
         "custom_clip_name"
     );
@@ -813,6 +817,51 @@ fn limit_deletes_only_the_oldest_recorded_clips_that_are_not_kept() {
     assert!(!kept.exists());
 }
 
+#[cfg(feature = "ffmpeg")]
+#[test]
+fn a_named_clip_stays_the_same_clip() {
+    let dir = tempfile::tempdir().unwrap();
+    let clips = dir.path().join("clips");
+    std::fs::create_dir_all(&clips).unwrap();
+    let clip = |name: &str| ffmpeg_fixtures::write_small_fixture_mp4(&clips, name);
+    let first = clip("2026-12-22_20-00-00_Game.mp4");
+    let second = clip("2026-12-22_20-01-00_Game.mp4");
+    let mut store =
+        GalleryStore::open(&dir.path().join("gallery.db"), &dir.path().join("thumbs")).unwrap();
+    let before = store.register_recorded_clip(&first, "Game").unwrap();
+    store.set_kept(before.id, true).unwrap();
+    let other = store.register_recorded_clip(&second, "Game").unwrap();
+    assert!(!before.named);
+
+    let named = store
+        .rename_clip(before.id, "  Son: ace? ", 1_800_000_000)
+        .unwrap();
+    assert_eq!(named.file_name, "Son ace.mp4");
+    assert!(named.named && named.recorded && named.kept);
+    assert_eq!(named.id, before.id);
+    assert_eq!(named.app_name, "Game");
+    assert_eq!(named.created_at_unix, 1_800_000_000);
+    assert_eq!(named.thumbnail_path, before.thumbnail_path);
+    assert!(named.file_path.exists() && !first.exists());
+
+    // It is not taken for a new file.
+    store.sync_directory(&clips).unwrap();
+    assert_eq!(store.count().unwrap(), 2);
+    assert_eq!(store.get_clip(before.id).unwrap().unwrap(), named);
+
+    // The same name again, on another clip and on its own.
+    let twin = store.rename_clip(other.id, "Son ace", 1).unwrap();
+    assert_eq!(twin.file_name, "Son ace (2).mp4");
+    let same = store.rename_clip(before.id, "Son ace", 1).unwrap();
+    assert_eq!(same.file_name, "Son ace.mp4");
+
+    // Nothing changes if the file cannot be renamed.
+    assert!(store.rename_clip(before.id, " ?: ", 1).is_err());
+    std::fs::remove_file(&same.file_path).unwrap();
+    assert!(store.rename_clip(before.id, "Gone", 1).is_err());
+    assert_eq!(store.get_clip(before.id).unwrap().unwrap(), same);
+}
+
 #[test]
 fn databases_from_older_versions_are_upgraded() {
     let dir = tempfile::tempdir().unwrap();
@@ -824,6 +873,7 @@ fn databases_from_older_versions_are_upgraded() {
         .execute_batch(
             "ALTER TABLE clips DROP COLUMN recorded;
              ALTER TABLE clips DROP COLUMN kept;
+             ALTER TABLE clips DROP COLUMN named;
              INSERT INTO clips (file_path, file_name, app_name, created_at_unix, mtime_secs,
                  mtime_nanos, duration_ms, size_bytes, width, height, fps, codec, audio_track_names)
              VALUES ('/old.mp4', 'old.mp4', 'Game', 1, 1, 0, 1, 1, 1, 1, 60, 'h264', '[]');",
@@ -834,7 +884,7 @@ fn databases_from_older_versions_are_upgraded() {
         let store = GalleryStore::open(&db, &thumbs).unwrap();
         let clips = store.query(&GalleryFilter::default()).unwrap();
         assert_eq!(clips.len(), 1);
-        assert!(!clips[0].recorded && !clips[0].kept);
+        assert!(!clips[0].recorded && !clips[0].kept && !clips[0].named);
     }
 }
 

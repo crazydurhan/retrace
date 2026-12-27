@@ -1,4 +1,4 @@
-//! Re-encodes the video of a trimmed clip, so that it can start at any frame.
+//! Re-encodes the video of a trimmed clip, so that it can start at any frame or fit a size limit.
 
 use std::ffi::CStr;
 use std::mem::ManuallyDrop;
@@ -13,6 +13,7 @@ use crate::MonotonicDtsTracker;
 use crate::ff::{
     AvFrameGuard, AvPacketGuard, CodecCtxGuard, SwsScaler, av_err, rescale_from_us, rescale_to_us,
 };
+use crate::fit::{FitPlan, scaled_size};
 
 const TIME_BASE: ffi::AVRational = ffi::AVRational {
     num: 1,
@@ -111,6 +112,8 @@ pub(crate) struct VideoReencoder {
     start_us: i64,
     end_us: i64,
     frame_us: i64,
+    /// Earliest source time of the next frame, if the output has fewer frames than the source.
+    next_due_us: Option<i64>,
     last_pts: Option<i64>,
     dts: MonotonicDtsTracker,
     frames: usize,
@@ -119,33 +122,46 @@ pub(crate) struct VideoReencoder {
 }
 
 impl VideoReencoder {
-    /// Opens the first encoder that works on this computer and adds its stream to `octx`.
+    /// Opens the first encoder that works on this computer and adds its stream to `octx`. With
+    /// `fit`, that is always H.264, which every chat and browser plays.
     pub(crate) fn new(
         ictx: &ffmpeg_next::format::context::Input,
         stream: usize,
         range_us: (i64, i64),
+        fit: Option<&FitPlan>,
         octx: &mut ffmpeg_next::format::context::Output,
     ) -> Result<Self, RetraceError> {
         let in_stream = unsafe { *(*ictx.as_ptr()).streams.add(stream) };
-        let (src_time_base, frame_rate, codec_id) = unsafe {
-            let usable = |rate: ffi::AVRational| {
-                rate.num > 0 && rate.den > 0 && rate.num / rate.den <= 1_000
-            };
-            let rate = [(*in_stream).avg_frame_rate, (*in_stream).r_frame_rate]
-                .into_iter()
-                .find(|rate| usable(*rate))
-                .unwrap_or(ffi::AVRational { num: 60, den: 1 });
-            (
-                (*in_stream).time_base,
-                rate,
-                (*(*in_stream).codecpar).codec_id,
-            )
-        };
+        let source_rate = frame_rate(in_stream);
+        let (src_time_base, codec_id) =
+            unsafe { ((*in_stream).time_base, (*(*in_stream).codecpar).codec_id) };
+        let slower = fit.map(|fit| ffi::AVRational {
+            num: fit.max_fps as i32,
+            den: 1,
+        });
+        // A little more is no reason to drop frames.
+        let slower = slower.filter(|slower| per_sec(source_rate) > 1.05 * per_sec(*slower));
+        let frame_rate = slower.unwrap_or(source_rate);
 
         let decoder = open_decoder(in_stream)?;
-        let bit_rate = target_bit_rate(ictx, decoder.as_ptr(), frame_rate);
+        let mut picture = Picture {
+            // Hardware encoders want even sizes.
+            size: unsafe {
+                let ctx = decoder.as_ptr();
+                ((*ctx).width & !1, (*ctx).height & !1)
+            },
+            frame_rate,
+            bit_rate: target_bit_rate(ictx, decoder.as_ptr(), source_rate),
+        };
+        if let Some(fit) = fit {
+            let (width, height) = (picture.size.0 as u32, picture.size.1 as u32);
+            let (width, height) = scaled_size(width, height, fit.max_side);
+            picture.size = (width as i32, height as i32);
+            picture.bit_rate = picture.bit_rate.min(fit.video_bit_rate as i64);
+        }
 
         let same_codec = match codec_id {
+            _ if fit.is_some() => &[],
             ffi::AVCodecID::AV_CODEC_ID_AV1 => AV1,
             ffi::AVCodecID::AV_CODEC_ID_HEVC => HEVC,
             _ => &[],
@@ -153,9 +169,9 @@ impl VideoReencoder {
         let mut opened = None;
         let turn = lock_lifecycle();
         for candidate in same_codec.iter().chain(H264) {
-            match open_encoder(candidate, decoder.as_ptr(), frame_rate, bit_rate) {
+            match open_encoder(candidate, decoder.as_ptr(), &picture) {
                 Ok(encoder) => {
-                    tracing::info!(encoder = ?candidate.name, bit_rate, "re-encoding a clip");
+                    tracing::info!(encoder = ?candidate.name, ?picture, "re-encoding a clip");
                     opened = Some(Encoder(ManuallyDrop::new(encoder)));
                     break;
                 }
@@ -207,6 +223,7 @@ impl VideoReencoder {
             start_us: range_us.0,
             end_us: range_us.1,
             frame_us: (1_000_000 * i64::from(frame_rate.den) / i64::from(frame_rate.num)).max(1),
+            next_due_us: slower.map(|_| i64::MIN),
             last_pts: None,
             dts: MonotonicDtsTracker::default(),
             frames: 0,
@@ -282,10 +299,17 @@ impl VideoReencoder {
         if pts_us + duration_us <= self.start_us + BOUNDARY_TOLERANCE_US || pts_us >= self.end_us {
             return None;
         }
+        let end_us = (pts_us + duration_us).min(self.end_us);
+        self.reached_us = self.reached_us.max(end_us);
+        if let Some(due) = self.next_due_us {
+            if pts_us + duration_us / 2 < due {
+                return None;
+            }
+            self.next_due_us = Some(due.saturating_add(self.frame_us).max(pts_us));
+        }
         let pts = rescale_from_us((pts_us - self.start_us).max(0), TIME_BASE);
         let pts = self.last_pts.map_or(pts, |last| pts.max(last + 1));
         self.last_pts = Some(pts);
-        self.reached_us = self.reached_us.max((pts_us + duration_us).min(self.end_us));
         Some(pts)
     }
 
@@ -354,6 +378,27 @@ impl VideoReencoder {
     }
 }
 
+/// What the output looks like.
+#[derive(Debug)]
+struct Picture {
+    size: (i32, i32),
+    frame_rate: ffi::AVRational,
+    bit_rate: i64,
+}
+
+fn per_sec(rate: ffi::AVRational) -> f64 {
+    f64::from(rate.num) / f64::from(rate.den)
+}
+
+/// Frames per second of a video, or 60 if it does not say.
+fn frame_rate(stream: *const ffi::AVStream) -> ffi::AVRational {
+    let rates = unsafe { [(*stream).avg_frame_rate, (*stream).r_frame_rate] };
+    let usable =
+        |rate: &ffi::AVRational| rate.num > 0 && rate.den > 0 && rate.num / rate.den <= 1_000;
+    let known = rates.into_iter().find(usable);
+    known.unwrap_or(ffi::AVRational { num: 60, den: 1 })
+}
+
 fn open_decoder(stream: *const ffi::AVStream) -> Result<CodecCtxGuard, RetraceError> {
     unsafe {
         let codec = ffi::avcodec_find_decoder((*(*stream).codecpar).codec_id);
@@ -397,9 +442,13 @@ fn target_bit_rate(
 fn open_encoder(
     candidate: &Candidate,
     decoder: *const ffi::AVCodecContext,
-    frame_rate: ffi::AVRational,
-    bit_rate: i64,
+    picture: &Picture,
 ) -> Result<CodecCtxGuard, RetraceError> {
+    let Picture {
+        size,
+        frame_rate,
+        bit_rate,
+    } = *picture;
     unsafe {
         let codec = ffi::avcodec_find_encoder_by_name(candidate.name.as_ptr());
         if codec.is_null() {
@@ -407,9 +456,7 @@ fn open_encoder(
         }
         let mut encoder = CodecCtxGuard::alloc(codec)?;
         let ctx = encoder.as_mut_ptr();
-        // Hardware encoders want even sizes.
-        (*ctx).width = (*decoder).width & !1;
-        (*ctx).height = (*decoder).height & !1;
+        ((*ctx).width, (*ctx).height) = size;
         (*ctx).pix_fmt = if candidate.name == c"libopenh264" {
             ffi::AVPixelFormat::AV_PIX_FMT_YUV420P
         } else {

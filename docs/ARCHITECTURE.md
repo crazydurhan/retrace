@@ -65,6 +65,10 @@ Every text for the user is written next to its Turkish translation, with `tr("Un
 
 The interface trims in the background and writes to a temporary file, which gets its name when it is complete. Cancelling deletes it. Closing the window during a trim keeps it open until the clip is complete, unless the user discards the clip.
 
+A copy for Discord is an H.264 MP4 with one audio track. Its length decides the bit rate, and the bit rate decides how far the picture and frame rate are reduced (`fit.rs`). A file that is still too large is made again with a lower rate.
+
+A name that the user gives a clip is the name of its file. The gallery changes its entry and the file in one step, so the clip stays the same one and keeps its marks.
+
 ## Installation
 
 A double click on the installer opens a window of Retrace in place of the pages of Inno Setup. A small card stands in for it until it is unpacked. The installer unpacks `retrace-ui.exe` to a temporary folder, runs it as `retrace-setup.exe --setup`, and waits. The window runs the same installer again without pages. That one installs the files and writes each step to a report file, from which the window draws the progress and any problem. Then the window opens the app and closes. The first time, the answers are written to the settings file before the installation, because the engine starts at its end. Starting with Windows and the desktop icon are tasks of the installer.

@@ -6,8 +6,10 @@ use std::time::{Duration, Instant};
 use gpui_kit::{Context, Task};
 use retrace_core::{RetraceError, tr};
 use retrace_gallery::ClipRecord;
-use retrace_media::TrimProgress;
-use retrace_ui::player::{TrimRequest, trim_and_register_clip};
+use retrace_media::{TrimProgress, TrimVideo, longest_that_fits_ms};
+use retrace_ui::player::{
+    DISCORD_MAX_BYTES, TrimRangeState, TrimRequest, copy_files_to_clipboard, trim_and_register_clip,
+};
 use retrace_ui::state::{AppTab, format_bytes, format_duration_ms};
 use retrace_ui::trouble::Problem;
 
@@ -21,11 +23,60 @@ pub struct TrimJob {
     progress: Arc<TrimProgress>,
     since: Instant,
     source: ClipRecord,
+    for_discord: bool,
     _task: Task<()>,
 }
 
+/// Whether the file can go to Discord as it is, because all of it is marked and it is small enough
+/// and plays there.
+fn is_ready_for_discord(clip: &ClipRecord, trim: &TrimRangeState) -> bool {
+    let whole = trim.start_ms == 0 && trim.end_ms >= trim.duration_ms;
+    let is_mp4 = clip.file_name.to_ascii_lowercase().ends_with(".mp4");
+    let audio = trim.track_names.len();
+    whole
+        && is_mp4
+        && clip.codec == "h264"
+        && clip.size_bytes <= DISCORD_MAX_BYTES
+        && audio <= 1
+        && trim.enabled_track_indices().len() == audio
+}
+
 impl RetraceApp {
+    /// Makes a clip of the marked part.
     pub(crate) fn start_trim(&mut self, cx: &mut Context<Self>) {
+        let exact = self.trim_state.as_ref().is_some_and(|trim| trim.exact);
+        let video = if exact {
+            TrimVideo::Exact
+        } else {
+            TrimVideo::Copy
+        };
+        self.start_trim_job(video, cx);
+    }
+
+    /// Makes a copy of the marked part that Discord accepts, and puts it on the clipboard.
+    pub(crate) fn fit_for_discord(&mut self, cx: &mut Context<Self>) {
+        let (Some(clip), Some(trim)) = (&self.selected_clip, &self.trim_state) else {
+            return;
+        };
+        if is_ready_for_discord(clip, trim) {
+            self.copy_clips(vec![clip.id], cx);
+            return;
+        }
+        let longest_ms = longest_that_fits_ms(DISCORD_MAX_BYTES);
+        if trim.selected_duration_ms() > longest_ms {
+            let longest = format_duration_ms(longest_ms);
+            self.report(Problem::new(tr!(
+                "At most {longest} fit in the 10 MB that Discord allows. Mark a shorter part on the timeline.",
+                "Discord'un 10 MB sınırına en fazla {longest} sığar. Zaman çizelgesinde daha kısa bir kısım işaretle.",
+            )));
+            cx.notify();
+            return;
+        }
+        let max_bytes = DISCORD_MAX_BYTES;
+        self.start_trim_job(TrimVideo::Fit { max_bytes }, cx);
+    }
+
+    fn start_trim_job(&mut self, video: TrimVideo, cx: &mut Context<Self>) {
         if self.trim_job.is_some() {
             return;
         }
@@ -43,7 +94,8 @@ impl RetraceApp {
             start_us: trim.start_us(),
             end_us: trim.end_us(),
             audio_mode: trim.export_audio_mode(),
-            exact: trim.exact,
+            video,
+            named: clip.named,
         };
         self.clips_notice = None;
 
@@ -52,6 +104,7 @@ impl RetraceApp {
         let shown = progress.clone();
         self.trim_job = Some(TrimJob {
             progress: shown,
+            for_discord: matches!(video, TrimVideo::Fit { .. }),
             since: Instant::now(),
             source: clip,
             _task: cx.spawn(async move |this, cx| {
@@ -70,6 +123,26 @@ impl RetraceApp {
         };
         cx.notify();
         match result {
+            Ok(clip) if job.for_discord => {
+                let size = format_bytes(clip.size_bytes);
+                let copied = copy_files_to_clipboard(std::slice::from_ref(&clip.file_path));
+                self.clips_notice = Some(Ok(match copied {
+                    Ok(()) => tr!(
+                        "Ready for Discord, {size}. Paste it into the chat with Ctrl+V.",
+                        "Discord için hazır, {size}. Sohbete Ctrl+V ile yapıştır.",
+                    ),
+                    Err(err) => {
+                        tracing::warn!(error = %err, "failed to copy the clip for Discord");
+                        let name = &clip.file_name;
+                        tr!(
+                            "Saved {name}, {size}. Drag it from the clips into Discord.",
+                            "{name} kaydedildi, {size}. Kliplerden Discord'a sürükle.",
+                        )
+                    }
+                }));
+                self.refresh_gallery(false, cx);
+                self.refresh_recent_clips(cx);
+            }
             Ok(clip) => {
                 let name = &clip.file_name;
                 let length = format_duration_ms(clip.duration_ms);
@@ -119,6 +192,11 @@ impl RetraceApp {
         let job = self.trim_job.as_ref()?;
         let shown = !job.progress.is_cancelled() && job.since.elapsed() > SHOW_AFTER;
         shown.then(|| (job.progress.fraction() * 100.0) as u32)
+    }
+
+    /// Whether the clip that is being made is a copy for Discord.
+    pub(crate) fn trims_for_discord(&self) -> bool {
+        self.trim_job.as_ref().is_some_and(|job| job.for_discord)
     }
 
     pub(crate) fn cancel_trim(&mut self, cx: &mut Context<Self>) {

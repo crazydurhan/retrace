@@ -7,6 +7,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use retrace_core::{ClockUs, RetraceError};
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "ffmpeg")]
+use crate::fit::FitPlan;
+
 /// Audio stream export strategy for [`LosslessTrimmer::trim_clip`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AudioExportMode {
@@ -25,6 +28,21 @@ pub enum AudioExportMode {
     },
     /// Export video stream only with no audio tracks.
     MuteAll,
+}
+
+/// What a trim does with the video.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrimVideo {
+    /// Copies it from the keyframe before the start on.
+    Copy,
+    /// Encodes it again, so that it starts at exactly the requested frame.
+    Exact,
+    /// Like [`Self::Exact`], but as H.264 and small enough that the file has at most `max_bytes`.
+    /// [`crate::longest_that_fits_ms`] tells what is too long for that.
+    Fit {
+        /// Size limit of the file.
+        max_bytes: u64,
+    },
 }
 
 /// Metadata summarizing a completed lossless trim operation.
@@ -76,6 +94,11 @@ impl TrimProgress {
         let done = (part.clamp(0.0, 1.0) * 1_000.0) as u32;
         self.done.fetch_max(done, Ordering::Relaxed);
     }
+
+    #[cfg(feature = "ffmpeg")]
+    fn start_over(&self) {
+        self.done.store(0, Ordering::Relaxed);
+    }
 }
 
 /// Stateless lossless GOP-snapped clip trimmer.
@@ -99,7 +122,15 @@ impl LosslessTrimmer {
         audio_mode: AudioExportMode,
     ) -> Result<TrimResult, RetraceError> {
         let progress = TrimProgress::default();
-        Self::trim(src, dest, start_us, end_us, audio_mode, false, &progress)
+        Self::trim(
+            src,
+            dest,
+            start_us,
+            end_us,
+            audio_mode,
+            TrimVideo::Copy,
+            &progress,
+        )
     }
 
     /// Like [`Self::trim_clip`], but starts at the frame shown at `start_us` instead of the
@@ -113,11 +144,19 @@ impl LosslessTrimmer {
         audio_mode: AudioExportMode,
     ) -> Result<TrimResult, RetraceError> {
         let progress = TrimProgress::default();
-        Self::trim(src, dest, start_us, end_us, audio_mode, true, &progress)
+        Self::trim(
+            src,
+            dest,
+            start_us,
+            end_us,
+            audio_mode,
+            TrimVideo::Exact,
+            &progress,
+        )
     }
 
-    /// [`Self::trim_clip_exact`] if `exact`, [`Self::trim_clip`] otherwise, for a caller that
-    /// watches or stops it through `progress`. A stopped trim leaves no file.
+    /// Trims as `video` says, for a caller that watches or stops it through `progress`. A stopped
+    /// trim leaves no file.
     #[cfg_attr(not(feature = "ffmpeg"), allow(unused_variables))]
     pub fn trim(
         src: &Path,
@@ -125,7 +164,7 @@ impl LosslessTrimmer {
         start_us: ClockUs,
         end_us: ClockUs,
         audio_mode: AudioExportMode,
-        exact: bool,
+        video: TrimVideo,
         progress: &TrimProgress,
     ) -> Result<TrimResult, RetraceError> {
         validate_trim_preconditions(src, dest, start_us, end_us, &audio_mode)?;
@@ -137,7 +176,20 @@ impl LosslessTrimmer {
 
         #[cfg(feature = "ffmpeg")]
         {
-            trim_clip_ffmpeg(src, dest, start_us, end_us, audio_mode, exact, progress)
+            let write = |audio_mode, exact, fit: Option<&FitPlan>| {
+                write_trim(
+                    src, dest, start_us, end_us, audio_mode, exact, fit, progress,
+                )
+            };
+            let written = match video {
+                TrimVideo::Copy => write(audio_mode, false, None)?,
+                TrimVideo::Exact => write(audio_mode, true, None)?,
+                TrimVideo::Fit { max_bytes } => {
+                    let duration_ms = (end_us.0 - start_us.0) as u64 / 1_000;
+                    write_fitting(src, duration_ms, max_bytes, audio_mode, progress, write)?
+                }
+            };
+            written.finish(progress)
         }
     }
 }
@@ -260,16 +312,91 @@ impl AudioPipeline {
     }
 }
 
+/// A complete trim that has not got its final name yet. Dropping it deletes the file.
 #[cfg(feature = "ffmpeg")]
-fn trim_clip_ffmpeg(
+struct WrittenTrim {
+    guard: crate::TempFileGuard,
+    result: TrimResult,
+}
+
+#[cfg(feature = "ffmpeg")]
+impl WrittenTrim {
+    fn finish(self, progress: &TrimProgress) -> Result<TrimResult, RetraceError> {
+        if progress.is_cancelled() {
+            return Err(RetraceError::Cancelled);
+        }
+        self.guard.flush_to_disk();
+        self.guard.commit()?;
+        progress.reach(1, 0, 1);
+        Ok(self.result)
+    }
+}
+
+/// Attempts at fitting a size limit. The first one nearly always fits.
+#[cfg(feature = "ffmpeg")]
+const FIT_ATTEMPTS: usize = 5;
+
+/// Calls `write` with a lower rate each time until the file has at most `max_bytes`.
+#[cfg(feature = "ffmpeg")]
+fn write_fitting(
+    src: &Path,
+    duration_ms: u64,
+    max_bytes: u64,
+    audio_mode: AudioExportMode,
+    progress: &TrimProgress,
+    write: impl Fn(AudioExportMode, bool, Option<&FitPlan>) -> Result<WrittenTrim, RetraceError>,
+) -> Result<WrittenTrim, RetraceError> {
+    let info = crate::ClipDecoder::open(src, false)?.probe_info();
+    let mut bit_rate = crate::fit::total_bit_rate(max_bytes, duration_ms)?;
+    // Chats play only the first track.
+    let track_indices = match audio_mode {
+        AudioExportMode::MuteAll => Vec::new(),
+        AudioExportMode::KeepSelectedSeparate { track_indices }
+        | AudioExportMode::DownmixStereoAac { track_indices, .. } => track_indices,
+    };
+    for _ in 0..FIT_ATTEMPTS {
+        let plan = FitPlan::new(
+            (info.width, info.height),
+            info.fps.round() as u32,
+            bit_rate,
+            !track_indices.is_empty(),
+        );
+        let audio_mode = if track_indices.is_empty() {
+            AudioExportMode::MuteAll
+        } else {
+            AudioExportMode::DownmixStereoAac {
+                track_indices: track_indices.clone(),
+                bitrate_kbps: plan.audio_kbps,
+            }
+        };
+        let written = write(audio_mode, true, Some(&plan))?;
+        let size = written.result.size_bytes;
+        if size <= max_bytes {
+            return Ok(written);
+        }
+        tracing::info!(size, max_bytes, ?plan, "clip still too large; trying again");
+        // As much lower as it was too large, and a little more.
+        bit_rate = (u128::from(bit_rate) * u128::from(max_bytes) * 92
+            / (u128::from(size.max(1)) * 100)) as u64;
+        progress.start_over();
+    }
+    Err(RetraceError::Media(format!(
+        "the encoder did not get the clip below {max_bytes} bytes"
+    )))
+}
+
+#[cfg(feature = "ffmpeg")]
+#[allow(clippy::too_many_arguments)]
+fn write_trim(
     src: &Path,
     dest: &Path,
     start_us: ClockUs,
     end_us: ClockUs,
     audio_mode: AudioExportMode,
     exact: bool,
+    fit: Option<&FitPlan>,
     progress: &TrimProgress,
-) -> Result<TrimResult, RetraceError> {
+) -> Result<WrittenTrim, RetraceError> {
     use std::collections::{HashMap, HashSet};
 
     use ffmpeg_next::ffi;
@@ -278,7 +405,7 @@ fn trim_clip_ffmpeg(
     use crate::ff::{
         AvPacketGuard, av_err, container_format_name, infer_container_from_path, init_ffmpeg,
         probe_duration_us, read_stream_title, rescale_from_us, rescale_to_us, set_stream_title,
-        write_header_for_container,
+        write_header_for_container, write_shareable_mp4_header,
     };
     use crate::reencode::VideoReencoder;
     use crate::{MonotonicDtsTracker, TempFileGuard};
@@ -400,6 +527,7 @@ fn trim_clip_ffmpeg(
                 &ictx,
                 video_stream_idx,
                 (start_us.0, end_us.0),
+                fit,
                 &mut octx,
             )?);
             0
@@ -471,7 +599,11 @@ fn trim_clip_ffmpeg(
         };
 
         // 3. Write output container header and capture post-header timebases.
-        write_header_for_container(&mut octx, out_container)?;
+        if fit.is_some() {
+            write_shareable_mp4_header(&mut octx)?;
+        } else {
+            write_header_for_container(&mut octx, out_container)?;
+        }
 
         let num_out_streams = octx.nb_streams() as usize;
         let mut out_tbs = Vec::with_capacity(num_out_streams);
@@ -721,17 +853,10 @@ fn trim_clip_ffmpeg(
     };
 
     drop(ictx);
-    if progress.is_cancelled() {
-        return Err(RetraceError::Cancelled);
-    }
-    guard.flush_to_disk();
-    guard.commit()?;
-    progress.reach(end_us.0, start_us.0, end_us.0);
-
-    let size_bytes = std::fs::metadata(dest)?.len();
+    let size_bytes = std::fs::metadata(guard.tmp_path())?.len();
     let duration_ms = (actual_end_us.saturating_sub(actual_start_us).max(0) as u64) / 1_000;
 
-    Ok(TrimResult {
+    let result = TrimResult {
         output_path: dest.to_path_buf(),
         actual_start_us: ClockUs(actual_start_us),
         actual_end_us: ClockUs(actual_end_us),
@@ -739,7 +864,8 @@ fn trim_clip_ffmpeg(
         size_bytes,
         audio_track_count,
         video_packet_count,
-    })
+    };
+    Ok(WrittenTrim { guard, result })
 }
 
 #[cfg(feature = "ffmpeg")]

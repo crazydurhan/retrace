@@ -12,15 +12,18 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use chrono::Local;
 use gpui_kit::RenderImage;
 use image::{Frame, RgbaImage};
 use retrace_core::{ClockUs, RetraceError, decimal, tr};
-use retrace_gallery::{ClipRecord, GalleryFilter, GalleryStore};
+use retrace_gallery::{ClipRecord, GalleryFilter, GalleryStore, parse_timestamp_from_filename};
 use retrace_media::{
     AudioExportMode, ClipDecoder, DecodedVideoFrame, LosslessTrimmer, ProbedAudioTrack,
-    TrimProgress,
+    TrimProgress, TrimVideo,
 };
 use smallvec::smallvec;
+
+use crate::library::recorded_at;
 
 /// Minimum allowed trim selection window in milliseconds (`500 ms`), unless the clip itself is
 /// shorter than `500 ms`.
@@ -28,6 +31,9 @@ pub const MIN_TRIM_WINDOW_MS: u64 = 500;
 
 /// Default target bitrate in kbps for single-track stereo AAC-LC audio downmix exports.
 pub const DEFAULT_DOWNMIX_BITRATE_KBPS: u32 = 192;
+
+/// What Discord accepts in one message without a subscription.
+pub const DISCORD_MAX_BYTES: u64 = 10_000_000;
 
 /// Largest frame that is drawn. Larger ones take too long to upload 60 times a second.
 pub const MAX_FRAME_SIZE: (u32, u32) = (2560, 1440);
@@ -288,35 +294,35 @@ pub fn format_timestamp_ms(ms: u64) -> String {
     }
 }
 
-/// Returns a non-clobbering sibling path for a trimmed output clip (`<stem>_trimmed.<ext>`,
-/// or `<stem>_trimmed_2.<ext>`, `<stem>_trimmed_3.<ext>`, ... if already present on disk).
-///
-/// Never returns `src` itself.
+/// Path for a trimmed copy next to `src`, such as `<stem>_trimmed.<ext>`, or
+/// `<stem>_trimmed_2.<ext>` if that is taken.
 pub fn next_trimmed_path(src: &Path) -> PathBuf {
+    let extension = src.extension().and_then(|ext| ext.to_str());
+    next_copy_path(src, "trimmed", extension.unwrap_or_default())
+}
+
+/// Path for a copy for Discord next to `src`. It is always an MP4.
+pub fn next_discord_path(src: &Path) -> PathBuf {
+    next_copy_path(src, "discord", "mp4")
+}
+
+/// A sibling of `src` that does not exist yet, with `suffix` added to the name.
+fn next_copy_path(src: &Path, suffix: &str, extension: &str) -> PathBuf {
     let stem = src
         .file_stem()
         .and_then(|s| s.to_str())
         .filter(|s| !s.is_empty())
         .unwrap_or("clip");
-    let ext = src
-        .extension()
-        .and_then(|e| e.to_str())
-        .filter(|e| !e.is_empty())
-        .unwrap_or("mp4");
-
-    let first = src.with_file_name(format!("{stem}_trimmed.{ext}"));
-    if first != src && !first.exists() {
-        return first;
-    }
-
-    let mut suffix = 2u32;
-    loop {
-        let candidate = src.with_file_name(format!("{stem}_trimmed_{suffix}.{ext}"));
-        if candidate != src && !candidate.exists() {
-            return candidate;
-        }
-        suffix = suffix.saturating_add(1);
-    }
+    let extension = if extension.is_empty() {
+        "mp4"
+    } else {
+        extension
+    };
+    std::iter::once(format!("{stem}_{suffix}.{extension}"))
+        .chain((2..).map(|number: u32| format!("{stem}_{suffix}_{number}.{extension}")))
+        .map(|name| src.with_file_name(name))
+        .find(|path| !path.exists())
+        .expect("there are more numbers than files")
 }
 
 /// Playback lifecycle state exposed in [`PlayerSnapshot`].
@@ -1638,8 +1644,9 @@ pub struct TrimRequest {
     pub start_us: ClockUs,
     pub end_us: ClockUs,
     pub audio_mode: AudioExportMode,
-    /// Whether it starts at exactly `start_us`, which encodes the video again.
-    pub exact: bool,
+    pub video: TrimVideo,
+    /// Whether the user named the source. The copy has the same name with an addition.
+    pub named: bool,
 }
 
 /// Writes the trimmed clip next to its source under a new name and registers it in `gallery.db`.
@@ -1648,17 +1655,42 @@ pub fn trim_and_register_clip(
     request: &TrimRequest,
     progress: &TrimProgress,
 ) -> Result<ClipRecord, RetraceError> {
+    let dest = match request.video {
+        TrimVideo::Fit { .. } => next_discord_path(&request.src),
+        TrimVideo::Copy | TrimVideo::Exact => next_trimmed_path(&request.src),
+    };
     let result = LosslessTrimmer::trim(
         &request.src,
-        &next_trimmed_path(&request.src),
+        &dest,
         request.start_us,
         request.end_us,
         request.audio_mode.clone(),
-        request.exact,
+        request.video,
         progress,
     )?;
     let mut store = GalleryStore::open(&data_dir.join("gallery.db"), &data_dir.join("thumbs"))?;
-    store.register_clip(&result.output_path, &request.app_name)
+    let mut clip = store.register_clip(&result.output_path, &request.app_name)?;
+    if request.named {
+        store.mark_named(clip.id)?;
+        clip.named = true;
+    }
+    Ok(clip)
+}
+
+/// Gives a clip and its file a name. The player must not have the file open.
+pub fn rename_clip(
+    data_dir: &Path,
+    clip: &ClipRecord,
+    name: &str,
+) -> Result<ClipRecord, RetraceError> {
+    let mut store = GalleryStore::open(&data_dir.join("gallery.db"), &data_dir.join("thumbs"))?;
+    // A time in the file name is local time. Without one, it has to be universal time.
+    let recorded = recorded_at(clip);
+    let created_at = parse_timestamp_from_filename(name).unwrap_or_else(|| {
+        let local = recorded.and_local_timezone(Local).earliest();
+        local.map_or(clip.created_at_unix, |local| local.timestamp())
+    });
+    store.rename_clip(clip.id, name, created_at)
 }
 
 /// Takes clips whose files are gone out of `gallery.db`.

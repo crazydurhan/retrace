@@ -2149,7 +2149,7 @@ fn render_hotkeys_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> imp
 }
 
 /// Keys on the Clips page and what they do. [`RetraceApp::handle_clips_key`] acts on them.
-fn clip_keys() -> [(&'static str, &'static str); 16] {
+fn clip_keys() -> [(&'static str, &'static str); 17] {
     [
         (
             tr("Space", "Boşluk"),
@@ -2188,6 +2188,7 @@ fn clip_keys() -> [(&'static str, &'static str); 16] {
         ),
         ("Ctrl+F", tr("Search", "Ara")),
         ("Ctrl+C", tr("Copy the file", "Dosyayı kopyala")),
+        ("F2", tr("Rename the clip", "Klibe ad ver")),
         ("K", tr("Always keep", "Hep sakla")),
         ("Delete", tr("Delete", "Sil")),
         (
@@ -2214,7 +2215,7 @@ fn clip_keys() -> [(&'static str, &'static str); 16] {
 
 fn render_clip_keys() -> impl IntoElement {
     let keys = clip_keys();
-    let columns = keys.chunks(keys.len() / 2).map(|keys| {
+    let columns = keys.chunks(keys.len().div_ceil(2)).map(|keys| {
         let rows = keys.iter().map(|&(keys, action)| {
             div()
                 .flex()

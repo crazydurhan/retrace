@@ -22,11 +22,11 @@ use retrace_ui::layout;
 use retrace_ui::library::{
     ClipSort, Library, LibraryView, Marks, Shelf, Slot, day_label, moment_label, recorded_at,
 };
-use retrace_ui::state::{format_bytes, format_clip_subtitle};
+use retrace_ui::state::{clip_title, format_bytes, format_clip_subtitle};
 use retrace_ui::theme;
 
 use crate::app::RetraceApp;
-use crate::views::clips::render_notices;
+use crate::views::clips::{render_notices, render_rename};
 use crate::views::motion::{self, Glide, Regroup, arrival, hover_fill, thumbnail};
 use crate::views::scroll::{WheelGlide, WheelLayer};
 use crate::views::widgets::{group_title, key, note, text_key};
@@ -389,6 +389,7 @@ pub fn render_grid(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoE
                 .px(px(padding))
                 .pt(px(theme::space_lg()))
                 .pb(px(theme::space_sm()))
+                .children(render_rename(app, cx))
                 .children(render_notices(app, cx))
                 .child(toolbar),
         )
@@ -657,7 +658,7 @@ fn render_row(
                         .text_sm()
                         .font_weight(FontWeight::SEMIBOLD)
                         .truncate()
-                        .child(clip.app_name.clone()),
+                        .child(clip_title(clip).to_string()),
                 )
                 .child(note(recorded_label(app, clip, today)).truncate())
                 .child(note(format_clip_subtitle(clip)).truncate()),
@@ -721,7 +722,7 @@ fn render_card(
                         .text_sm()
                         .font_weight(FontWeight::SEMIBOLD)
                         .truncate()
-                        .child(clip.app_name.clone()),
+                        .child(clip_title(clip).to_string()),
                 )
                 .child(note(recorded_label(app, clip, today)).flex_shrink_0()),
         )

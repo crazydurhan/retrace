@@ -10,7 +10,7 @@ use retrace_core::{
 };
 use retrace_media::{
     AudioExportMode, ClipDecoder, ClipMuxer, DecodedVideoFrame, LosslessTrimmer, Thumbnailer,
-    TrimProgress,
+    TrimProgress, TrimVideo,
 };
 
 fn detect_h264_encoder() -> &'static str {
@@ -844,27 +844,31 @@ fn exact_trim_starts_at_the_requested_frame() {
 fn trim_reports_progress_and_stops_without_leaving_a_file() {
     let dir = tempfile::tempdir().unwrap();
     let src = generate_ffmpeg_fixture_mp4(dir.path(), "source.mp4", 4, 1);
-    let trim = |name: &str, exact, progress: &TrimProgress| {
+    let trim = |name: &str, video, progress: &TrimProgress| {
         LosslessTrimmer::trim(
             &src,
             &dir.path().join(name),
             ClockUs(1_500_000),
             ClockUs(3_000_000),
             AudioExportMode::MuteAll,
-            exact,
+            video,
             progress,
         )
     };
-    for exact in [false, true] {
+    let max_bytes = 200_000;
+    for (name, video) in [
+        ("copy", TrimVideo::Copy),
+        ("exact", TrimVideo::Exact),
+        ("fit", TrimVideo::Fit { max_bytes }),
+    ] {
         let progress = TrimProgress::default();
         assert_eq!(progress.fraction(), 0.0);
-        let name = format!("done_{exact}.mp4");
-        trim(&name, exact, &progress).unwrap();
+        trim(&format!("{name}.mp4"), video, &progress).unwrap();
         assert_eq!(progress.fraction(), 1.0);
 
         let stopped = TrimProgress::default();
         stopped.cancel();
-        let err = trim("stopped.mp4", exact, &stopped).unwrap_err();
+        let err = trim("stopped.mp4", video, &stopped).unwrap_err();
         assert!(matches!(err, RetraceError::Cancelled), "{err}");
     }
     let mut names: Vec<_> = std::fs::read_dir(dir.path())
@@ -872,7 +876,72 @@ fn trim_reports_progress_and_stops_without_leaving_a_file() {
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
         .collect();
     names.sort();
-    assert_eq!(names, ["done_false.mp4", "done_true.mp4", "source.mp4"]);
+    assert_eq!(names, ["copy.mp4", "exact.mp4", "fit.mp4", "source.mp4"]);
+}
+
+#[test]
+fn a_clip_fits_a_size_limit_and_plays_everywhere() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("source.mkv");
+    // Noise is the hardest thing to encode, so the first attempt can be too large.
+    let made = Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i"])
+        .arg("testsrc2=size=1280x720:rate=60:duration=4,noise=alls=40:allf=t")
+        .args(["-f", "lavfi", "-i", "sine=frequency=440:duration=4"])
+        .args(["-f", "lavfi", "-i", "sine=frequency=880:duration=4"])
+        .args(["-map", "0:v", "-map", "1:a", "-map", "2:a", "-c:v"])
+        .args([detect_h264_encoder(), "-pix_fmt", "yuv420p"])
+        .args(["-b:v", "8M", "-g", "60", "-c:a", "aac"])
+        .arg(&src)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let fit = |name: &str, max_bytes| {
+        let dest = dir.path().join(name);
+        LosslessTrimmer::trim(
+            &src,
+            &dest,
+            ClockUs(500_000),
+            ClockUs(3_500_000),
+            AudioExportMode::DownmixStereoAac {
+                track_indices: vec![0, 1],
+                bitrate_kbps: 192,
+            },
+            TrimVideo::Fit { max_bytes },
+            &TrimProgress::default(),
+        )
+        .map(|result| {
+            let info = ClipDecoder::open(&dest, false).unwrap().probe_info();
+            (result, info)
+        })
+    };
+
+    let (result, info) = fit("small.mp4", 300_000).unwrap();
+    assert!(result.size_bytes <= 300_000, "{}", result.size_bytes);
+    assert!(result.size_bytes > 120_000, "{}", result.size_bytes);
+    // MKV rounds its times to milliseconds.
+    assert!((2_998..=3_000).contains(&result.duration_ms));
+    assert_eq!(info.codec_name, "h264");
+    assert_eq!(info.audio_tracks.len(), 1);
+    assert_eq!(info.height, 480);
+    assert_eq!(info.width % 2, 0);
+    assert!((info.fps - 30.0).abs() < 1.0, "{} fps", info.fps);
+    assert!((89..=91).contains(&result.video_packet_count));
+    // Chats read the length from the start of the file.
+    let bytes = std::fs::read(dir.path().join("small.mp4")).unwrap();
+    let at = |tag: &[u8]| bytes.windows(4).position(|window| window == tag);
+    assert!(at(b"moov").unwrap() < at(b"mdat").unwrap());
+    assert_eq!(at(b"moof"), None);
+
+    // With room to spare, nothing is taken away.
+    let (result, info) = fit("large.mp4", 10_000_000).unwrap();
+    assert!(result.size_bytes <= 10_000_000, "{}", result.size_bytes);
+    assert_eq!((info.width, info.height), (1280, 720));
+    assert!((info.fps - 60.0).abs() < 1.0, "{} fps", info.fps);
+
+    let err = fit("impossible.mp4", 20_000).unwrap_err();
+    assert!(matches!(err, RetraceError::InvalidArgument(_)), "{err}");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
 }
 
 /// Opening and closing encoders in parallel has locked up Media Foundation.

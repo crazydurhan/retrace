@@ -686,10 +686,24 @@ pub const fn short_backend_label(backend: EncoderBackendKind) -> &'static str {
     }
 }
 
-/// Formats a clip card's duration and size subtitle (e.g. `"01:00, 42 MB"`).
+/// The name that the user gave a clip.
+pub fn clip_name(clip: &ClipRecord) -> Option<&str> {
+    let stem = Path::new(&clip.file_name).file_stem()?.to_str()?;
+    clip.named.then_some(stem)
+}
+
+/// What a clip is called in the app: its name, or else the app it shows.
+pub fn clip_title(clip: &ClipRecord) -> &str {
+    clip_name(clip).unwrap_or(&clip.app_name)
+}
+
+/// Formats a clip card's duration and size subtitle (e.g. `"01:00, 42 MB"`). The app is part of it
+/// if the title is a name.
 pub fn format_clip_subtitle(clip: &ClipRecord) -> String {
+    let app = clip_name(clip).map(|_| format!("{}, ", clip.app_name));
     format!(
-        "{}, {}{}",
+        "{}{}, {}{}",
+        app.unwrap_or_default(),
         format_duration_ms(clip.duration_ms),
         format_bytes(clip.size_bytes),
         if clip.kept {

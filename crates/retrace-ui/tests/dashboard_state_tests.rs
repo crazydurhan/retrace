@@ -5,8 +5,8 @@ use retrace_core::{EncoderBackendKind, ReplayState, VideoCodec};
 use retrace_gallery::ClipRecord;
 use retrace_ipc::{EngineEvent, EngineTelemetry};
 use retrace_ui::state::{
-    AppTab, ConnectionStatus, MAX_RECENT_CLIPS, UiAppState, format_bytes, format_clip_subtitle,
-    format_duration_ms, format_resolution, format_span, short_backend_label,
+    AppTab, ConnectionStatus, MAX_RECENT_CLIPS, UiAppState, clip_title, format_bytes,
+    format_clip_subtitle, format_duration_ms, format_resolution, format_span, short_backend_label,
 };
 
 fn sample_rtx5060_telemetry(hdr_tonemap: bool, conflict_hotkey: Option<&str>) -> EngineTelemetry {
@@ -48,6 +48,7 @@ fn sample_clip(id: i64, app_name: &str, duration_ms: u64, size_bytes: u64) -> Cl
         thumbnail_path: None,
         recorded: true,
         kept: false,
+        named: false,
     }
 }
 
@@ -415,7 +416,16 @@ fn config_and_formatting_helpers() {
     );
 
     let clip = sample_clip(1, "Valorant", 60_000, 42 * 1024 * 1024);
+    assert_eq!(clip_title(&clip), "Valorant");
     assert_eq!(format_clip_subtitle(&clip), "01:00, 42 MB");
+
+    let named = ClipRecord {
+        named: true,
+        file_name: "Son ace.mp4".to_string(),
+        ..clip
+    };
+    assert_eq!(clip_title(&named), "Son ace");
+    assert_eq!(format_clip_subtitle(&named), "Valorant, 01:00, 42 MB");
 }
 
 #[test]

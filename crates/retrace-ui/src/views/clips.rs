@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use gpui_kit::component::Disableable;
 use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::input::Input;
 use gpui_kit::component::slider::Slider;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
@@ -16,7 +17,9 @@ use gpui_kit::{
 use retrace_core::tr;
 use retrace_ui::layout;
 use retrace_ui::player::{PlayerStatus, format_timestamp_ms};
-use retrace_ui::state::{format_clip_subtitle, format_duration_ms, format_resolution, track_label};
+use retrace_ui::state::{
+    clip_title, format_clip_subtitle, format_duration_ms, format_resolution, track_label,
+};
 use retrace_ui::theme;
 
 use crate::app::RetraceApp;
@@ -81,6 +84,7 @@ fn render_main_pane(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> AnyElemen
         .flex_col()
         .gap(px(theme::space_md()))
         .p(px(padding))
+        .children(render_rename(app, cx))
         .children(render_notices(app, cx))
         .child(render_video(app, video_height, cx))
         .child(render_timeline(
@@ -110,7 +114,7 @@ fn render_main_pane(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> AnyElemen
                 .flex()
                 .flex_col()
                 .gap(px(2.0))
-                .child(group_title(clip.app_name.clone()).truncate())
+                .child(group_title(clip_title(clip).to_string()).truncate())
                 .child(note(clip.file_name.clone()))
                 .child(note(format_clip_subtitle(clip)))
         }))
@@ -134,6 +138,35 @@ fn render_main_pane(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> AnyElemen
                 .child(scroll_area("clips-options-scroll", options)),
         )
         .into_any_element()
+}
+
+/// Asks for the name of a clip, above the player or the grid.
+pub fn render_rename(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> Option<impl IntoElement> {
+    app.renaming.clip.as_ref()?;
+    Some(
+        div()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap(px(theme::space_sm()))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .max_w(px(420.0))
+                    .child(Input::new(&app.renaming.input)),
+            )
+            .child(
+                key("save-name-btn", tr("Save name", "Adı kaydet"))
+                    .tooltip("Enter")
+                    .on_click(cx.listener(|this, _, window, cx| this.finish_rename(window, cx))),
+            )
+            .child(
+                text_key("cancel-name-btn", tr("Cancel", "Vazgeç"))
+                    .tooltip("Esc")
+                    .on_click(cx.listener(|this, _, window, cx| this.cancel_rename(window, cx))),
+            ),
+    )
 }
 
 /// What happened with the clips, above the player or the grid.
@@ -851,6 +884,15 @@ fn render_actions(
                 .gap(px(theme::space_sm()))
                 .child(trim)
                 .child(
+                    key("discord-btn", tr("Fit for Discord", "Discord'a sığdır"))
+                        .off_when(!can_trim)
+                        .tooltip(tr(
+                            "Makes a copy of the marked part under 10 MB, ready to paste",
+                            "İşaretli kısmın 10 MB altı bir kopyasını yapar, yapıştırman yeter",
+                        ))
+                        .on_click(cx.listener(|this, _, _, cx| this.fit_for_discord(cx))),
+                )
+                .child(
                     key("copy-clip-btn", tr("Copy file", "Dosyayı kopyala"))
                         .off_when(!has_clip)
                         .tooltip(tr(
@@ -868,6 +910,12 @@ fn render_actions(
                     text_key("reveal-clip-btn", tr("Show in folder", "Klasörde göster"))
                         .disabled(!has_clip)
                         .on_click(cx.listener(|this, _, _, cx| this.reveal_selected_clip(cx))),
+                )
+                .child(
+                    text_key("rename-clip-btn", tr("Rename", "Ad ver"))
+                        .disabled(!has_clip || app.trim_job.is_some())
+                        .tooltip("F2")
+                        .on_click(cx.listener(|this, _, window, cx| this.start_rename(window, cx))),
                 )
                 .children(selected.filter(|clip| app.can_keep(clip)).map(|clip| {
                     let label = if clip.kept {

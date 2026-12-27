@@ -6,8 +6,8 @@ use retrace_core::ClockUs;
 use retrace_media::{AudioExportMode, DecodedVideoFrame};
 use retrace_ui::player::{
     AudioSampleQueue, ClipPlayerController, ClipsFilterState, MIN_TRIM_WINDOW_MS, PlayerSnapshot,
-    PlayerStatus, TrimRangeState, format_timestamp_ms, frame_to_render_image, next_trimmed_path,
-    scale_f32_samples_into, strip_windows_verbatim_prefix,
+    PlayerStatus, TrimRangeState, format_timestamp_ms, frame_to_render_image, next_discord_path,
+    next_trimmed_path, scale_f32_samples_into, strip_windows_verbatim_prefix,
 };
 
 #[test]
@@ -529,4 +529,46 @@ fn clips_are_kept_and_deleted_together() {
     fs::create_dir_all(paths[3].join("in the way")).unwrap();
     assert!(delete_clips_from_store(dir.path(), &ids).is_err());
     assert_eq!(kept(&store)[3], Some(false));
+}
+
+#[test]
+fn a_copy_for_discord_is_an_mp4_with_a_name_of_its_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("CS2.mkv");
+    let first = next_discord_path(&src);
+    assert_eq!(first, dir.path().join("CS2_discord.mp4"));
+    fs::write(&first, b"1").unwrap();
+    assert_eq!(
+        next_discord_path(&src),
+        dir.path().join("CS2_discord_2.mp4")
+    );
+}
+
+#[cfg(feature = "ffmpeg")]
+#[test]
+fn a_clip_keeps_its_time_when_it_gets_a_name() {
+    use retrace_gallery::GalleryStore;
+    use retrace_ui::library::recorded_at;
+    use retrace_ui::player::rename_clip;
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("2026-12-22_20-00-00_CS2.mp4");
+    let made = std::process::Command::new("ffmpeg")
+        .args(["-loglevel", "error", "-f", "lavfi", "-i"])
+        .args(["testsrc2=size=160x90:rate=30:duration=1", "-c:v", "mpeg4"])
+        .arg(&file)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let data = dir.path().join("data");
+    let clip = GalleryStore::open(&data.join("gallery.db"), &data.join("thumbs"))
+        .unwrap()
+        .register_recorded_clip(&file, "CS2")
+        .unwrap();
+
+    let named = rename_clip(&data, &clip, "Son ace").unwrap();
+    assert_eq!(named.file_name, "Son ace.mp4");
+    assert_eq!(recorded_at(&named), recorded_at(&clip));
+    let dated = rename_clip(&data, &named, "2026-12-22_20-00-00_CS2").unwrap();
+    assert_eq!(recorded_at(&dated), recorded_at(&clip));
 }

@@ -17,6 +17,8 @@ use retrace_core::RetraceError;
 
 pub mod audio_downmix;
 pub mod decoder;
+#[cfg_attr(not(feature = "ffmpeg"), allow(dead_code))]
+mod fit;
 pub mod muxer;
 #[cfg(feature = "ffmpeg")]
 mod reencode;
@@ -24,9 +26,10 @@ pub mod thumbnail;
 pub mod trimmer;
 
 pub use decoder::{ClipDecoder, ClipProbeInfo, DecodedVideoFrame, ProbedAudioTrack};
+pub use fit::longest_that_fits_ms;
 pub use muxer::{ClipMuxer, SavedClipMeta};
 pub use thumbnail::Thumbnailer;
-pub use trimmer::{AudioExportMode, LosslessTrimmer, TrimProgress, TrimResult};
+pub use trimmer::{AudioExportMode, LosslessTrimmer, TrimProgress, TrimResult, TrimVideo};
 
 /// Temporary filename suffix used during atomic write-then-rename operations.
 ///
@@ -273,7 +276,7 @@ pub(crate) mod ff {
     };
 
     /// Crash-safe fragmented MP4 `movflags` option string.
-    pub(crate) const FMP4_MOVFLAGS: &str = "frag_keyframe+empty_moov+default_base_moof";
+    pub(crate) const FMP4_MOVFLAGS: &CStr = c"frag_keyframe+empty_moov+default_base_moof";
 
     /// Ensures FFmpeg global initialization has completed exactly once per process.
     pub(crate) fn init_ffmpeg() -> Result<(), RetraceError> {
@@ -479,18 +482,34 @@ pub(crate) mod ff {
         format!("Track {}", usize::from(track_index) + 1)
     }
 
+    /// Writes the header of an MP4 for a chat: its index is at the start and in one piece, which
+    /// players there need to show the length and to begin before the file is complete.
+    pub(crate) fn write_shareable_mp4_header(
+        octx: &mut ffmpeg_next::format::context::Output,
+    ) -> Result<(), RetraceError> {
+        write_header(octx, Some(c"+faststart"))
+    }
+
     /// Writes the container header to `octx`, applying crash-safe fMP4 `movflags` when
     /// `container == ContainerFormat::Fmp4`. Ensures the `AVDictionary` is always freed.
     pub(crate) fn write_header_for_container(
         octx: &mut ffmpeg_next::format::context::Output,
         container: ContainerFormat,
     ) -> Result<(), RetraceError> {
+        write_header(
+            octx,
+            (container == ContainerFormat::Fmp4).then_some(FMP4_MOVFLAGS),
+        )
+    }
+
+    fn write_header(
+        octx: &mut ffmpeg_next::format::context::Output,
+        movflags: Option<&CStr>,
+    ) -> Result<(), RetraceError> {
         let mut dict: *mut ffi::AVDictionary = ptr::null_mut();
-        if container == ContainerFormat::Fmp4 {
-            let c_val = CString::new(FMP4_MOVFLAGS)
-                .map_err(|_| RetraceError::Media("invalid movflags string".into()))?;
+        if let Some(flags) = movflags {
             let rc =
-                unsafe { ffi::av_dict_set(&raw mut dict, c"movflags".as_ptr(), c_val.as_ptr(), 0) };
+                unsafe { ffi::av_dict_set(&raw mut dict, c"movflags".as_ptr(), flags.as_ptr(), 0) };
             if rc < 0 {
                 unsafe { ffi::av_dict_free(&raw mut dict) };
                 return Err(av_err(rc, "av_dict_set(movflags)"));

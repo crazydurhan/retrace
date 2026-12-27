@@ -510,6 +510,7 @@ mod tests {
             thumbnail_path: None,
             recorded: true,
             kept: false,
+            named: false,
         }
     }
 

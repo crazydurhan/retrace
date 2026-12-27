@@ -15,8 +15,14 @@ use crate::app::RetraceApp;
 use crate::views::motion::{self, arrival};
 use crate::views::widgets::{heading, key, note, text_key};
 
-fn trimming_label(done: u32) -> String {
+fn trimming_label(app: &RetraceApp, done: u32) -> String {
     let done = percent(done);
+    if app.trims_for_discord() {
+        return tr!(
+            "Fitting for Discord {done}",
+            "Discord'a sığdırılıyor {done}"
+        );
+    }
     tr!("Trimming {done}", "Kırpılıyor {done}")
 }
 
@@ -65,8 +71,8 @@ pub fn render_trim_progress(
             .items_center()
             .gap(px(theme::space_sm()))
             .child(
-                progress_bar("trim-progress", done, Some(trimming_label(done)))
-                    .w(px(190.0))
+                progress_bar("trim-progress", done, Some(trimming_label(app, done)))
+                    .w(px(230.0))
                     .h(px(36.0)),
             )
             .child(cancel_key("cancel-trim-btn", cx)),
@@ -86,7 +92,7 @@ pub fn render_trim_status(
             .flex_shrink_0()
             .items_center()
             .mr(px(theme::space_lg()))
-            .child(div().text_sm().child(trimming_label(done)))
+            .child(div().text_sm().child(trimming_label(app, done)))
             .child(cancel_key("nav-cancel-trim-btn", cx)),
     )
 }
@@ -105,10 +111,7 @@ pub fn render_closing(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl In
             div()
                 .flex()
                 .flex_col()
-                .child(heading(tr(
-                    "Finishing your trimmed clip",
-                    "Kırpılan klip tamamlanıyor",
-                )))
+                .child(heading(tr("Finishing your clip", "Klibin tamamlanıyor")))
                 .child(note(tr(
                     "The window closes by itself when the clip is saved.",
                     "Klip kaydedilince pencere kendiliğinden kapanır.",
@@ -132,7 +135,7 @@ pub fn render_closing(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl In
                 .child(
                     text_key(
                         "discard-trim-btn",
-                        tr("Discard and close", "Kırpmayı bırak ve kapat"),
+                        tr("Discard and close", "Klibi bırak ve kapat"),
                     )
                     .on_click(cx.listener(|this, _, _, cx| this.cancel_trim(cx))),
                 ),

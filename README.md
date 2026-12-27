@@ -33,7 +33,9 @@ The yellow strip is the recording held in memory, with the present at the right 
 - Browse clips by day as a list or a grid, sort them, and find them by app or name.
 - Play and trim clips in the app. Trimming keeps the original quality, or re-encodes the video to start at the exact frame. It shows its progress, and closing the window does not lose it.
 - Choose which audio tracks to export, combined or separate.
+- Make a copy under 10 MB for Discord with one press. It is on the clipboard when it is ready.
 - Drag clips into a chat, or copy and paste them.
+- Give a clip a name. Its file gets the same name.
 - Select several clips to copy, keep, or delete together. For 8 seconds you can bring deleted clips back, and after that they are in the Recycle Bin.
 - Work with the keyboard. The keys are listed in the settings under Shortcuts.
 - Set a space limit, and the oldest clips are deleted as new ones arrive. It is off by default, and clips you keep are never deleted.

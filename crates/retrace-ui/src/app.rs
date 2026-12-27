@@ -38,6 +38,7 @@ use retrace_ui::updates::LastUpdate;
 use retrace_ui::window_state::WindowState;
 
 use crate::clip_actions::{Trash, UNDO_TIME, Undo};
+use crate::renaming::Renaming;
 use crate::settings_actions::{ReplacedSettings, SettingsInputs};
 use crate::trimming::TrimJob;
 use crate::updating::UpdateDownload;
@@ -180,6 +181,7 @@ pub struct RetraceApp {
     /// When the last arrow key moved the playback position, and where to.
     pub(crate) last_seek: Option<(Instant, u64)>,
     pub(crate) clips_search_input: Entity<InputState>,
+    pub(crate) renaming: Renaming,
     pub(crate) volume_slider: Entity<SliderState>,
     pub(crate) scrub_preview_ms: Option<u64>,
     pub(crate) timeline_drag: Option<TimelineDrag>,
@@ -378,6 +380,7 @@ impl RetraceApp {
             drag_out: None,
             last_seek: None,
             clips_search_input,
+            renaming: Renaming::new(window, cx),
             volume_slider,
             scrub_preview_ms: None,
             timeline_drag: None,

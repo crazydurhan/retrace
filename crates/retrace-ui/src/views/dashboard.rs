@@ -11,7 +11,9 @@ use retrace_core::{ReplayState, tr};
 use retrace_gallery::ClipRecord;
 use retrace_ui::layout::{self, ClipGrid};
 use retrace_ui::settings::HotkeyCaptureSlot;
-use retrace_ui::state::{ConnectionStatus, UiAppState, format_clip_subtitle, strip_share};
+use retrace_ui::state::{
+    ConnectionStatus, UiAppState, clip_title, format_clip_subtitle, strip_share,
+};
 use retrace_ui::theme;
 use retrace_ui::trouble::Remedy;
 use retrace_ui::updates::{self, LastUpdate};
@@ -569,7 +571,7 @@ fn render_clip_card(
                 .text_sm()
                 .font_weight(FontWeight::SEMIBOLD)
                 .truncate()
-                .child(clip.app_name.clone()),
+                .child(clip_title(clip).to_string()),
         )
         .child(note(format_clip_subtitle(clip)).truncate());
 

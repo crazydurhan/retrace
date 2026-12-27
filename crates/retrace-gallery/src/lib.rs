@@ -6,7 +6,7 @@
 
 use std::path::{Path, PathBuf};
 
-use retrace_core::RetraceError;
+use retrace_core::{RetraceError, sanitize_filename_component};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
@@ -54,6 +54,8 @@ pub struct ClipRecord {
     pub recorded: bool,
     /// Whether the user protected this clip from automatic deletion.
     pub kept: bool,
+    /// Whether the user named this clip. The name is its file name.
+    pub named: bool,
 }
 
 /// Persistent SQLite-backed clip gallery index and thumbnail cache manager.
@@ -162,6 +164,50 @@ impl GalleryStore {
             recorded: true,
             ..record
         })
+    }
+
+    /// Gives a clip and its file a name, which may have a number added if it is taken. Characters
+    /// that a file name cannot have are left out. `created_at_unix` replaces the old time, which
+    /// can be local time if it came from the old file name.
+    ///
+    /// Fails if nothing is left of the name, or while another program has the file open.
+    pub fn rename_clip(
+        &mut self,
+        id: i64,
+        name: &str,
+        created_at_unix: i64,
+    ) -> Result<ClipRecord, RetraceError> {
+        let clip = self
+            .get_clip(id)?
+            .ok_or_else(|| RetraceError::InvalidArgument(format!("there is no clip {id}")))?;
+        let name = sanitize_filename_component(name);
+        if name.is_empty() {
+            return Err(RetraceError::InvalidArgument(
+                "no usable character in the name".into(),
+            ));
+        }
+        let path = scanner::free_path(&clip.file_path, &name);
+        let file_name = path.file_name().and_then(|name| name.to_str());
+        let file_name = file_name.unwrap_or(&name);
+        db::rename_clip(
+            &mut self.conn,
+            id,
+            (&scanner::path_to_utf8(&path)?, file_name),
+            created_at_unix,
+            || Ok(std::fs::rename(&clip.file_path, &path)?),
+        )?;
+        Ok(ClipRecord {
+            file_name: file_name.to_string(),
+            created_at_unix,
+            named: true,
+            file_path: path.clone(),
+            ..clip
+        })
+    }
+
+    /// Marks a clip as named by the user, for a copy of a named clip.
+    pub fn mark_named(&self, id: i64) -> Result<(), RetraceError> {
+        db::mark_named(&self.conn, id)
     }
 
     /// Protects a clip from [`Self::delete_oldest_recorded`], or stops protecting it.

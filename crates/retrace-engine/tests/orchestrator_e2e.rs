@@ -13,9 +13,7 @@ use retrace_core::{
 use retrace_engine::chime::{
     EMBEDDED_ALERT_WAV, EMBEDDED_CHIME_WAV, parse_pcm16_wav, scale_pcm16_volume,
 };
-use retrace_engine::filename::{
-    render_clip_filename, sanitize_filename_component, unique_clip_path,
-};
+use retrace_engine::filename::{render_clip_filename, unique_clip_path};
 use retrace_engine::hotkey::{HotkeyKey, HotkeyModifiers, parse_hotkey_chord};
 use retrace_engine::orchestrator::{
     EngineHandle, EngineHardwareProvider, EngineOrchestrator, EngineOrchestratorOptions,
@@ -1064,7 +1062,7 @@ fn filename_sanitization_and_deduplication_handles_windows_edge_cases() {
 
     // Strips Windows forbidden chars <>:"/\|?* and ASCII control chars 0x00..=0x1F.
     let dirty = "Game<>:\"/\\|?*\x00\x07\x1FName...  ";
-    let clean = sanitize_filename_component(dirty);
+    let clean = retrace_core::sanitize_filename_component(dirty);
     assert!(!clean.chars().any(|c| "<>:\"/\\|?*".contains(c)));
     assert!(!clean.chars().any(|c| (c as u32) <= 0x1F));
     assert!(!clean.ends_with('.'));
@@ -1074,7 +1072,7 @@ fn filename_sanitization_and_deduplication_handles_windows_edge_cases() {
     for reserved in [
         "CON", "con", "PRN", "AUX", "NUL", "COM1", "COM9", "LPT1", "LPT9", "nul.txt",
     ] {
-        let sanitized = sanitize_filename_component(reserved);
+        let sanitized = retrace_core::sanitize_filename_component(reserved);
         let first_part = sanitized.split('.').next().unwrap_or("");
         assert_ne!(
             first_part.to_ascii_uppercase(),

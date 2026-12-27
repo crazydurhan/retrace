@@ -363,7 +363,7 @@ impl RetraceApp {
     }
 
     /// The clip in the player, or the highlighted one in the grid.
-    fn current_clip(&self) -> Option<i64> {
+    pub(crate) fn current_clip(&self) -> Option<i64> {
         if self.library.grid {
             self.library.cursor
         } else {
@@ -380,14 +380,14 @@ impl RetraceApp {
         }
     }
 
-    /// The clips with these IDs, wherever they are shown.
+    /// The clip with this ID, wherever it is shown.
+    pub(crate) fn clip_record(&self, id: i64) -> Option<ClipRecord> {
+        let selected = self.selected_clip.as_ref().filter(|clip| clip.id == id);
+        self.library.clips().get(id).or(selected).cloned()
+    }
+
     fn clip_records(&self, ids: &[i64]) -> Vec<ClipRecord> {
-        ids.iter()
-            .filter_map(|&id| {
-                let selected = self.selected_clip.as_ref().filter(|clip| clip.id == id);
-                self.library.clips().get(id).or(selected).cloned()
-            })
-            .collect()
+        ids.iter().filter_map(|&id| self.clip_record(id)).collect()
     }
 
     pub(crate) fn report(&mut self, problem: Problem) {
@@ -756,7 +756,7 @@ impl RetraceApp {
         let inside = |name: &str| contexts.iter().any(|context| context.contains(name));
         if inside("Input") {
             if key == "escape" && self.state.active_tab == AppTab::Clips {
-                self.hotkey_focus_handle.focus(window, cx);
+                self.cancel_rename(window, cx);
                 cx.stop_propagation();
             }
             return;
@@ -862,6 +862,7 @@ impl RetraceApp {
                     self.go_to(id, cx);
                 }
             }
+            "f2" => self.start_rename(window, cx),
             "k" => self.toggle_keep(self.chosen_clips(), cx),
             "delete" => self.delete_clips(self.chosen_clips(), cx),
             "f5" => self.refresh_gallery(true, cx),

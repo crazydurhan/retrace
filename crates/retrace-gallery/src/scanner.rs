@@ -70,7 +70,7 @@ pub fn parse_app_name_from_filename(file_name: &str) -> String {
         .unwrap_or(base_name);
 
     let without_ts = strip_timestamp_prefix(stem);
-    let cleaned = strip_trimmed_suffixes(without_ts).trim();
+    let cleaned = strip_copy_suffixes(without_ts).trim();
     if cleaned.is_empty() {
         FALLBACK_APP_NAME.to_string()
     } else {
@@ -167,6 +167,23 @@ pub(crate) fn thumbnail_cache_path(
         &mtime_nanos.to_le_bytes(),
     ]);
     thumb_cache_dir.join(format!("{hash:032x}.jpg"))
+}
+
+/// Where a clip goes when it is called `name`: next to its old place, with a number if another
+/// file has the name.
+pub(crate) fn free_path(clip: &Path, name: &str) -> PathBuf {
+    let extension = clip.extension().and_then(|ext| ext.to_str());
+    let extension = extension.unwrap_or("mp4");
+    let own = std::fs::canonicalize(clip).ok();
+    // Changing only the case of a name leads to the same file on Windows.
+    let free = |path: &PathBuf| {
+        !path.exists() || (own.is_some() && std::fs::canonicalize(path).ok() == own)
+    };
+    std::iter::once(format!("{name}.{extension}"))
+        .chain((2..).map(|number: u32| format!("{name} ({number}).{extension}")))
+        .map(|file_name| clip.with_file_name(file_name))
+        .find(free)
+        .expect("there are more numbers than files")
 }
 
 /// Removes a file if it exists, treating [`ErrorKind::NotFound`] as `Ok(())`.
@@ -563,33 +580,29 @@ fn strip_timestamp_prefix(stem: &str) -> &str {
         .unwrap_or(rest)
 }
 
-/// Repeatedly strips trailing `_trimmed` or `_trimmed_<digits>` suffixes (case-insensitive).
-fn strip_trimmed_suffixes(mut s: &str) -> &str {
-    const SUFFIX: &[u8] = b"_trimmed";
-
-    loop {
-        let bytes = s.as_bytes();
-        let next = if let Some((prefix, tail)) = s.rsplit_once('_')
-            && !tail.is_empty()
-            && tail.bytes().all(|b| b.is_ascii_digit())
-            && prefix.len() >= SUFFIX.len()
-            && prefix.as_bytes()[prefix.len() - SUFFIX.len()..].eq_ignore_ascii_case(SUFFIX)
-        {
-            Some(&prefix[..prefix.len() - SUFFIX.len()])
-        } else if bytes.len() >= SUFFIX.len()
-            && bytes[bytes.len() - SUFFIX.len()..].eq_ignore_ascii_case(SUFFIX)
-        {
-            Some(&s[..bytes.len() - SUFFIX.len()])
-        } else {
-            None
-        };
-
-        match next {
-            Some(trimmed) => s = trimmed,
-            None => break,
-        }
+/// Repeatedly strips what Retrace adds to the names of copies: `_trimmed` and `_discord`, with or
+/// without a number (case-insensitive).
+fn strip_copy_suffixes(mut s: &str) -> &str {
+    while let Some(shorter) = strip_suffix(s, b"_trimmed").or_else(|| strip_suffix(s, b"_discord"))
+    {
+        s = shorter;
     }
     s
+}
+
+fn strip_suffix<'a>(s: &'a str, suffix: &[u8]) -> Option<&'a str> {
+    let stem = match s.rsplit_once('_') {
+        Some((stem, number))
+            if !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            stem
+        }
+        _ => s,
+    };
+    let end = stem.len().checked_sub(suffix.len())?;
+    stem.as_bytes()[end..]
+        .eq_ignore_ascii_case(suffix)
+        .then(|| &stem[..end])
 }
 
 /// Parses and validates a `YYYY-MM-DD_HH-MM-SS` prefix at the start of `stem`.
