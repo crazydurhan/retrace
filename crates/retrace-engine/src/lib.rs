@@ -18,7 +18,7 @@ pub use chime::{
 };
 pub use filename::{
     FALLBACK_APP_NAME, is_windows_reserved_name, render_clip_filename, render_clip_stem,
-    sanitize_filename_component, unique_clip_path, unique_clip_path_avoiding,
+    sanitize_filename_component, unique_clip_path,
 };
 pub use hotkey::{
     HotkeyAction, HotkeyChord, HotkeyEvent, HotkeyKey, HotkeyModifiers, parse_hotkey_chord,

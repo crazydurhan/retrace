@@ -1,7 +1,6 @@
 //! Platform-independent background replay engine orchestrator, multi-client IPC server,
 //! non-blocking clip flush pipeline, gallery registration, and live telemetry state.
 
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
@@ -22,7 +21,7 @@ use retrace_ipc::{
 use retrace_media::ClipMuxer;
 use tokio::sync::{broadcast, watch};
 
-use crate::filename::unique_clip_path_avoiding;
+use crate::filename::unique_clip_path;
 
 /// Capacity of the internal [`EngineEvent`] broadcast bus shared across all connected IPC clients.
 const EVENT_BUS_CAPACITY: usize = 256;
@@ -185,20 +184,11 @@ struct EngineState {
     hardware: Arc<dyn EngineHardwareProvider>,
     event_tx: broadcast::Sender<EngineEvent>,
     telemetry: Arc<RwLock<EngineTelemetry>>,
-    in_flight_paths: Arc<Mutex<HashSet<PathBuf>>>,
+    /// Held while recording starts or stops, so that the hardware and the reported state agree.
+    lifecycle: Mutex<()>,
+    /// Held while a clip is written. Several at once would only slow each other and the game down.
+    save_turn: Arc<Mutex<()>>,
     shutdown_tx: watch::Sender<bool>,
-}
-
-struct InFlightPathGuard {
-    set: Arc<Mutex<HashSet<PathBuf>>>,
-    path: PathBuf,
-}
-
-impl Drop for InFlightPathGuard {
-    fn drop(&mut self) {
-        let mut guard = self.set.lock().unwrap_or_else(|e| e.into_inner());
-        guard.remove(&self.path);
-    }
 }
 
 impl EngineState {
@@ -287,6 +277,29 @@ impl EngineState {
     }
 
     fn start_buffer(&self) -> Result<(), RetraceError> {
+        let _lifecycle = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+        self.start_buffer_locked()
+    }
+
+    fn stop_buffer(&self) -> Result<(), RetraceError> {
+        let _lifecycle = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+        self.stop_buffer_locked()
+    }
+
+    fn toggle_buffer(&self) -> Result<ReplayState, RetraceError> {
+        let _lifecycle = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+        if self.is_stopped() {
+            self.start_buffer_locked()?;
+            if !*self.shutdown_tx.borrow() {
+                return Ok(ReplayState::Buffering);
+            }
+        } else {
+            self.stop_buffer_locked()?;
+        }
+        Ok(ReplayState::Stopped)
+    }
+
+    fn start_buffer_locked(&self) -> Result<(), RetraceError> {
         if *self.shutdown_tx.borrow() {
             return Ok(());
         }
@@ -310,7 +323,7 @@ impl EngineState {
         Ok(())
     }
 
-    fn stop_buffer(&self) -> Result<(), RetraceError> {
+    fn stop_buffer_locked(&self) -> Result<(), RetraceError> {
         self.hardware.stop_buffer()?;
         {
             let mut rb = self.ring_buffer.lock().unwrap_or_else(|e| e.into_inner());
@@ -464,12 +477,11 @@ impl EngineState {
         };
 
         let hardware = Arc::clone(&self.hardware);
-        let in_flight_paths = Arc::clone(&self.in_flight_paths);
+        let save_turn = Arc::clone(&self.save_turn);
         let gallery = Arc::clone(&self.gallery);
 
-        // Keep filesystem I/O, active-app probing, and InFlightPathGuard strictly inside
-        // spawn_blocking so Tokio workers never block and cancelling the awaiting future never
-        // releases the reserved filename while ClipMuxer is still writing.
+        // Everything that can block runs inside spawn_blocking. That also keeps the turn until the
+        // clip is written, even when the caller stops waiting for it.
         let saved_meta =
             tokio::task::spawn_blocking(move || -> Result<SavedReplayInfo, RetraceError> {
                 let raw_app_name = hardware.active_app_name();
@@ -482,27 +494,13 @@ impl EngineState {
                     }
                 };
 
+                let pressed_at = Local::now().naive_local();
+
+                // The clip and its name are already those of the moment the key was pressed.
+                let _turn = save_turn.lock().unwrap_or_else(|e| e.into_inner());
                 std::fs::create_dir_all(&output_dir)?;
-
-                let now = Local::now().naive_local();
-                let (dest_path, _path_guard) = {
-                    let mut reserved = in_flight_paths.lock().unwrap_or_else(|e| e.into_inner());
-                    let path = unique_clip_path_avoiding(
-                        &output_dir,
-                        &template,
-                        &app_name,
-                        container,
-                        now,
-                        &reserved,
-                    );
-                    reserved.insert(path.clone());
-                    let guard = InFlightPathGuard {
-                        set: Arc::clone(&in_flight_paths),
-                        path: path.clone(),
-                    };
-                    (path, guard)
-                };
-
+                let dest_path =
+                    unique_clip_path(&output_dir, &template, &app_name, container, pressed_at);
                 let meta = ClipMuxer::write_snapshot_atomic(&snapshot, container, &dest_path)?;
                 {
                     let mut store = gallery.lock().unwrap_or_else(|e| e.into_inner());
@@ -723,22 +721,7 @@ impl EngineHandle {
         if self.is_shutdown_requested() {
             return Ok(ReplayState::Stopped);
         }
-        let current = self
-            .state
-            .telemetry
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .state;
-        if current == ReplayState::Stopped {
-            self.start_buffer()?;
-            if self.is_shutdown_requested() {
-                return Ok(ReplayState::Stopped);
-            }
-            Ok(ReplayState::Buffering)
-        } else {
-            self.stop_buffer()?;
-            Ok(ReplayState::Stopped)
-        }
+        self.state.toggle_buffer()
     }
 
     /// Toggles buffering on a blocking pool thread without stalling async worker threads.
@@ -847,7 +830,8 @@ impl EngineOrchestrator {
             hardware: options.hardware,
             event_tx,
             telemetry: Arc::new(RwLock::new(initial_telemetry)),
-            in_flight_paths: Arc::new(Mutex::new(HashSet::new())),
+            lifecycle: Mutex::new(()),
+            save_turn: Arc::new(Mutex::new(())),
             shutdown_tx,
         });
 

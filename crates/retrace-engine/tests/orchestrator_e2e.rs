@@ -454,11 +454,15 @@ impl TestEngineHarness {
 
     #[cfg(feature = "ffmpeg")]
     async fn feed_seconds(&self, secs: u32) {
+        self.feed_seconds_at(10_000_000, secs);
+    }
+
+    #[cfg(feature = "ffmpeg")]
+    fn feed_seconds_at(&self, base_pts_us: i64, secs: u32) {
         let fixture = build_h264_aac_fixture();
         let fps = 30u32;
         let frame_dur_us = 33_333u32;
         let video_count = (secs as usize * fps as usize).min(fixture.video_frames.len());
-        let base_pts_us: i64 = 10_000_000;
 
         for (idx, (data, is_keyframe)) in fixture.video_frames.iter().enumerate().take(video_count)
         {
@@ -1269,6 +1273,138 @@ async fn shutdown_prevents_start_and_toggle_buffer_from_restarting_hardware() {
     );
     assert_eq!(env.handle.get_status().state, ReplayState::Stopped);
 
+    env.shutdown().await;
+}
+
+/// Recording hardware that takes long enough to start for another call to get in between.
+#[derive(Default)]
+struct SlowHardwareProvider {
+    recording: std::sync::atomic::AtomicBool,
+}
+
+impl SlowHardwareProvider {
+    fn is_recording(&self) -> bool {
+        self.recording.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+impl EngineHardwareProvider for SlowHardwareProvider {
+    fn start_buffer(&self) -> Result<(), retrace_core::RetraceError> {
+        std::thread::sleep(Duration::from_millis(200));
+        self.recording
+            .store(true, std::sync::atomic::Ordering::Release);
+        Ok(())
+    }
+
+    fn stop_buffer(&self) -> Result<(), retrace_core::RetraceError> {
+        self.recording
+            .store(false, std::sync::atomic::Ordering::Release);
+        Ok(())
+    }
+}
+
+async fn start_with_slow_hardware() -> (TestEngineHarness, Arc<SlowHardwareProvider>) {
+    let hw = Arc::new(SlowHardwareProvider::default());
+    let env = TestEngineHarness::start_with_options(
+        ContainerFormat::Fmp4,
+        "Game",
+        Some(hw.clone()),
+        None,
+    )
+    .await;
+    env.handle.set_replay_state(ReplayState::Stopped, None);
+    (env, hw)
+}
+
+#[tokio::test]
+async fn a_stop_during_a_start_never_leaves_a_hidden_recording() {
+    let (env, hw) = start_with_slow_hardware().await;
+    let stop_soon = async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        env.handle.stop_buffer_async().await
+    };
+    let (started, stopped) = tokio::join!(env.handle.start_buffer_async(), stop_soon);
+    started.unwrap();
+    stopped.unwrap();
+
+    assert_eq!(env.handle.get_status().state, ReplayState::Stopped);
+    assert!(!hw.is_recording(), "still recording while it says stopped");
+    env.shutdown().await;
+}
+
+#[tokio::test]
+async fn two_quick_presses_of_the_toggle_key_end_where_they_began() {
+    let (env, hw) = start_with_slow_hardware().await;
+    let (first, second) = tokio::join!(
+        env.handle.toggle_buffer_async(),
+        env.handle.toggle_buffer_async()
+    );
+    let mut reported = [first.unwrap(), second.unwrap()];
+    reported.sort_by_key(|state| *state == ReplayState::Stopped);
+
+    assert_eq!(reported, [ReplayState::Buffering, ReplayState::Stopped]);
+    assert_eq!(env.handle.get_status().state, ReplayState::Stopped);
+    assert!(!hw.is_recording());
+    env.shutdown().await;
+}
+
+/// The screen was locked in between, for less than the length of the replay and for much longer.
+#[cfg(feature = "ffmpeg")]
+#[tokio::test]
+async fn a_clip_does_not_contain_the_time_the_screen_was_locked() {
+    for (locked_secs, expected_ms) in [(30, 6_000), (8 * 3600, 3_000)] {
+        let env = TestEngineHarness::start_with_mock_h264_aac_stream().await;
+        env.feed_seconds_at(10_000_000, 3);
+        env.feed_seconds_at((13 + locked_secs) * 1_000_000, 3);
+
+        let saved = env.handle.trigger_save_replay(None).await.unwrap();
+        assert!(
+            saved.duration_ms.abs_diff(expected_ms) < 200,
+            "locked for {locked_secs} s: the clip is {} ms long",
+            saved.duration_ms
+        );
+        env.shutdown().await;
+    }
+}
+
+#[cfg(feature = "ffmpeg")]
+#[tokio::test(flavor = "multi_thread")]
+async fn clips_are_written_one_at_a_time() {
+    let env = TestEngineHarness::start_with_mock_h264_aac_stream().await;
+    env.feed_seconds(3).await;
+    let dir = env.handle.get_config().replay.output_dir;
+
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let watcher = std::thread::spawn({
+        let done = Arc::clone(&done);
+        move || {
+            let mut most = 0;
+            while !done.load(std::sync::atomic::Ordering::Acquire) {
+                let unfinished = std::fs::read_dir(&dir)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "tmp"))
+                    .count();
+                most = most.max(unfinished);
+            }
+            most
+        }
+    });
+    let saves: Vec<_> = (0..12)
+        .map(|_| {
+            let handle = env.handle.clone();
+            tokio::spawn(async move { handle.trigger_save_replay(Some(2)).await })
+        })
+        .collect();
+    let mut paths = std::collections::HashSet::new();
+    for save in saves {
+        paths.insert(save.await.unwrap().unwrap().path);
+    }
+    done.store(true, std::sync::atomic::Ordering::Release);
+
+    assert_eq!(paths.len(), 12, "every press makes a clip of its own");
+    assert_eq!(watcher.join().unwrap(), 1);
     env.shutdown().await;
 }
 

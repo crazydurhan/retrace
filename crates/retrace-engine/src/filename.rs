@@ -1,7 +1,6 @@
 //! Cross-platform clip filename rendering, strict Windows NTFS sanitization, and atomic
 //! deduplication (`_2`, `_3`, ...).
 
-use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
@@ -167,19 +166,6 @@ pub fn unique_clip_path(
     container: ContainerFormat,
     timestamp: NaiveDateTime,
 ) -> PathBuf {
-    let empty = HashSet::new();
-    unique_clip_path_avoiding(output_dir, template, app_name, container, timestamp, &empty)
-}
-
-/// Same as [`unique_clip_path`], additionally avoiding any in-flight paths present in `reserved`.
-pub fn unique_clip_path_avoiding(
-    output_dir: &Path,
-    template: &str,
-    app_name: &str,
-    container: ContainerFormat,
-    timestamp: NaiveDateTime,
-    reserved: &HashSet<PathBuf>,
-) -> PathBuf {
     let base_stem = render_clip_stem(template, app_name, timestamp);
     let ext = container.extension();
 
@@ -196,7 +182,7 @@ pub fn unique_clip_path_avoiding(
         tmp_name.push(TEMP_FILE_SUFFIX);
         let tmp_candidate = output_dir.join(tmp_name);
 
-        if !candidate.exists() && !tmp_candidate.exists() && !reserved.contains(&candidate) {
+        if !candidate.exists() && !tmp_candidate.exists() {
             return candidate;
         }
         suffix = suffix.saturating_add(1);
