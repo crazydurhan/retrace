@@ -12,19 +12,19 @@ use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::select::{SelectEvent, SelectState};
 use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::{
-    AppContext, Bounds, Context, Entity, FocusHandle, InteractiveElement, IntoElement,
-    KeyDownEvent, ParentElement, Pixels, Point, Render, RenderImage, ScrollStrategy, Size,
-    StatefulInteractiveElement, Styled, Subscription, Task, UniformListScrollHandle, Window,
-    WindowBounds, div, point, px,
+    Animation, AnimationExt, AppContext, Bounds, Context, DismissEvent, Entity, FocusHandle,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseMoveEvent, ParentElement, Pixels, Point,
+    Render, RenderImage, Size, SpringAnimation, StatefulInteractiveElement, Styled, Subscription,
+    Task, Window, WindowBounds, div, point, px, relative,
 };
 use retrace_gallery::ClipRecord;
 use retrace_ipc::{IpcRequest, IpcResponse};
 use retrace_ui::ipc_client::{IpcBridge, IpcIncoming};
 use retrace_ui::layout;
+use retrace_ui::library::LibraryView;
 use retrace_ui::player::{
     ClipPlayerController, ClipsFilterState, PlayerSnapshot, PlayerStatus, TrimRangeState,
-    copy_file_to_clipboard, delete_clip_from_store, load_gallery_snapshot, reveal_in_file_manager,
-    set_clip_kept, trim_and_register_clip,
+    trim_and_register_clip,
 };
 use retrace_ui::settings::{
     HardwareInventory, HotkeyAvailabilityState, HotkeyCaptureOutcome, HotkeyCaptureSlot,
@@ -32,18 +32,18 @@ use retrace_ui::settings::{
 };
 use retrace_ui::state::{
     AppTab, ConnectionStatus, UiAppState, default_data_dir, format_bytes, format_duration_ms,
-    load_recent_clips_from_store,
 };
 use retrace_ui::theme;
 use retrace_ui::window_state::WindowState;
 
-use crate::views::clips::{AppChoices, app_choices, render_clips, render_fullscreen_player};
+use crate::clip_actions::{Trash, UNDO_TIME};
+use crate::views::clips::{render_clips, render_fullscreen_player};
 use crate::views::dashboard::render_dashboard;
+use crate::views::library::{AppChoices, Browser, DragOut, SortChoice, app_choices, render_grid};
 use crate::views::motion::{self, Flight, Glide, PlaybackMark, Shift, Thumbnails};
 use crate::views::notices::NoticeBoard;
-use crate::views::scroll::WheelGlide;
 use crate::views::settings::render_settings;
-use crate::views::widgets::mark;
+use crate::views::widgets::{mark, text_key};
 
 /// Interval used to drain incoming IPC messages onto the GPUI loop.
 const IPC_POLL_INTERVAL: Duration = Duration::from_millis(30);
@@ -71,35 +71,40 @@ pub(crate) enum TimelineDrag {
     Playhead,
 }
 
+/// What fills the window below the tabs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Page {
+    pub tab: AppTab,
+    /// Whether the player fills the window and hides the tabs.
+    pub fullscreen: bool,
+    /// Whether the Clips page shows the grid.
+    pub grid: bool,
+}
+
 /// Root GPUI view hosting the navigation chrome, background IPC bridge, clip gallery/player,
 /// and active tab view.
 pub struct RetraceApp {
     /// Decoupled view-model state driving all views.
     pub state: UiAppState,
     ipc: Option<IpcBridge>,
-    data_dir: PathBuf,
+    pub(crate) data_dir: PathBuf,
     _ipc_poller: Option<Task<()>>,
     _player_poller: Option<Task<()>>,
-    _gallery_task: Option<Task<()>>,
-    _clips_query_task: Option<Task<()>>,
+    pub(crate) _gallery_task: Option<Task<()>>,
+    pub(crate) _clips_query_task: Option<Task<()>>,
     _trim_task: Option<Task<()>>,
-    _delete_task: Option<Task<()>>,
     /// Set once this window has looked for a new version.
     _update_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 
     // Clip Gallery, D3D11VA Player & Trimmer state
     pub(crate) clips_filter: ClipsFilterState,
-    pub(crate) clips_list: Vec<ClipRecord>,
+    pub(crate) library: Browser,
     /// Every app with clips and how many it has.
     pub(crate) clips_apps: Vec<(String, u64)>,
     pub(crate) clips_app_select: Entity<SelectState<AppChoices>>,
     /// Whether [`Self::clips_app_select`] still has to take over the apps or the filter.
-    clips_app_select_stale: bool,
-    pub(crate) clips_scroll: UniformListScrollHandle,
-    pub(crate) clips_wheel: WheelGlide,
-    pub(crate) clips_glide: Glide,
-    pub(crate) clips_shift: Option<Shift>,
+    pub(crate) clips_app_select_stale: bool,
     pub(crate) clips_notices: NoticeBoard,
     pub(crate) clips_loading: bool,
     pub(crate) selected_clip: Option<ClipRecord>,
@@ -110,8 +115,7 @@ pub struct RetraceApp {
     /// When the first frame of the selected clip came.
     pub(crate) player_frame_since: Option<Instant>,
     pending_drop_images: Vec<Arc<RenderImage>>,
-    /// The page on screen, and whether it is the full-screen player.
-    page: (AppTab, bool),
+    pub(crate) page: Page,
     page_since: Instant,
     /// The side that the page came from, see [`motion::page`].
     page_from: f32,
@@ -123,7 +127,7 @@ pub struct RetraceApp {
     pub(crate) recent_shift: Option<Shift>,
     pub(crate) thumbnails: Thumbnails,
     /// The thumbnail on its way to the player.
-    flight: Option<Flight>,
+    pub(crate) flight: Option<Flight>,
     pub(crate) playback_mark: Option<PlaybackMark>,
     /// Counts motions, so that each has its own id.
     motions: usize,
@@ -141,16 +145,25 @@ pub struct RetraceApp {
     _window_state_task: Option<Task<()>>,
     pub(crate) clips_status_banner: Option<(bool, String)>,
     pub(crate) trim_in_flight: bool,
-    pub(crate) delete_confirm_id: Option<i64>,
+    /// Deleted clips that can still come back.
+    pub(crate) trash: Option<Trash>,
+    /// Clips whose files are on their way to the Recycle Bin.
+    pub(crate) deleting: Vec<ClipRecord>,
+    /// Number and motion of the last deleted clips, kept while the way back leaves.
+    last_undoable: Cell<(usize, usize)>,
+    /// The clip under the pressed pointer.
+    pub(crate) drag_out: Option<DragOut>,
+    /// When the last arrow key moved the playback position, and where to.
+    pub(crate) last_seek: Option<(Instant, u64)>,
     pub(crate) clips_search_input: Entity<InputState>,
     pub(crate) volume_slider: Entity<SliderState>,
     pub(crate) scrub_preview_ms: Option<u64>,
     pub(crate) timeline_drag: Option<TimelineDrag>,
     /// Window bounds of the clip timeline, recorded on every layout for hit testing.
     pub(crate) timeline_bounds: Rc<Cell<Bounds<Pixels>>>,
-    clips_synced_once: bool,
+    pub(crate) clips_synced_once: bool,
     /// When set, the next gallery reload automatically selects and loads this clip ID.
-    pending_select_clip_id: Option<i64>,
+    pub(crate) pending_select_clip_id: Option<i64>,
 
     // Settings Editor state, text inputs, and interactive hotkey capture
     pub(crate) settings: SettingsEditorState,
@@ -206,9 +219,8 @@ impl RetraceApp {
                 if matches!(event, InputEvent::Change) {
                     let query = input.read(cx).value().to_string();
                     if query != this.clips_filter.search_query {
-                        this.clips_scroll.scroll_to_item(0, ScrollStrategy::Top);
                         this.clips_filter.set_search_query(query);
-                        this.refresh_gallery(false, cx);
+                        this.apply_filter(cx);
                     }
                 }
             },
@@ -221,6 +233,17 @@ impl RetraceApp {
             |this, _, event: &SelectEvent<AppChoices>, cx| {
                 let SelectEvent::Confirm(app) = event;
                 this.set_clips_app_filter(app.clone().flatten(), cx);
+            },
+        );
+
+        let view = LibraryView::load(&data_dir);
+        let sort_select = Browser::sort_select(view.sort, window, cx);
+        let sort_sub = cx.subscribe(
+            &sort_select,
+            |this, _, event: &SelectEvent<Vec<SortChoice>>, cx| {
+                if let SelectEvent::Confirm(Some(sort)) = event {
+                    this.set_clips_sort(*sort, cx);
+                }
             },
         );
 
@@ -259,17 +282,35 @@ impl RetraceApp {
             cx.new(|cx| InputState::new(window, cx).placeholder("e.g. Music.exe"));
         let hotkey_focus_handle = cx.focus_handle();
 
-        let mut subscriptions = vec![search_sub, app_select_sub, vol_sub];
+        let mut subscriptions = vec![search_sub, app_select_sub, sort_sub, vol_sub];
+        // After a choice, keys go to the page again.
+        subscriptions.push(cx.subscribe_in(
+            &clips_app_select,
+            window,
+            |this, _, _: &DismissEvent, window, cx| this.hotkey_focus_handle.focus(window, cx),
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &sort_select,
+            window,
+            |this, _, _: &DismissEvent, window, cx| this.hotkey_focus_handle.focus(window, cx),
+        ));
         subscriptions.push(cx.observe_window_bounds(window, |this, window, cx| {
             this.remember_window(window, cx);
         }));
-        subscriptions.push(cx.observe_window_activation(window, |_, window, cx| {
+        subscriptions.push(cx.observe_window_activation(window, |this, window, cx| {
             motion::follow_window(window, cx);
+            // The files may have changed while the user was in another program.
+            if window.is_window_active() && this.state.active_tab == AppTab::Clips {
+                this.refresh_gallery(true, cx);
+            }
         }));
         motion::follow_window(window, cx);
         let app = cx.weak_entity();
         window.on_window_should_close(cx, move |_, cx| {
-            let _ = app.update(cx, |app, _| app.save_window_state());
+            let _ = app.update(cx, |app, _| {
+                app.save_window_state();
+                app.empty_trash_now();
+            });
             true
         });
         hotkey_focus_handle.focus(window, cx);
@@ -327,8 +368,6 @@ impl RetraceApp {
         let player = ClipPlayerController::new();
         let player_snapshot = player.snapshot();
 
-        let clips_scroll = UniformListScrollHandle::new();
-        let clips_wheel = WheelGlide::new(clips_scroll.0.borrow().base_handle.clone());
         let mut app = Self {
             state,
             ipc,
@@ -338,18 +377,13 @@ impl RetraceApp {
             _gallery_task: None,
             _clips_query_task: None,
             _trim_task: None,
-            _delete_task: None,
             _update_task: None,
             _subscriptions: subscriptions,
             clips_filter: ClipsFilterState::default(),
-            clips_list: Vec::new(),
+            library: Browser::new(view, sort_select),
             clips_apps: Vec::new(),
             clips_app_select,
             clips_app_select_stale: false,
-            clips_wheel,
-            clips_scroll,
-            clips_glide: Glide::default(),
-            clips_shift: None,
             clips_notices: NoticeBoard::default(),
             clips_loading: false,
             selected_clip: None,
@@ -358,7 +392,7 @@ impl RetraceApp {
             player_snapshot,
             player_frame: None,
             player_frame_since: None,
-            page: (AppTab::Dashboard, false),
+            page: Page::default(),
             page_since: Instant::now(),
             page_from: 0.0,
             nav_glide: Glide::default(),
@@ -381,7 +415,11 @@ impl RetraceApp {
             _window_state_task: None,
             clips_status_banner: None,
             trim_in_flight: false,
-            delete_confirm_id: None,
+            trash: None,
+            deleting: Vec::new(),
+            last_undoable: Cell::new((1, 0)),
+            drag_out: None,
+            last_seek: None,
             clips_search_input,
             volume_slider,
             scrub_preview_ms: None,
@@ -613,13 +651,13 @@ impl RetraceApp {
             .map(|since| landed.map_or(since, |landed| landed.max(since)))
     }
 
-    fn next_motion(&mut self) -> usize {
+    pub(crate) fn next_motion(&mut self) -> usize {
         self.motions += 1;
         self.motions
     }
 
     /// Lets the clip's thumbnail grow into the player from where it is on screen.
-    fn fly_to_player(&mut self, clip: &ClipRecord, cx: &Context<Self>) {
+    pub(crate) fn fly_to_player(&mut self, clip: &ClipRecord, cx: &Context<Self>) {
         self.end_flight();
         if cx.reduce_motion() {
             return;
@@ -629,6 +667,7 @@ impl RetraceApp {
         {
             self.flight = Some(Flight {
                 thumbnail,
+                thumbnails: self.thumbnails.clone(),
                 from,
                 since: Instant::now(),
                 seq: self.next_motion(),
@@ -643,7 +682,7 @@ impl RetraceApp {
     }
 
     /// Frees the frame's memory on the graphics card before the next render.
-    fn drop_image(&mut self, frame: Option<Arc<RenderImage>>) {
+    pub(crate) fn drop_image(&mut self, frame: Option<Arc<RenderImage>>) {
         // The cap is for a window that does not repaint.
         if self.pending_drop_images.len() < 8 {
             self.pending_drop_images.extend(frame);
@@ -690,7 +729,7 @@ impl RetraceApp {
         }
     }
 
-    fn show_player_controls(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn show_player_controls(&mut self, cx: &mut Context<Self>) {
         self.player_controls_shown = true;
         self._controls_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(CONTROLS_HIDE_DELAY).await;
@@ -702,35 +741,6 @@ impl RetraceApp {
             });
         }));
         cx.notify();
-    }
-
-    /// Player keys: F for full screen, Esc to leave it, and Space to play or pause.
-    fn handle_player_key(
-        &mut self,
-        event: &KeyDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let typing = window
-            .context_stack()
-            .iter()
-            .any(|context| context.contains("Input"));
-        if self.state.active_tab != AppTab::Clips
-            || self.selected_clip.is_none()
-            || typing
-            || event.is_held
-            || event.keystroke.modifiers.modified()
-        {
-            return;
-        }
-        match event.keystroke.key.as_str() {
-            "f" => self.toggle_player_fullscreen(window, cx),
-            "escape" if self.player_fullscreen => self.toggle_player_fullscreen(window, cx),
-            // A focused button takes Space for itself.
-            "space" if self.hotkey_focus_handle.is_focused(window) => self.toggle_playback(cx),
-            _ => return,
-        }
-        cx.stop_propagation();
     }
 
     /// Length of the selected clip, preferring what the decoder reports.
@@ -923,179 +933,6 @@ impl RetraceApp {
         }
     }
 
-    pub(crate) fn refresh_recent_clips(&mut self, cx: &mut Context<Self>) {
-        let data_dir = self.data_dir.clone();
-        let task = cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move { load_recent_clips_from_store(&data_dir) })
-                .await;
-
-            match result {
-                Ok(clips) => {
-                    let _ = this.update(cx, |app, cx| {
-                        let before = clip_ids(&app.state.recent_clips);
-                        app.state.set_recent_clips(clips);
-                        let after = clip_ids(&app.state.recent_clips);
-                        if before != after {
-                            app.recent_shift = Shift::between(&before, &after, app.next_motion());
-                        }
-                        app.thumbnails.forget_files();
-                        cx.notify();
-                    });
-                }
-                Err(err) => {
-                    tracing::debug!(error = %err, "could not load recent clips from gallery.db");
-                }
-            }
-        });
-        self._gallery_task = Some(task);
-    }
-
-    pub(crate) fn refresh_gallery(&mut self, sync_dir: bool, cx: &mut Context<Self>) {
-        let data_dir = self.data_dir.clone();
-        let filter = self.clips_filter.to_gallery_filter();
-        let output_dir = if sync_dir && self.state.config_loaded {
-            Some(self.state.config.replay.output_dir.clone())
-        } else {
-            None
-        };
-        self.clips_loading = true;
-        self.clips_synced_once = true;
-        cx.notify();
-
-        let task = cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(
-                    async move { load_gallery_snapshot(&data_dir, &filter, output_dir.as_deref()) },
-                )
-                .await;
-
-            let _ = this.update(cx, |app, cx| {
-                app.clips_loading = false;
-                match result {
-                    Ok(snapshot) => {
-                        let before = clip_ids(&app.clips_list);
-                        app.clips_list = snapshot.clips;
-                        let after = clip_ids(&app.clips_list);
-                        if before != after {
-                            app.clips_shift = Shift::between(&before, &after, app.next_motion());
-                        }
-                        app.thumbnails.forget_files();
-                        app.set_clips_apps(snapshot.apps, cx);
-                        if sync_dir {
-                            app.refresh_recent_clips(cx);
-                        }
-
-                        if let Some(target_id) = app.pending_select_clip_id.take() {
-                            if let Some(found) =
-                                app.clips_list.iter().find(|c| c.id == target_id).cloned()
-                            {
-                                app.select_gallery_clip(found, cx);
-                            }
-                        } else if app.selected_clip.is_none()
-                            && let Some(first) = app.clips_list.first().cloned()
-                        {
-                            app.select_gallery_clip(first, cx);
-                        }
-                    }
-                    Err(err) => {
-                        tracing::debug!(error = %err, "failed to load clips gallery");
-                        app.clips_status_banner =
-                            Some((true, format!("Could not load the gallery: {err}")));
-                    }
-                }
-                cx.notify();
-            });
-        });
-        self._clips_query_task = Some(task);
-    }
-
-    pub(crate) fn open_clips_tab(&mut self, target_clip_id: Option<i64>, cx: &mut Context<Self>) {
-        self.state.set_active_tab(AppTab::Clips);
-        if let Some(id) = target_clip_id {
-            self.state.selected_clip_id = Some(id);
-            if let Some(found) = self
-                .clips_list
-                .iter()
-                .find(|c| c.id == id)
-                .or_else(|| self.state.recent_clips.iter().find(|c| c.id == id))
-                .cloned()
-            {
-                self.select_gallery_clip(found, cx);
-            } else {
-                self.pending_select_clip_id = Some(id);
-            }
-        }
-        self.refresh_gallery(!self.clips_synced_once, cx);
-        cx.notify();
-    }
-
-    /// Takes over the apps in the gallery and drops the app filter if its last clip is gone.
-    fn set_clips_apps(&mut self, apps: Vec<(String, u64)>, cx: &mut Context<Self>) {
-        if self.clips_apps == apps {
-            return;
-        }
-        self.clips_apps = apps;
-        self.clips_app_select_stale = true;
-        let gone = self.clips_filter.selected_app.as_ref().is_some_and(|app| {
-            !self
-                .clips_apps
-                .iter()
-                .any(|(name, _)| name.eq_ignore_ascii_case(app))
-        });
-        if gone {
-            self.set_clips_app_filter(None, cx);
-        }
-    }
-
-    pub(crate) fn set_clips_app_filter(
-        &mut self,
-        app_name: Option<String>,
-        cx: &mut Context<Self>,
-    ) {
-        if self.clips_filter.selected_app == app_name {
-            return;
-        }
-        self.clips_filter.set_selected_app(app_name);
-        self.clips_app_select_stale = true;
-        self.clips_scroll.scroll_to_item(0, ScrollStrategy::Top);
-        self.refresh_gallery(false, cx);
-    }
-
-    pub(crate) fn select_gallery_clip(&mut self, clip: ClipRecord, cx: &mut Context<Self>) {
-        self.state.selected_clip_id = Some(clip.id);
-        self.delete_confirm_id = None;
-        self.timeline_drag = None;
-        self.scrub_preview_ms = None;
-        let same_path = self
-            .selected_clip
-            .as_ref()
-            .is_some_and(|c| c.file_path == clip.file_path);
-
-        if !same_path || self.page.0 != AppTab::Clips {
-            self.fly_to_player(&clip, cx);
-        }
-        self.trim_state = Some(TrimRangeState::for_clip(
-            clip.duration_ms,
-            clip.audio_track_names.clone(),
-        ));
-        let path = clip.file_path.clone();
-        self.selected_clip = Some(clip);
-
-        if !same_path {
-            let old = self.player_frame.take();
-            match &mut self.flight {
-                Some(flight) if self.page.0 == AppTab::Clips => flight.replaces = old,
-                _ => self.drop_image(old),
-            }
-            self.player.load(path);
-            self.player_snapshot = self.player.snapshot();
-        }
-        cx.notify();
-    }
-
     pub(crate) fn set_clip_track_enabled(
         &mut self,
         idx: usize,
@@ -1231,110 +1068,6 @@ impl RetraceApp {
             });
         });
         self._trim_task = Some(task);
-    }
-
-    pub(crate) fn copy_selected_clip(&mut self, cx: &mut Context<Self>) {
-        let Some(clip) = &self.selected_clip else {
-            return;
-        };
-        match copy_file_to_clipboard(&clip.file_path) {
-            Ok(()) => {
-                self.clips_status_banner = Some((
-                    false,
-                    format!("Copied {}. Paste it anywhere with Ctrl+V.", clip.file_name),
-                ));
-            }
-            Err(err) => {
-                self.clips_status_banner = Some((true, err.to_string()));
-            }
-        }
-        cx.notify();
-    }
-
-    pub(crate) fn reveal_selected_clip(&mut self, cx: &mut Context<Self>) {
-        let Some(clip) = &self.selected_clip else {
-            return;
-        };
-        if let Err(err) = reveal_in_file_manager(&clip.file_path) {
-            self.clips_status_banner = Some((true, err.to_string()));
-            cx.notify();
-        }
-    }
-
-    /// Protects the selected clip from automatic deletion, or stops protecting it.
-    pub(crate) fn toggle_keep_selected_clip(&mut self, cx: &mut Context<Self>) {
-        let Some(clip) = &mut self.selected_clip else {
-            return;
-        };
-        match set_clip_kept(&self.data_dir, clip.id, !clip.kept) {
-            Ok(()) => {
-                clip.kept = !clip.kept;
-                let (id, kept) = (clip.id, clip.kept);
-                for listed in self.clips_list.iter_mut().filter(|c| c.id == id) {
-                    listed.kept = kept;
-                }
-            }
-            Err(err) => {
-                self.clips_status_banner = Some((true, format!("Could not keep the clip: {err}")));
-            }
-        }
-        cx.notify();
-    }
-
-    pub(crate) fn confirm_delete_selected_clip(&mut self, cx: &mut Context<Self>) {
-        let Some(clip) = self.selected_clip.clone() else {
-            return;
-        };
-        self.delete_confirm_id = None;
-        if self.pending_select_clip_id == Some(clip.id) {
-            self.pending_select_clip_id = None;
-        }
-        if let Some(old) = self.player_frame.take()
-            && self.pending_drop_images.len() < 8
-        {
-            self.pending_drop_images.push(old);
-        }
-        self.timeline_drag = None;
-        self.scrub_preview_ms = None;
-        self.selected_clip = None;
-        self.trim_state = None;
-
-        let data_dir = self.data_dir.clone();
-        let clip_id = clip.id;
-        let clip_name = clip.file_name;
-        // Enqueue `StopAndAck` synchronously on the UI thread so if the user immediately clicks
-        // another clip before the background task runs, `Load(B)` stays strictly behind the stop
-        // barrier in the FIFO command queue and is never killed by clip A's deletion.
-        let stop_ack = self.player.enqueue_stop();
-
-        let task = cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move {
-                    if let Some(ack_rx) = stop_ack {
-                        let _ = ack_rx.recv();
-                    }
-                    delete_clip_from_store(&data_dir, clip_id)
-                })
-                .await;
-
-            let _ = this.update(cx, |app, cx| {
-                app.player_snapshot = app.player.snapshot();
-                match res {
-                    Ok(()) => {
-                        app.clips_status_banner = Some((false, deleted_clip_message(&clip_name)));
-                        app.refresh_gallery(false, cx);
-                        app.refresh_recent_clips(cx);
-                    }
-                    Err(err) => {
-                        app.clips_status_banner =
-                            Some((true, format!("Could not delete the clip: {err}")));
-                    }
-                }
-                cx.notify();
-            });
-        });
-        self._delete_task = Some(task);
     }
 
     pub(crate) fn save_replay(&mut self, cx: &mut Context<Self>) {
@@ -1662,6 +1395,65 @@ impl RetraceApp {
             .update(cx, |i, cx| i.set_value(exclude_proc, window, cx));
     }
 
+    /// The way back after deleting, in the bar at the top where it covers nothing.
+    fn render_undo(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let undoable = self.undoable();
+        if let Some(undoable) = undoable {
+            self.last_undoable.set(undoable);
+        }
+        let (count, seq) = self.last_undoable.get();
+        let label = if count == 1 {
+            "Clip deleted".to_string()
+        } else {
+            format!("{count} clips deleted")
+        };
+        let time_left = div()
+            .absolute()
+            .left_0()
+            .bottom_0()
+            .h(px(2.0))
+            .bg(theme::text_secondary());
+        let bar = div()
+            .relative()
+            .flex()
+            .items_center()
+            .gap(px(theme::space_sm()))
+            .h(px(36.0))
+            .pl(px(14.0))
+            .pr(px(1.0))
+            .rounded(px(theme::radius()))
+            .overflow_hidden()
+            .bg(theme::bg_window())
+            .child(div().text_sm().child(label))
+            .child(
+                text_key("undo-delete-btn", "Undo")
+                    .tooltip("Ctrl+Z")
+                    .text_color(theme::text_primary())
+                    .on_click(cx.listener(|this, _, _, cx| this.undo_delete(cx))),
+            )
+            .children(undoable.map(|_| {
+                time_left.with_animation(
+                    ("undo-time", seq),
+                    Animation::new(UNDO_TIME).with_max_fps(30.0),
+                    |line, t| line.w(relative(1.0 - t)),
+                )
+            }));
+        div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .items_center()
+            .justify_end()
+            .pr(px(theme::space_lg()))
+            .overflow_hidden()
+            .child(bar.with_spring(
+                "undo-slide",
+                SpringAnimation::new(motion::SLIDE).to(if undoable.is_some() { 1.0 } else { 0.0 }),
+                |bar, shown: f32| bar.top(px(layout::NAV_HEIGHT * (shown - 1.0))),
+            ))
+    }
+
     fn render_top_nav(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let tabs = [AppTab::Dashboard, AppTab::Clips, AppTab::Settings]
             .into_iter()
@@ -1697,7 +1489,7 @@ impl RetraceApp {
                     .on_click(cx.listener(move |this, _, _, cx| match tab {
                         AppTab::Clips => {
                             this.cancel_hotkey_capture(cx);
-                            this.open_clips_tab(this.state.selected_clip_id, cx);
+                            this.open_clips_tab(None, cx);
                         }
                         AppTab::Settings => {
                             this.open_settings_tab(cx);
@@ -1756,9 +1548,10 @@ impl RetraceApp {
                     ))
                     .children(tabs),
             )
+            .child(self.render_undo(cx))
             .child(
                 div()
-                    .ml_auto()
+                    .flex_shrink_0()
                     .text_size(px(13.0))
                     .text_color(status_color)
                     .child(status.label().to_string()),
@@ -1804,26 +1597,34 @@ impl Render for RetraceApp {
         }
         let fullscreen = self.player_fullscreen;
 
-        let page = (self.state.active_tab, fullscreen);
+        let page = Page {
+            tab: self.state.active_tab,
+            fullscreen,
+            grid: self.state.active_tab == AppTab::Clips && self.library.grid,
+        };
         if self.page != page {
-            self.page_from = (page.0 as i32 - self.page.0 as i32).signum() as f32;
+            self.page_from = (page.tab as i32 - self.page.tab as i32).signum() as f32;
             self.page = page;
             // Highlights of a page that opens are in place.
-            self.clips_glide.forget();
+            self.library.forget_highlight();
             self.rail_glide.forget();
             self.page_since = Instant::now();
+        }
+        if page.tab == AppTab::Clips && self.library.advance_scroll() {
+            window.request_animation_frame();
         }
         let section = self.settings.section;
         if self.section.0 != section {
             let from = (section as i32 - self.section.0 as i32).signum() as f32;
             self.section = (section, from);
         }
-        self.thumbnails.begin_frame();
-        let page_id = ("page", page.0 as usize);
+        self.thumbnails.begin_frame(window, cx);
+        let page_id = ("page", 2 * page.tab as usize + usize::from(page.grid));
 
         let content = match self.state.active_tab {
             _ if fullscreen => render_fullscreen_player(self, cx).into_any_element(),
             AppTab::Dashboard => render_dashboard(self, cx).into_any_element(),
+            AppTab::Clips if page.grid => render_grid(self, cx).into_any_element(),
             AppTab::Clips => render_clips(self, cx).into_any_element(),
             AppTab::Settings => render_settings(self, cx).into_any_element(),
         };
@@ -1835,8 +1636,11 @@ impl Render for RetraceApp {
                 if this.active_hotkey_capture.is_some() {
                     this.handle_hotkey_capture_key_down(event, cx);
                 } else {
-                    this.handle_player_key(event, window, cx);
+                    this.handle_clips_key(event, window, cx);
                 }
+            }))
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                this.pointer_dragged(event, cx);
             }))
             .relative()
             .flex()
@@ -1894,18 +1698,5 @@ fn parse_optional_u32(raw: &str) -> Option<u32> {
     } else {
         // Invalid non-empty input maps to `Some(0)` so `validate_config` flags it clearly.
         Some(trimmed.parse::<u32>().unwrap_or(0))
-    }
-}
-
-fn clip_ids(clips: &[ClipRecord]) -> Vec<i64> {
-    clips.iter().map(|clip| clip.id).collect()
-}
-
-/// Tells the user where a deleted clip went.
-fn deleted_clip_message(clip_name: &str) -> String {
-    if cfg!(windows) {
-        format!("Deleted {clip_name}. You can restore it from the Recycle Bin.")
-    } else {
-        format!("Deleted {clip_name}.")
     }
 }

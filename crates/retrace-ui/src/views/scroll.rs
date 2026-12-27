@@ -40,6 +40,57 @@ impl WheelGlide {
         }
     }
 
+    pub fn handle(&self) -> &ScrollHandle {
+        &self.handle
+    }
+
+    /// How far the page is scrolled down.
+    pub fn scrolled(&self) -> f32 {
+        -f32::from(self.handle.offset().y)
+    }
+
+    /// Height of the part that can be seen, or nothing before it was on screen.
+    pub fn view_height(&self) -> Option<f32> {
+        let height = f32::from(self.handle.bounds().size.height);
+        (height > 0.0).then_some(height)
+    }
+
+    /// Goes back to the top at once.
+    pub fn to_top(&self) {
+        self.jump(0.0);
+    }
+
+    fn jump(&self, top: f32) {
+        self.travel.set(None);
+        self.handle.set_offset(point(px(0.0), px(-top)));
+    }
+
+    /// Scrolls just far enough to show what is between `top` and `bottom`.
+    pub fn reveal(&self, top: f32, bottom: f32, smoothly: bool) {
+        let Some(height) = self.view_height() else {
+            // Somewhere in the first view, with a part of what comes before.
+            return self.jump((top - 100.0).max(0.0));
+        };
+        let offset = self.scrolled();
+        let from = self.travel.get().map_or(offset, |travel| -travel.target);
+        let to = if top < from {
+            top
+        } else if bottom > from + height {
+            bottom - height
+        } else {
+            return;
+        };
+        if smoothly {
+            self.travel.set(Some(Travel {
+                target: -to,
+                placed: -offset,
+                at: Instant::now(),
+            }));
+        } else {
+            self.jump(to);
+        }
+    }
+
     /// Aims `delta` further than before. Returns `false` at the end of the page.
     fn push(&self, delta: f32) -> bool {
         let offset = f32::from(self.handle.offset().y);
@@ -58,7 +109,7 @@ impl WheelGlide {
     }
 
     /// Moves the page for the frame that is about to be drawn. Returns whether it goes on.
-    fn advance(&self, now: Instant) -> bool {
+    pub fn advance(&self, now: Instant) -> bool {
         let Some(travel) = self.travel.get() else {
             return false;
         };

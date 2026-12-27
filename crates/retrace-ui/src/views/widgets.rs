@@ -38,11 +38,6 @@ pub fn key(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Button {
     )
 }
 
-/// Confirms a destructive action. Never use it for the first step.
-pub fn danger_key(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Button {
-    raised(Button::new(id).danger().label(label), theme::DANGER_EDGE)
-}
-
 /// A quiet action without a key around it.
 pub fn text_key(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Button {
     Button::new(id)

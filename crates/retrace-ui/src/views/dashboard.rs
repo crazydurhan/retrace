@@ -15,6 +15,7 @@ use retrace_ui::state::{UiAppState, format_clip_subtitle, strip_share};
 use retrace_ui::theme;
 
 use crate::app::RetraceApp;
+use crate::views::library::clip_source;
 use crate::views::motion::{self, arrival, thumbnail};
 use crate::views::notices::{Notice, NoticeKind, notice};
 use crate::views::scroll::scroll_area;
@@ -437,7 +438,7 @@ fn render_recent_clips(
         .child(group_title("Recent clips"))
         .child(
             text_key("see-all-clips-btn", "View all").on_click(cx.listener(|this, _, _, cx| {
-                this.open_clips_tab(this.state.selected_clip_id, cx);
+                this.open_clips_tab(None, cx);
             })),
         );
 
@@ -496,8 +497,7 @@ fn render_clip_card(
 ) -> AnyElement {
     let clip_id = clip.id;
 
-    let card = div()
-        .id(("recent-clip-card", clip_id as usize))
+    let card = clip_source(div().id(("recent-clip-card", clip_id as usize)), clip, cx)
         .flex()
         .flex_col()
         .size_full()

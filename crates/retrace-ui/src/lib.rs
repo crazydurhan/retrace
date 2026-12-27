@@ -5,8 +5,10 @@
 //! are intentionally decoupled from GPUI rendering so headless tests run without requiring a
 //! display server or GPU.
 
+pub mod drag;
 pub mod ipc_client;
 pub mod layout;
+pub mod library;
 pub mod player;
 pub mod settings;
 pub mod state;

@@ -6,9 +6,8 @@ use retrace_core::ClockUs;
 use retrace_media::{AudioExportMode, DecodedVideoFrame};
 use retrace_ui::player::{
     AudioSampleQueue, ClipPlayerController, ClipsFilterState, MIN_TRIM_WINDOW_MS, PlayerSnapshot,
-    PlayerStatus, TrimRangeState, format_clip_created_time, format_timestamp_ms,
-    frame_to_render_image, next_trimmed_path, scale_f32_samples_into,
-    strip_windows_verbatim_prefix,
+    PlayerStatus, TrimRangeState, format_timestamp_ms, frame_to_render_image, next_trimmed_path,
+    scale_f32_samples_into, strip_windows_verbatim_prefix,
 };
 
 #[test]
@@ -226,15 +225,6 @@ fn scale_f32_samples_clamps_gain_and_handles_non_finite() {
 
     scale_f32_samples_into(&[0.8, -0.8], f32::INFINITY, &mut out);
     assert!(out.iter().all(|&b| b == 0));
-}
-
-#[test]
-fn format_clip_created_time_extracts_hh_mm_from_filename_or_fallback() {
-    assert_eq!(
-        format_clip_created_time("2026-12-22_22-14-05_Valorant.mp4"),
-        "22:14"
-    );
-    assert_eq!(format_clip_created_time("plain_clip.mp4"), "");
 }
 
 #[test]
@@ -489,4 +479,54 @@ fn enqueue_stop_barrier_precedes_subsequent_load() {
     let final_snap = player.snapshot();
     assert_eq!(final_snap.loaded_path.as_deref(), Some(clip_b.as_path()));
     assert_eq!(final_snap.status, PlayerStatus::Paused);
+}
+
+#[cfg(all(feature = "ffmpeg", target_os = "linux"))]
+#[test]
+fn clips_are_kept_and_deleted_together() {
+    use std::process::Command;
+
+    use retrace_gallery::GalleryStore;
+    use retrace_ui::player::{delete_clips_from_store, set_clips_kept};
+
+    let dir = tempfile::tempdir().unwrap();
+    let clips = dir.path().join("clips");
+    fs::create_dir_all(&clips).unwrap();
+    let paths = ["a", "b", "c", "d"].map(|name| clips.join(format!("{name}.mp4")));
+    for path in &paths {
+        let status = Command::new("ffmpeg")
+            .args(["-y", "-loglevel", "error", "-f", "lavfi"])
+            .args(["-i", "color=c=blue:s=64x64:d=0.2", "-c:v", "mpeg4"])
+            .arg(path)
+            .status()
+            .expect("ffmpeg CLI must be available");
+        assert!(status.success());
+    }
+    let mut store =
+        GalleryStore::open(&dir.path().join("gallery.db"), &dir.path().join("thumbs")).unwrap();
+    let ids = paths
+        .each_ref()
+        .map(|path| store.register_clip(path, "Game").unwrap().id);
+    let kept = |store: &GalleryStore| ids.map(|id| store.get_clip(id).unwrap().map(|c| c.kept));
+
+    set_clips_kept(dir.path(), &ids[..2], true).unwrap();
+    assert_eq!(
+        kept(&store),
+        [Some(true), Some(true), Some(false), Some(false)]
+    );
+
+    // A file that is already gone does not keep the others from being deleted.
+    fs::remove_file(&paths[1]).unwrap();
+    delete_clips_from_store(dir.path(), &ids[..3]).unwrap();
+    assert_eq!(kept(&store), [None, None, None, Some(false)]);
+    assert_eq!(
+        paths.each_ref().map(|path| path.exists()),
+        [false, false, false, true]
+    );
+
+    // A clip whose file cannot be deleted stays in the gallery.
+    fs::remove_file(&paths[3]).unwrap();
+    fs::create_dir_all(paths[3].join("in the way")).unwrap();
+    assert!(delete_clips_from_store(dir.path(), &ids).is_err());
+    assert_eq!(kept(&store)[3], Some(false));
 }

@@ -2021,7 +2021,70 @@ fn render_hotkeys_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> imp
         );
     }
 
-    out
+    out.child(render_clip_keys())
+}
+
+/// Keys on the Clips page and what they do. [`RetraceApp::handle_clips_key`] acts on them.
+const CLIP_KEYS: [(&str, &str); 16] = [
+    ("Space", "Play or pause"),
+    ("Left, Right", "Move 5 s, or 1 s with Shift"),
+    ("Up, Down", "Previous or next clip"),
+    ("I, O", "Start or end the trim here"),
+    ("F", "Full screen"),
+    ("M", "Mute"),
+    ("G", "List or grid"),
+    ("Esc", "Back, or clear the selection"),
+    ("Ctrl+F", "Search"),
+    ("Ctrl+C", "Copy the file"),
+    ("K", "Always keep"),
+    ("Delete", "Delete"),
+    ("Ctrl+Z", "Bring back deleted clips"),
+    ("Ctrl+Click", "Select one more clip"),
+    ("Shift+Click", "Select every clip up to this one"),
+    ("Ctrl+A", "Select all"),
+];
+
+fn render_clip_keys() -> impl IntoElement {
+    let half = CLIP_KEYS.len() / 2;
+    let columns = CLIP_KEYS.chunks(half).map(|keys| {
+        let rows = keys.iter().map(|&(keys, action)| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(theme::space_md()))
+                .child(
+                    div().w(px(104.0)).flex_shrink_0().flex().child(
+                        div()
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(theme::radius()))
+                            .bg(theme::bg_well())
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(keys),
+                    ),
+                )
+                .child(note(action).flex_1().min_w_0())
+        });
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w(px(280.0))
+            .gap(px(theme::space_sm()))
+            .children(rows)
+    });
+    section("On the Clips page").child(
+        div()
+            .flex()
+            .flex_wrap()
+            .gap_x(px(theme::space_xl()))
+            .gap_y(px(theme::space_sm()))
+            .pt(px(theme::space_md()))
+            .border_t_1()
+            .border_color(theme::line())
+            .children(columns),
+    )
 }
 
 fn render_notifications_section(

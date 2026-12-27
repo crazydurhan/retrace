@@ -2,7 +2,7 @@
 //!
 //! Surfaces are green-grey equipment panels, controls are flat keys, and the selected or
 //! primary control is bone with dark ink. One signal color marks recording held in memory and
-//! is never used on controls. Red appears only for errors and for confirming a delete.
+//! is never used on controls. Red appears only for errors.
 
 use std::borrow::Cow;
 use std::sync::{LazyLock, RwLock};
@@ -25,9 +25,9 @@ pub const BONE_EDGE: u32 = 0xa4aa9d;
 /// Text on [`BONE`] and marks on the signal color.
 pub const INK: u32 = 0x1f2625;
 
-/// Delete confirmation key.
+/// Fill of toolkit components that show an error.
 pub const DANGER: u32 = 0xc8463a;
-/// Lower edge of the [`DANGER`] key.
+/// [`DANGER`] while pressed.
 pub const DANGER_EDGE: u32 = 0x93302a;
 /// Error text on dark surfaces.
 pub const ERROR_TEXT: u32 = 0xf0897d;

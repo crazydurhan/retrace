@@ -30,9 +30,12 @@ The yellow strip is the recording held in memory, with the present at the right 
 
 **Clips**
 
-- Search, play, and trim clips in the app. Trimming keeps the original quality, or re-encodes the video to start at the exact frame.
+- Browse clips by day as a list or a grid, sort them, and find them by app or name.
+- Play and trim clips in the app. Trimming keeps the original quality, or re-encodes the video to start at the exact frame.
 - Choose which audio tracks to export, combined or separate.
-- Copy a clip and paste it into a chat.
+- Drag clips into a chat, or copy and paste them.
+- Select several clips to copy, keep, or delete together. For 8 seconds you can bring deleted clips back, and after that they are in the Recycle Bin.
+- Work with the keyboard. The keys are listed in the settings under Hotkeys.
 - Set a space limit, and the oldest clips are deleted as new ones arrive. It is off by default, and clips you keep are never deleted.
 
 **Background use**
@@ -43,6 +46,10 @@ The yellow strip is the recording held in memory, with the present at the right 
 - Tells you about new versions. It asks GitHub when you open the window, and you can turn that off.
 
 ## Screenshots
+
+<p align="center">
+  <img src="docs/assets/grid.png" alt="Clips by day in the grid, with three of them selected" width="100%" />
+</p>
 
 <p align="center">
   <img src="docs/assets/clips.png" alt="Clips page with a trimmed range on the timeline" width="100%" />

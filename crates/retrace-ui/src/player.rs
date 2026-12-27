@@ -73,6 +73,11 @@ impl ClipsFilterState {
         });
     }
 
+    /// Whether the filter can leave out clips.
+    pub fn is_active(&self) -> bool {
+        !self.search_query.trim().is_empty() || self.selected_app.is_some()
+    }
+
     /// Clears both search query and application filter.
     pub fn clear(&mut self) {
         self.search_query.clear();
@@ -278,29 +283,6 @@ pub fn format_timestamp_ms(ms: u64) -> String {
     } else {
         format!("{mins:02}:{secs:02}.{tenths}")
     }
-}
-
-/// Extracts `HH:MM` from standard Retrace clip filenames (`YYYY-MM-DD_HH-MM-SS_<App>.mp4`),
-/// returning an empty string if the filename does not match that pattern.
-pub fn format_clip_created_time(file_name: &str) -> String {
-    let bytes = file_name.as_bytes();
-    // Expect: YYYY-MM-DD_HH-MM-SS
-    if bytes.len() >= 16
-        && bytes[4] == b'-'
-        && bytes[7] == b'-'
-        && bytes[10] == b'_'
-        && bytes[13] == b'-'
-        && bytes[11].is_ascii_digit()
-        && bytes[12].is_ascii_digit()
-        && bytes[14].is_ascii_digit()
-        && bytes[15].is_ascii_digit()
-    {
-        return format!(
-            "{}{}:{}{}",
-            bytes[11] as char, bytes[12] as char, bytes[14] as char, bytes[15] as char
-        );
-    }
-    String::new()
 }
 
 /// Returns a non-clobbering sibling path for a trimmed output clip (`<stem>_trimmed.<ext>`,
@@ -941,15 +923,42 @@ fn stop_session(
     });
 }
 
+/// Skips a seek or a clip that a later command already replaces, so that holding down an arrow key
+/// does not queue up work. A command that comes after and does something else goes to `held`.
+fn skip_replaced(
+    mut command: PlayerCommand,
+    rx: &mpsc::Receiver<PlayerCommand>,
+    held: &mut Option<PlayerCommand>,
+) -> PlayerCommand {
+    use PlayerCommand::{Load, SeekMs};
+    while matches!(command, SeekMs(_) | Load(_)) {
+        let Ok(next) = rx.try_recv() else {
+            break;
+        };
+        if !matches!(
+            (&command, &next),
+            (SeekMs(_), SeekMs(_) | Load(_)) | (Load(_), Load(_))
+        ) {
+            *held = Some(next);
+            break;
+        }
+        command = next;
+    }
+    command
+}
+
 fn player_worker_loop(rx: mpsc::Receiver<PlayerCommand>, shared: Arc<SharedPlayerState>) {
     let mut audio_out: Option<audio::AudioOutput> = None;
     let mut session: Option<PlayerSession> = None;
     let mut tracked_tracks: Option<Vec<u8>> = None;
+    let mut held: Option<PlayerCommand> = None;
 
     loop {
         let is_playing = session.as_ref().is_some_and(|s| s.playing && !s.ended);
 
-        let cmd = if is_playing {
+        let cmd = if let Some(command) = held.take() {
+            Some(command)
+        } else if is_playing {
             let wait = match session
                 .as_ref()
                 .and_then(|s| s.pending_frame.as_ref().map(|f| (s, f.pts_us.0.max(0))))
@@ -980,7 +989,7 @@ fn player_worker_loop(rx: mpsc::Receiver<PlayerCommand>, shared: Arc<SharedPlaye
 
         if let Some(command) = cmd {
             let mut should_exit = false;
-            match command {
+            match skip_replaced(command, &rx, &mut held) {
                 PlayerCommand::Shutdown => {
                     should_exit = true;
                 }
@@ -1652,27 +1661,47 @@ pub fn trim_and_register_clip(
     Ok((result, record))
 }
 
-/// Deletes a clip row, its cached thumbnail, and its underlying file on disk from `gallery.db`.
-pub fn delete_clip_from_store(data_dir: &Path, clip_id: i64) -> Result<(), RetraceError> {
-    let db_path = data_dir.join("gallery.db");
-    let thumb_dir = data_dir.join("thumbs");
-    let mut store = GalleryStore::open(&db_path, &thumb_dir)?;
-    store.delete_clip_with(clip_id, move_to_trash)
+/// Moves clips to the Recycle Bin and takes them out of `gallery.db`. A clip whose file stays, for
+/// example because another program has it open, also stays in the gallery.
+pub fn delete_clips_from_store(data_dir: &Path, clip_ids: &[i64]) -> Result<(), RetraceError> {
+    let mut store = GalleryStore::open(&data_dir.join("gallery.db"), &data_dir.join("thumbs"))?;
+    let mut paths = Vec::new();
+    for &id in clip_ids {
+        paths.extend(store.get_clip(id)?.map(|clip| clip.file_path));
+    }
+    // All at once, so that Windows has at most one question.
+    let moved = move_to_trash(&paths);
+    let mut failed = None;
+    for &id in clip_ids {
+        let deleted = store.delete_clip_with(id, |path| match path.try_exists() {
+            Ok(false) => Ok(()),
+            Ok(true) => Err(RetraceError::Io(std::io::Error::other(format!(
+                "{} is still there",
+                path.display()
+            )))),
+            Err(err) => Err(err.into()),
+        });
+        failed = failed.or(deleted.err());
+    }
+    // The system's reason says more than the file that is still there.
+    match failed {
+        Some(err) => moved.and(Err(err)),
+        None => Ok(()),
+    }
 }
 
-/// Protects a clip from automatic deletion, or stops protecting it.
-pub fn set_clip_kept(data_dir: &Path, clip_id: i64, kept: bool) -> Result<(), RetraceError> {
+/// Protects clips from automatic deletion, or stops protecting them.
+pub fn set_clips_kept(data_dir: &Path, clip_ids: &[i64], kept: bool) -> Result<(), RetraceError> {
     let store = GalleryStore::open(&data_dir.join("gallery.db"), &data_dir.join("thumbs"))?;
-    store.set_kept(clip_id, kept)
+    clip_ids.iter().try_for_each(|&id| store.set_kept(id, kept))
 }
 
-/// Moves a clip to the Recycle Bin. Windows asks first when the drive has none and the file would
-/// be deleted for good. Other systems delete the file directly.
-fn move_to_trash(path: &Path) -> Result<(), RetraceError> {
-    match path.try_exists() {
-        Ok(false) => return Ok(()),
-        Ok(true) => {}
-        Err(err) => return Err(err.into()),
+/// Moves files to the Recycle Bin. Windows asks first when the drive has none and the files would
+/// be deleted for good. Other systems delete the files directly.
+fn move_to_trash(paths: &[PathBuf]) -> Result<(), RetraceError> {
+    let paths: Vec<&PathBuf> = paths.iter().filter(|path| path.exists()).collect();
+    if paths.is_empty() {
+        return Ok(());
     }
 
     #[cfg(windows)]
@@ -1683,10 +1712,7 @@ fn move_to_trash(path: &Path) -> Result<(), RetraceError> {
         };
         use windows::core::PCWSTR;
 
-        let list: Vec<u16> = normalize_win_path(path)
-            .encode_utf16()
-            .chain([0, 0])
-            .collect();
+        let list = double_null_list(&paths);
         let mut op = SHFILEOPSTRUCTW {
             wFunc: FO_DELETE,
             pFrom: PCWSTR(list.as_ptr()),
@@ -1699,10 +1725,10 @@ fn move_to_trash(path: &Path) -> Result<(), RetraceError> {
             ..Default::default()
         };
         let code = unsafe { SHFileOperationW(&mut op) };
-        // The call can report success or cancellation in several ways, so trust the file itself.
-        if path.exists() {
+        // The call can report success or cancellation in several ways, so trust the files.
+        if paths.iter().any(|path| path.exists()) {
             return Err(RetraceError::Io(std::io::Error::other(format!(
-                "the file was not moved to the Recycle Bin (code {code:#x})"
+                "not every file was moved to the Recycle Bin (code {code:#x})"
             ))));
         }
         Ok(())
@@ -1710,9 +1736,23 @@ fn move_to_trash(path: &Path) -> Result<(), RetraceError> {
 
     #[cfg(not(windows))]
     {
-        std::fs::remove_file(path)?;
-        Ok(())
+        // One stuck file does not keep the others.
+        let removed = paths.into_iter().map(std::fs::remove_file);
+        let failed = removed.filter_map(Result::err).next_back();
+        failed.map_or(Ok(()), |err| Err(err.into()))
     }
+}
+
+/// Paths for the Windows shell: each ends with a zero, and the list ends with one more.
+#[cfg(windows)]
+fn double_null_list(paths: &[impl AsRef<Path>]) -> Vec<u16> {
+    let mut list = Vec::new();
+    for path in paths {
+        list.extend(normalize_win_path(path.as_ref()).encode_utf16());
+        list.push(0);
+    }
+    list.push(0);
+    list
 }
 
 /// Strips Windows extended-length verbatim path prefixes (`\\?\UNC\` and `\\?\`).
@@ -1730,26 +1770,24 @@ pub fn strip_windows_verbatim_prefix(text: &str) -> String {
 }
 
 #[cfg(windows)]
-fn normalize_win_path(path: &Path) -> String {
+pub(crate) fn normalize_win_path(path: &Path) -> String {
     let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     strip_windows_verbatim_prefix(&resolved.to_string_lossy())
 }
 
-/// Copies `path` to the Windows clipboard as `CF_HDROP` so users can paste the video file directly
-/// into chat apps or File Explorer.
-pub fn copy_file_to_clipboard(path: &Path) -> Result<(), RetraceError> {
-    if !path.exists() {
+/// Copies files to the Windows clipboard as `CF_HDROP` so users can paste the videos directly into
+/// chat apps or File Explorer.
+pub fn copy_files_to_clipboard(paths: &[PathBuf]) -> Result<(), RetraceError> {
+    if let Some(missing) = paths.iter().find(|path| !path.exists()) {
         return Err(RetraceError::InvalidArgument(format!(
             "file not found: {}",
-            path.display()
+            missing.display()
         )));
     }
 
     #[cfg(windows)]
     {
-        use std::ffi::OsStr;
         use std::mem::size_of;
-        use std::os::windows::ffi::OsStrExt;
         use std::ptr;
 
         use windows::Win32::Foundation::{GlobalFree, HANDLE, POINT};
@@ -1761,11 +1799,7 @@ pub fn copy_file_to_clipboard(path: &Path) -> Result<(), RetraceError> {
         use windows::Win32::UI::Shell::DROPFILES;
         use windows::core::BOOL;
 
-        let clean = normalize_win_path(path);
-        let wide_chars: Vec<u16> = OsStr::new(&clean)
-            .encode_wide()
-            .chain([0u16, 0u16])
-            .collect();
+        let wide_chars = double_null_list(paths);
         let header_size = size_of::<DROPFILES>();
         let data_size = wide_chars.len() * size_of::<u16>();
         let total_size = header_size + data_size;
@@ -1816,7 +1850,7 @@ pub fn copy_file_to_clipboard(path: &Path) -> Result<(), RetraceError> {
                 // Ownership stays with caller only when SetClipboardData fails.
                 let _ = GlobalFree(Some(hmem));
                 return Err(RetraceError::InvalidArgument(format!(
-                    "Could not copy the file to the clipboard: {err}"
+                    "Could not copy to the clipboard: {err}"
                 )));
             }
         }
@@ -1825,7 +1859,6 @@ pub fn copy_file_to_clipboard(path: &Path) -> Result<(), RetraceError> {
 
     #[cfg(not(windows))]
     {
-        let _ = path;
         Err(RetraceError::InvalidArgument(
             "Copying files to the clipboard is only supported on Windows.".to_string(),
         ))
@@ -1863,5 +1896,39 @@ pub fn reveal_in_file_manager(path: &Path) -> Result<(), RetraceError> {
                 RetraceError::InvalidArgument(format!("Could not open the folder: {e}"))
             })?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_last_of_several_seeks_or_clips_counts() {
+        let next = |first, later: Vec<PlayerCommand>| {
+            let (tx, rx) = mpsc::channel();
+            later.into_iter().for_each(|c| tx.send(c).unwrap());
+            let mut held = None;
+            (skip_replaced(first, &rx, &mut held), held, rx)
+        };
+        let clip = |name: &str| PlayerCommand::Load(PathBuf::from(name));
+
+        let (command, held, _) = next(
+            PlayerCommand::SeekMs(1),
+            vec![PlayerCommand::SeekMs(2), PlayerCommand::SeekMs(3)],
+        );
+        assert!(matches!(command, PlayerCommand::SeekMs(3)) && held.is_none());
+
+        let (command, held, _) = next(PlayerCommand::SeekMs(1), vec![clip("a"), clip("b")]);
+        assert!(matches!(command, PlayerCommand::Load(path) if path == Path::new("b")));
+        assert!(held.is_none());
+
+        // A seek belongs to the clip before it, and nothing else is skipped.
+        let (command, held, rx) = next(clip("a"), vec![PlayerCommand::SeekMs(5), clip("b")]);
+        assert!(matches!(command, PlayerCommand::Load(path) if path == Path::new("a")));
+        assert!(matches!(held, Some(PlayerCommand::SeekMs(5))));
+        assert!(rx.try_recv().is_ok());
+        let (command, held, _) = next(PlayerCommand::Play, vec![PlayerCommand::Pause]);
+        assert!(matches!(command, PlayerCommand::Play) && held.is_none());
     }
 }

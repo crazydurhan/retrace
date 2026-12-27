@@ -17,6 +17,7 @@ use gpui_kit::{
     Stateful, StatefulInteractiveElement, Styled, Window, canvas, div, fill, point, px, size,
 };
 use retrace_gallery::ClipRecord;
+use retrace_ui::library::Slot;
 use retrace_ui::theme;
 
 /// A page or section replacing another.
@@ -386,9 +387,132 @@ pub fn shifted<E: Styled + IntoElement + 'static>(
         .into_any_element()
 }
 
+/// Where clips and headings were on screen before others came between them.
+pub struct Regroup {
+    before: HashMap<Slot, Point<f32>>,
+    since: Instant,
+    seq: usize,
+}
+
+impl Regroup {
+    /// `before` has the places from the top left of the part of the page that can be seen.
+    pub fn new(before: HashMap<Slot, Point<f32>>, seq: usize) -> Self {
+        Self {
+            before,
+            since: Instant::now(),
+            seq,
+        }
+    }
+
+    /// Whether anything still moves.
+    pub fn runs(&self) -> bool {
+        self.since.elapsed() < SHIFT + Duration::from_millis(60)
+    }
+}
+
+/// Puts `element` at `place` on a page scrolled by `scrolled`. It moves there from where it was
+/// before `regroup`, or fades in if it is new.
+pub fn regrouped(
+    regroup: Option<&Regroup>,
+    slot: Slot,
+    place: Point<f32>,
+    scrolled: f32,
+    element: Div,
+) -> AnyElement {
+    let element = element.absolute();
+    let resting = |element: Div| element.left(px(place.x)).top(px(place.y));
+    let Some(regroup) = regroup.filter(|regroup| regroup.runs()) else {
+        return resting(element).into_any_element();
+    };
+    let before = regroup.before.get(&slot);
+    let from = before.map(|before| point(before.x, before.y + scrolled));
+    if from == Some(place) {
+        return resting(element).into_any_element();
+    }
+    let animation = ("regroup", regroup.seq);
+    element
+        .with_animation(animation, Animation::new(SHIFT), move |element, t| {
+            let left = 1.0 - settle(t);
+            match from {
+                Some(from) => element
+                    .left(px(place.x + (from.x - place.x) * left))
+                    .top(px(place.y + (from.y - place.y) * left)),
+                None => element
+                    .left(px(place.x))
+                    .top(px(place.y + ARRIVAL_TRAVEL_PX * left))
+                    .opacity(1.0 - left),
+            }
+        })
+        .into_any_element()
+}
+
+/// Pictures in memory. More than this many thumbnails fit on no screen.
+const MAX_PICTURES: usize = 160;
+
+/// Thumbnails that were drawn, so that a long list does not keep all of them in memory.
+#[derive(Clone, Default)]
+struct Pictures(Rc<RefCell<DrawnPictures>>);
+
+#[derive(Default)]
+struct DrawnPictures {
+    frame: u64,
+    drawn: HashMap<PathBuf, DrawnPicture>,
+}
+
+struct DrawnPicture {
+    last_frame: u64,
+    image: Arc<RenderImage>,
+}
+
+impl Pictures {
+    fn note(&self, path: &PathBuf, image: &Arc<RenderImage>) {
+        let mut pictures = self.0.borrow_mut();
+        let last_frame = pictures.frame;
+        if let Some(picture) = pictures.drawn.get_mut(path) {
+            picture.last_frame = last_frame;
+        } else {
+            let image = image.clone();
+            let picture = DrawnPicture { last_frame, image };
+            pictures.drawn.insert(path.clone(), picture);
+        }
+    }
+
+    /// Frees the pictures that were drawn longest ago.
+    fn begin_frame(&self, window: &mut Window, cx: &mut App) {
+        let mut pictures = self.0.borrow_mut();
+        pictures.frame += 1;
+        for path in pictures.surplus(MAX_PICTURES) {
+            if let Some(picture) = pictures.drawn.remove(&path) {
+                cx.remove_asset::<ImgResourceLoader>(&Resource::from(path));
+                let _ = window.drop_image(picture.image);
+            }
+        }
+    }
+}
+
+impl DrawnPictures {
+    /// What to free so that `max` are left, without anything that was in the last frame.
+    fn surplus(&self, max: usize) -> Vec<PathBuf> {
+        let count = self.drawn.len().saturating_sub(max);
+        if count == 0 {
+            return Vec::new();
+        }
+        let mut unseen: Vec<_> = self
+            .drawn
+            .iter()
+            .filter(|(_, picture)| picture.last_frame + 1 < self.frame)
+            .map(|(path, picture)| (picture.last_frame, path))
+            .collect();
+        unseen.sort_unstable();
+        let oldest = unseen.into_iter().take(count);
+        oldest.map(|(_, path)| path.clone()).collect()
+    }
+}
+
 /// Thumbnails on screen, so that they can grow from there.
 #[derive(Clone, Default)]
 pub struct Thumbnails {
+    pictures: Pictures,
     places: Rc<RefCell<HashMap<i64, Bounds<Pixels>>>>,
     /// Whether each file is there. Asking the disk for every thumbnail in every frame is slow.
     files: Rc<RefCell<HashMap<PathBuf, bool>>>,
@@ -396,8 +520,9 @@ pub struct Thumbnails {
 
 impl Thumbnails {
     /// Call this before each frame, because a page only knows its own thumbnails.
-    pub fn begin_frame(&self) {
+    pub fn begin_frame(&self, window: &mut Window, cx: &mut App) {
         self.places.borrow_mut().clear();
+        self.pictures.begin_frame(window, cx);
     }
 
     /// Looks for the files again.
@@ -436,14 +561,15 @@ impl Thumbnails {
 }
 
 /// A picture that fills its parent. `zoom` makes it larger by that share without more space.
-fn picture(path: PathBuf, radius: f32, zoom: f32) -> impl IntoElement {
-    let file = Resource::from(path);
+fn picture(pictures: Pictures, path: PathBuf, radius: f32, zoom: f32) -> impl IntoElement {
+    let file = Resource::from(path.clone());
     canvas(
         |_, _, _| {},
         move |bounds, (), window, cx| {
             let Some(Ok(image)) = window.use_asset::<ImgResourceLoader>(&file, cx) else {
                 return;
             };
+            pictures.note(&path, &image);
             let place = ObjectFit::Cover.get_bounds(bounds, image.size(0));
             let place =
                 Bounds::centered_at(place.center(), place.size.map(|side| side * (1.0 + zoom)));
@@ -461,6 +587,7 @@ fn picture(path: PathBuf, radius: f32, zoom: f32) -> impl IntoElement {
 #[derive(Clone)]
 pub struct Flight {
     pub thumbnail: PathBuf,
+    pub thumbnails: Thumbnails,
     pub from: Bounds<Pixels>,
     pub since: Instant,
     pub seq: usize,
@@ -481,7 +608,12 @@ impl Flight {
             .absolute()
             .overflow_hidden()
             .rounded(px(radius))
-            .child(picture(self.thumbnail.clone(), radius, 0.0))
+            .child(picture(
+                self.thumbnails.pictures.clone(),
+                self.thumbnail.clone(),
+                radius,
+                0.0,
+            ))
             .with_animation(
                 ("flight", self.seq),
                 Animation::new(FLIGHT),
@@ -503,6 +635,7 @@ impl Flight {
 #[derive(IntoElement)]
 pub struct Thumbnail {
     id: ElementId,
+    pictures: Pictures,
     frame: Div,
     picture: Option<PathBuf>,
 }
@@ -511,6 +644,7 @@ pub struct Thumbnail {
 pub fn thumbnail(thumbnails: &Thumbnails, clip: &ClipRecord, frame: Div) -> Thumbnail {
     Thumbnail {
         id: ("thumbnail", clip.id as usize).into(),
+        pictures: thumbnails.pictures.clone(),
         frame: frame
             .relative()
             .rounded(px(theme::radius()))
@@ -528,6 +662,7 @@ impl RenderOnce for Thumbnail {
         };
         let hovered = window.use_keyed_state((self.id.clone(), "hovered"), cx, |_, _| false);
         let zoom = if *hovered.read(cx) { ZOOM } else { 0.0 };
+        let pictures = self.pictures;
         self.frame
             .id(self.id)
             .on_hover(move |now, _, cx| {
@@ -539,7 +674,7 @@ impl RenderOnce for Thumbnail {
             .child(div().absolute().inset_0().with_spring(
                 "zoom",
                 SpringAnimation::new(HOVER).to(zoom).with_epsilon(0.0005),
-                move |layer, zoom: f32| layer.child(picture(path, theme::radius(), zoom)),
+                move |layer, zoom: f32| layer.child(picture(pictures, path, theme::radius(), zoom)),
             ))
             .into_any_element()
     }
@@ -706,6 +841,27 @@ fn between(from: Bounds<Pixels>, to: Bounds<Pixels>, front: f32, back: f32) -> B
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pictures_drawn_longest_ago_go_first() {
+        let image = Arc::new(RenderImage::new(Vec::<image::Frame>::new()));
+        let mut pictures = DrawnPictures {
+            frame: 10,
+            ..Default::default()
+        };
+        for (name, last_frame) in [("a", 3), ("b", 1), ("c", 9), ("d", 10)] {
+            let image = image.clone();
+            let picture = DrawnPicture { last_frame, image };
+            pictures.drawn.insert(name.into(), picture);
+        }
+        assert!(pictures.surplus(4).is_empty());
+        assert_eq!(pictures.surplus(3), [PathBuf::from("b")]);
+        // What was just on screen stays, even if it is too much.
+        assert_eq!(
+            pictures.surplus(0),
+            [PathBuf::from("b"), PathBuf::from("a")]
+        );
+    }
 
     fn at(x: f32) -> Bounds<Pixels> {
         Bounds::new(point(px(x), px(0.0)), size(px(10.0), px(10.0)))

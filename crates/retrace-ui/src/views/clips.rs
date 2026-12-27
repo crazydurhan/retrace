@@ -5,91 +5,36 @@ use std::sync::Arc;
 
 use gpui_kit::component::Disableable;
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::input::Input;
-use gpui_kit::component::scroll::Scrollbar;
-use gpui_kit::component::select::{SearchableVec, Select, SelectItem};
 use gpui_kit::component::slider::Slider;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AnimationExt, AnyElement, App, ClickEvent, Context, Corners, Div, FontWeight,
-    InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit,
-    ParentElement, RenderImage, SharedString, SpringAnimation, StatefulInteractiveElement, Styled,
-    StyledImage, Window, canvas, div, img, point, px, relative, uniform_list,
+    AnimationExt, AnyElement, ClickEvent, Context, Corners, Div, FontWeight, InteractiveElement,
+    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit, ParentElement,
+    RenderImage, SpringAnimation, StatefulInteractiveElement, Styled, StyledImage, Window, canvas,
+    div, img, px, relative,
 };
 use retrace_ui::layout;
-use retrace_ui::player::{PlayerStatus, format_clip_created_time, format_timestamp_ms};
+use retrace_ui::player::{PlayerStatus, format_timestamp_ms};
 use retrace_ui::state::{format_clip_subtitle, format_duration_ms, format_resolution};
 use retrace_ui::theme;
 
 use crate::app::RetraceApp;
-use crate::views::motion::{self, PlaybackMark, arrival, hover_fill, thumbnail};
+use crate::views::library::{clip_source, render_list};
+use crate::views::motion::{self, PlaybackMark};
 use crate::views::notices::{NoticeKind, notice};
-use crate::views::scroll::{WheelLayer, scroll_area};
+use crate::views::scroll::scroll_area;
 use crate::views::widgets::{
-    KeyExt, danger_key, group_title, key, main_key, note, option, option_group, text_key,
+    KeyExt, group_title, key, main_key, note, option, option_group, text_key,
 };
 
 /// Below this height the page scrolls instead of shrinking the video.
 const MIN_VIDEO_HEIGHT_PX: f32 = 200.0;
-/// Every row has the same height, as [`uniform_list`] requires. Includes the gap below.
-const CLIP_ROW_HEIGHT_PX: f32 = 76.0;
-const CLIP_ROW_GAP_PX: f32 = 4.0;
 const LABEL_WIDTH_PX: f32 = 110.0;
 const HANDLE_WIDTH_PX: f32 = 14.0;
 const TIMELINE_HEIGHT_PX: f32 = 48.0;
 /// How far the full-screen controls move out of view, at least their height.
 const CONTROLS_TRAVEL_PX: f32 = 180.0;
 const TRIM_STEP_MS: i64 = 1_000;
-
-/// Choices of the app filter.
-pub type AppChoices = SearchableVec<AppChoice>;
-
-/// One app in the filter, or all of them.
-#[derive(Clone)]
-pub struct AppChoice {
-    app: Option<String>,
-    clips: u64,
-}
-
-impl SelectItem for AppChoice {
-    type Value = Option<String>;
-
-    fn title(&self) -> SharedString {
-        self.app.clone().unwrap_or("All apps".to_string()).into()
-    }
-
-    fn render(&self, _: &mut Window, _: &mut App) -> impl IntoElement {
-        div()
-            .flex()
-            .w_full()
-            .min_w_0()
-            .gap(px(theme::space_md()))
-            .child(div().flex_1().min_w_0().truncate().child(self.title()))
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .text_color(theme::text_secondary())
-                    .child(self.clips.to_string()),
-            )
-    }
-
-    fn value(&self) -> &Self::Value {
-        &self.app
-    }
-}
-
-/// Builds the filter's choices from every app and its number of clips.
-pub fn app_choices(apps: &[(String, u64)]) -> AppChoices {
-    let all = AppChoice {
-        app: None,
-        clips: apps.iter().map(|(_, clips)| clips).sum(),
-    };
-    let each = apps.iter().map(|(name, clips)| AppChoice {
-        app: Some(name.clone()),
-        clips: *clips,
-    });
-    SearchableVec::new(std::iter::once(all).chain(each).collect::<Vec<_>>())
-}
 
 /// Renders the clip list next to the player and trimmer.
 pub fn render_clips(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoElement {
@@ -115,170 +60,8 @@ pub fn render_clips(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl Into
             MouseButton::Left,
             cx.listener(|this, _, _, cx| this.end_timeline_drag(cx)),
         )
-        .child(render_sidebar(app, cx))
+        .child(render_list(app, cx))
         .child(render_main_pane(app, cx))
-}
-
-fn render_sidebar(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoElement {
-    // One app needs no filter.
-    let filter = (app.clips_apps.len() > 1).then(|| {
-        Select::new(&app.clips_app_select)
-            .accessibility_label("App")
-            .search_placeholder("Search apps")
-            .menu_width(px(320.0))
-            .empty(|_, _| note("No app with this name.").p(px(theme::space_md())))
-    });
-
-    let list_body = if app.clips_loading && app.clips_list.is_empty() {
-        sidebar_empty_message("Loading clips")
-    } else if app.clips_list.is_empty() {
-        let has_filter = !app.clips_filter.search_query.trim().is_empty()
-            || app.clips_filter.selected_app.is_some();
-        if has_filter {
-            sidebar_empty_message("No clips match your search.")
-        } else {
-            sidebar_empty_message("No clips yet. Saved clips appear here.")
-        }
-    } else {
-        // Only the rows on screen are built, so the list stays fast with thousands of clips.
-        let rows = uniform_list(
-            "clips-list",
-            app.clips_list.len(),
-            cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
-                let first = range.start;
-                range
-                    .map(|index| render_clip_row(this, index, index - first, cx))
-                    .collect::<Vec<_>>()
-            }),
-        )
-        .track_scroll(&app.clips_scroll)
-        .absolute()
-        .inset_0();
-        div()
-            .relative()
-            .flex_1()
-            .min_h_0()
-            .overflow_hidden()
-            .child(WheelLayer(app.clips_wheel.clone()))
-            .children(app.selected_clip.as_ref().map(|clip| {
-                app.clips_glide
-                    .highlight(clip.id as usize, theme::bg_window(), theme::radius())
-            }))
-            .child(rows)
-            .child(Scrollbar::vertical(&app.clips_scroll))
-            .into_any_element()
-    };
-
-    div()
-        .flex()
-        .flex_col()
-        .w(px(layout::clip_list_width(app.viewport.width.into())))
-        .flex_shrink_0()
-        .h_full()
-        .min_h_0()
-        .p(px(theme::space_md()))
-        .gap(px(theme::space_md()))
-        .bg(theme::bg_panel())
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .pl(px(6.0))
-                .child(group_title(match app.clips_list.len() {
-                    1 => "1 clip".to_string(),
-                    count => format!("{count} clips"),
-                }))
-                .child(
-                    text_key("clips-refresh-btn", "Refresh")
-                        .on_click(cx.listener(|this, _, _, cx| this.refresh_gallery(true, cx))),
-                ),
-        )
-        .child(Input::new(&app.clips_search_input).cleanable(true))
-        // A select fills its parent, so it needs one of its own next to the list.
-        .children(filter.map(|select| div().flex_shrink_0().child(select)))
-        .child(list_body)
-}
-
-fn sidebar_empty_message(text: &'static str) -> AnyElement {
-    note(text).px(px(6.0)).into_any_element()
-}
-
-/// `order` is the row's place on screen when the list opens.
-fn render_clip_row(
-    app: &RetraceApp,
-    index: usize,
-    order: usize,
-    cx: &mut Context<RetraceApp>,
-) -> AnyElement {
-    let clip = &app.clips_list[index];
-    let selected = app.selected_clip.as_ref().is_some_and(|c| c.id == clip.id);
-    let clip_clone = clip.clone();
-    let created = format_clip_created_time(&clip.file_name);
-
-    let row = div()
-        .id(("gallery-clip-row", clip.id as usize))
-        .relative()
-        .flex()
-        .items_center()
-        .gap(px(12.0))
-        .size_full()
-        .px(px(theme::space_sm()))
-        .cursor_pointer()
-        .children(selected.then(|| app.clips_glide.target()))
-        .on_click(cx.listener(move |this, _, _, cx| {
-            this.select_gallery_clip(clip_clone.clone(), cx);
-        }))
-        .child(thumbnail(
-            &app.thumbnails,
-            clip,
-            div().w(px(80.0)).h(px(45.0)).flex_shrink_0(),
-        ))
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_w_0()
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .truncate()
-                        .child(clip.app_name.clone()),
-                )
-                .children((!created.is_empty()).then(|| note(created).truncate()))
-                .child(note(format_clip_subtitle(clip)).truncate()),
-        );
-    let lit = if selected {
-        gpui_kit::rgba(0)
-    } else {
-        theme::key()
-    };
-    let row = hover_fill(
-        ("gallery-clip-fill", clip.id as usize),
-        lit,
-        theme::radius(),
-        row,
-    );
-
-    let added = app.clips_shift.is_some_and(|shift| shift.added(index));
-    let delay = if !app.page_settled() {
-        Some(motion::staggered(order))
-    } else {
-        added.then(|| motion::staggered(3))
-    };
-    let slot = div()
-        .w_full()
-        .h(px(CLIP_ROW_HEIGHT_PX))
-        .pb(px(CLIP_ROW_GAP_PX))
-        .child(arrival(
-            ("gallery-clip", clip.id as usize),
-            delay,
-            div().size_full().child(row),
-        ));
-    let step = point(0.0, CLIP_ROW_HEIGHT_PX);
-    motion::shifted(app.clips_shift, index, 1, step, slot)
 }
 
 fn render_main_pane(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> AnyElement {
@@ -291,34 +74,12 @@ fn render_main_pane(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> AnyElemen
     // The tallest the video gets, so nothing opens up between it and the timeline.
     let video_height = (width - options_width - 2.0 * padding) / app.video_aspect();
 
-    let notices = app
-        .clips_status_banner
-        .iter()
-        .map(|(is_error, message)| {
-            let kind = if *is_error {
-                NoticeKind::Error
-            } else {
-                NoticeKind::Info
-            };
-            notice("clips-notice", kind, message).child(
-                text_key("clips-notice-dismiss", "Dismiss").on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.clips_status_banner = None;
-                        cx.notify();
-                    },
-                )),
-            )
-        })
-        .collect();
     let pane = div()
         .flex()
         .flex_col()
         .gap(px(theme::space_md()))
         .p(px(padding))
-        .children(
-            app.clips_notices
-                .render(notices, app.page_settled(), theme::space_md()),
-        )
+        .children(render_notices(app, cx))
         .child(render_video(app, video_height, cx))
         .child(render_timeline(
             app,
@@ -371,6 +132,31 @@ fn render_main_pane(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> AnyElemen
                 .child(scroll_area("clips-options-scroll", options)),
         )
         .into_any_element()
+}
+
+/// What happened with the clips, above the player or the grid.
+pub fn render_notices(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> Vec<AnyElement> {
+    let notices = app
+        .clips_status_banner
+        .iter()
+        .map(|(is_error, message)| {
+            let kind = if *is_error {
+                NoticeKind::Error
+            } else {
+                NoticeKind::Info
+            };
+            notice("clips-notice", kind, message).child(
+                text_key("clips-notice-dismiss", "Dismiss").on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.clips_status_banner = None;
+                        cx.notify();
+                    },
+                )),
+            )
+        })
+        .collect();
+    app.clips_notices
+        .render(notices, app.page_settled(), theme::space_md())
 }
 
 /// The video, or what stands in its place while there is none.
@@ -497,8 +283,12 @@ fn render_video(
     max_height: f32,
     cx: &mut Context<RetraceApp>,
 ) -> impl IntoElement {
-    div()
-        .id("clip-video")
+    let video = div().id("clip-video");
+    let video = match &app.selected_clip {
+        Some(clip) => clip_source(video, clip, cx),
+        None => video,
+    };
+    video
         .group("clip-video")
         .relative()
         .w_full()
@@ -706,6 +496,7 @@ fn render_playback(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoE
         .child(
             key("player-play-pause-btn", play_label)
                 .w(px(72.0))
+                .tooltip("Space")
                 .off_when(
                     app.selected_clip.is_none() || matches!(snap.status, PlayerStatus::Error(_)),
                 )
@@ -719,11 +510,8 @@ fn render_playback(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoE
         .child(
             text_key("player-mute-btn", if silent { "Unmute" } else { "Mute" })
                 .w(px(72.0))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.player.toggle_mute();
-                    this.player_snapshot = this.player.snapshot();
-                    cx.notify();
-                })),
+                .tooltip("M")
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_mute(cx))),
         )
         .child(
             div()
@@ -778,9 +566,9 @@ fn trim_bound(
                 .h(px(30.0))
                 .px(px(6.0))
                 .tooltip(if is_start {
-                    "Start the clip at the current position"
+                    "Start the clip at the current position (I)"
                 } else {
-                    "End the clip at the current position"
+                    "End the clip at the current position (O)"
                 })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.set_trim_bound_to_playhead(is_start, cx);
@@ -949,7 +737,6 @@ fn render_actions(
     let can_trim = has_clip
         && !app.trim_in_flight
         && app.trim_state.as_ref().is_some_and(|t| t.duration_ms > 0);
-    let confirming = selected.is_some_and(|clip| app.delete_confirm_id == Some(clip.id));
     let trim_label = match app.trim_state.as_ref() {
         _ if app.trim_in_flight => "Trimming".to_string(),
         Some(trim) if trim.duration_ms > 0 => {
@@ -961,38 +748,12 @@ fn render_actions(
         _ => "Trim".to_string(),
     };
 
-    let delete = if confirming {
-        div()
-            .flex()
-            .items_center()
-            .gap(px(theme::space_xs()))
-            .child(
-                danger_key("confirm-delete-clip-btn", "Delete clip").on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.confirm_delete_selected_clip(cx);
-                    },
-                )),
-            )
-            .child(
-                text_key("cancel-delete-clip-btn", "Cancel").on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.delete_confirm_id = None;
-                        cx.notify();
-                    },
-                )),
-            )
-            .into_any_element()
-    } else {
-        text_key("delete-clip-btn", "Delete")
-            .disabled(!has_clip)
-            .on_click(cx.listener(|this, _, _, cx| {
-                if let Some(clip) = &this.selected_clip {
-                    this.delete_confirm_id = Some(clip.id);
-                    cx.notify();
-                }
-            }))
-            .into_any_element()
-    };
+    let delete = text_key("delete-clip-btn", "Delete")
+        .disabled(!has_clip)
+        .tooltip("Del")
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.delete_clips(this.selected_clip.iter().map(|clip| clip.id).collect(), cx);
+        }));
 
     div()
         .flex()
@@ -1019,56 +780,29 @@ fn render_actions(
                 .child(
                     key("copy-clip-btn", "Copy file")
                         .off_when(!has_clip)
-                        .on_click(cx.listener(|this, _, _, cx| this.copy_selected_clip(cx))),
+                        .tooltip("Ctrl+C. You can also drag the clip into another app.")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.copy_clips(
+                                this.selected_clip.iter().map(|clip| clip.id).collect(),
+                                cx,
+                            );
+                        })),
                 )
                 .child(
                     text_key("reveal-clip-btn", "Show in folder")
                         .disabled(!has_clip)
                         .on_click(cx.listener(|this, _, _, cx| this.reveal_selected_clip(cx))),
                 )
-                .children(
-                    // Only meaningful for clips that could be deleted automatically.
-                    selected
-                        .filter(|clip| {
-                            clip.kept
-                                || (clip.recorded && app.state.config.replay.max_clips_gb.is_some())
-                        })
-                        .map(|clip| {
-                            let label = if clip.kept {
-                                "Stop keeping"
-                            } else {
-                                "Always keep"
-                            };
-                            text_key("keep-clip-btn", label).on_click(
-                                cx.listener(|this, _, _, cx| this.toggle_keep_selected_clip(cx)),
-                            )
-                        }),
-                ),
+                .children(selected.filter(|clip| app.can_keep(clip)).map(|clip| {
+                    let label = if clip.kept {
+                        "Stop keeping"
+                    } else {
+                        "Always keep"
+                    };
+                    let id = clip.id;
+                    text_key("keep-clip-btn", label)
+                        .on_click(cx.listener(move |this, _, _, cx| this.toggle_keep(vec![id], cx)))
+                })),
         )
         .child(delete)
-}
-
-#[cfg(test)]
-mod tests {
-    use gpui_kit::component::IndexPath;
-    use gpui_kit::component::searchable_list::SearchableListDelegate;
-
-    use super::*;
-
-    #[test]
-    fn all_apps_come_first_with_the_total() {
-        let choices = app_choices(&[("Apex".to_string(), 3), ("Valorant".to_string(), 4)]);
-        let rows: Vec<_> = (0..choices.items_count(0))
-            .filter_map(|row| choices.item(IndexPath::default().row(row)))
-            .map(|choice| (choice.title().to_string(), choice.app.clone(), choice.clips))
-            .collect();
-        assert_eq!(
-            rows,
-            [
-                ("All apps".to_string(), None, 7),
-                ("Apex".to_string(), Some("Apex".to_string()), 3),
-                ("Valorant".to_string(), Some("Valorant".to_string()), 4),
-            ]
-        );
-    }
 }

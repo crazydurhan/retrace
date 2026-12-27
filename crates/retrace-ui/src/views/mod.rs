@@ -2,6 +2,7 @@
 
 pub mod clips;
 pub mod dashboard;
+pub mod library;
 pub mod motion;
 pub mod notices;
 pub mod scroll;

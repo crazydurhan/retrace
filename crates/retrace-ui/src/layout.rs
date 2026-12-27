@@ -71,18 +71,24 @@ impl ClipGrid {
     }
 }
 
-/// Fits the dashboard's clips into a window with `padding` around the content.
-pub fn clip_grid(window_width: f32, window_height: f32, padding: f32) -> ClipGrid {
+/// Columns of clips in a window with `padding` around the content, and the width of one clip.
+pub fn clip_columns(window_width: f32, padding: f32) -> (usize, f32) {
     let width = window_width - 2.0 * padding;
     let min_card = if window_width < 1500.0 { 220.0 } else { 280.0 };
     let columns = ((width + CARD_GAP) / (min_card + CARD_GAP)).floor();
     let columns = columns.clamp(2.0, 8.0);
     let card = (width - CARD_GAP * (columns - 1.0)) / columns;
+    (columns as usize, card)
+}
+
+/// Fits the dashboard's clips into a window with `padding` around the content.
+pub fn clip_grid(window_width: f32, window_height: f32, padding: f32) -> ClipGrid {
+    let (columns, card) = clip_columns(window_width, padding);
     let thumbnail_height = (card * 9.0 / 16.0).round();
     let row = thumbnail_height + CARD_TEXT_HEIGHT + CARD_GAP;
     let height = window_height - DASHBOARD_HEIGHT - strip_height(window_height);
     ClipGrid {
-        columns: columns as usize,
+        columns,
         rows: ((height + CARD_GAP) / row).floor().clamp(1.0, 4.0) as usize,
         thumbnail_height,
     }
