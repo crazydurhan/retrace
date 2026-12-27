@@ -3,26 +3,26 @@
 use std::time::Duration;
 
 use gpui_kit::component::Disableable;
-use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::{
     Animation, AnimationExt, AnyElement, Context, Div, FontWeight, InteractiveElement, IntoElement,
-    ObjectFit, ParentElement, SpringAnimation, Stateful, StatefulInteractiveElement, Styled,
-    StyledImage, div, ease_out_quint, img, px, relative,
+    ParentElement, SpringAnimation, StatefulInteractiveElement, Styled, div, point, px, relative,
 };
 use retrace_core::ReplayState;
 use retrace_gallery::ClipRecord;
 use retrace_ui::layout::{self, ClipGrid};
 use retrace_ui::settings::HotkeyCaptureSlot;
-use retrace_ui::state::{UiAppState, format_clip_subtitle};
+use retrace_ui::state::{UiAppState, format_clip_subtitle, strip_share};
 use retrace_ui::theme;
 
 use crate::app::RetraceApp;
-use crate::views::motion::{self, arrival, notice_arrival};
-use crate::views::widgets::{
-    KeyExt, NoticeKind, group_title, heading, key, main_key, note, notice, text_key,
-};
+use crate::views::motion::{self, arrival, thumbnail};
+use crate::views::notices::{Notice, NoticeKind, notice};
+use crate::views::scroll::scroll_area;
+use crate::views::widgets::{KeyExt, group_title, heading, key, main_key, note, text_key};
 
-const FLYBACK: Duration = Duration::from_millis(420);
+const FLYBACK: Duration = Duration::from_millis(720);
+/// Frames a second for the marks on the memory strip, which move slowly but all the time.
+const STRIP_FPS: f32 = 30.0;
 /// Share of the strip that is too small to see.
 const STRIP_EPSILON: f32 = 0.0005;
 
@@ -36,117 +36,91 @@ pub fn render_dashboard(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl 
         theme::space_xl(),
     );
 
-    div()
-        .id("dashboard-scroll")
-        .flex()
-        .flex_col()
-        .flex_1()
-        .min_h_0()
-        .w_full()
-        .gap(px(theme::space_xl()))
-        .p(px(theme::space_xl()))
-        .overflow_y_scrollbar()
-        .children(render_notices(state, app.page_settled(), cx))
-        .child(render_recorder(
-            state,
-            layout::strip_height(app.viewport.height.into()),
-            cx,
-        ))
-        .child(render_facts(state, ui.show_telemetry_badges))
-        .children(
-            ui.show_recent_clips.then(|| {
-                render_recent_clips(state, grid, app.page_settled(), cx).into_any_element()
-            }),
-        )
+    scroll_area(
+        "dashboard-scroll",
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(theme::space_xl()))
+            .p(px(theme::space_xl()))
+            .children(app.dashboard_notices.render(
+                notices(state, cx),
+                app.page_settled(),
+                theme::space_xl(),
+            ))
+            .child(render_recorder(
+                state,
+                layout::strip_height(app.viewport.height.into()),
+                cx,
+            ))
+            .child(render_facts(state, ui.show_telemetry_badges))
+            .children(
+                ui.show_recent_clips
+                    .then(|| render_recent_clips(app, grid, cx)),
+            ),
+    )
 }
 
-fn render_notices(
-    state: &UiAppState,
-    page_settled: bool,
-    cx: &mut Context<RetraceApp>,
-) -> Vec<AnyElement> {
-    let mut notices: Vec<(&'static str, AnyElement)> = Vec::new();
+fn notices(state: &UiAppState, cx: &mut Context<RetraceApp>) -> Vec<Notice> {
+    let mut notices = Vec::new();
 
     if let Some(err) = state.last_error_banner.as_deref() {
-        notices.push((
-            "error-notice",
-            notice("error-notice", NoticeKind::Error, err.to_string())
-                .child(text_key("dismiss-error", "Dismiss").on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.state.dismiss_error();
-                        cx.notify();
-                    },
-                )))
-                .into_any_element(),
+        notices.push(notice("error-notice", NoticeKind::Error, err).child(
+            text_key("dismiss-error", "Dismiss").on_click(cx.listener(|this, _, _, cx| {
+                this.state.dismiss_error();
+                cx.notify();
+            })),
         ));
     }
 
     if let Some(conflict) = state.hotkey_conflict_banner() {
-        notices.push((
-            "hotkey-conflict-notice",
+        notices.push(
             notice(
                 "hotkey-conflict-notice",
                 NoticeKind::Warning,
                 format!("Another app uses this hotkey. {conflict}"),
             )
-            .child(
-                key("rebind-conflict-hotkey-btn", "Change hotkey").on_click(cx.listener(
-                    |this, _, window, cx| {
-                        this.open_hotkeys_and_capture(HotkeyCaptureSlot::SaveReplay, window, cx);
-                    },
-                )),
-            )
-            .into_any_element(),
-        ));
+            .child(key("rebind-conflict-hotkey-btn", "Change hotkey").on_click(
+                cx.listener(|this, _, window, cx| {
+                    this.open_hotkeys_and_capture(HotkeyCaptureSlot::SaveReplay, window, cx);
+                }),
+            )),
+        );
     }
 
     if let Some(fallback) = state.encoder_fallback_banner() {
-        notices.push((
-            "encoder-fallback-notice",
-            notice(
-                "encoder-fallback-notice",
-                NoticeKind::Warning,
-                fallback.to_string(),
-            )
-            .child(
+        notices.push(
+            notice("encoder-fallback-notice", NoticeKind::Warning, fallback).child(
                 text_key("dismiss-fallback", "Dismiss").on_click(cx.listener(|this, _, _, cx| {
                     this.state.dismiss_encoder_fallback();
                     cx.notify();
                 })),
-            )
-            .into_any_element(),
-        ));
+            ),
+        );
     }
 
     if let Some(limit) = state.memory_limit_notice() {
-        notices.push((
-            "memory-limit-notice",
-            notice("memory-limit-notice", NoticeKind::Warning, limit.message)
-                .children(limit.suggested_mb.map(|mb| {
+        notices.push(
+            notice("memory-limit-notice", NoticeKind::Warning, limit.message).children(
+                limit.suggested_mb.map(|mb| {
                     key("raise-memory-limit-btn", format!("Allow {mb} MB"))
                         .on_click(cx.listener(move |this, _, _, cx| this.set_memory_limit(mb, cx)))
-                }))
-                .into_any_element(),
-        ));
+                }),
+            ),
+        );
     }
 
     if let Some(saved) = state.last_saved_clip_notice.as_deref() {
-        notices.push((
-            "clip-saved-notice",
-            notice("clip-saved-notice", NoticeKind::Info, saved.to_string())
-                .child(text_key("dismiss-saved", "Dismiss").on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.state.dismiss_saved_notice();
-                        cx.notify();
-                    },
-                )))
-                .into_any_element(),
+        notices.push(notice("clip-saved-notice", NoticeKind::Info, saved).child(
+            text_key("dismiss-saved", "Dismiss").on_click(cx.listener(|this, _, _, cx| {
+                this.state.dismiss_saved_notice();
+                cx.notify();
+            })),
         ));
     }
 
     if let Some(version) = state.available_update.as_deref() {
-        notices.push((
-            "update-notice",
+        notices.push(
             notice(
                 "update-notice",
                 NoticeKind::Info,
@@ -156,22 +130,16 @@ fn render_notices(
                 key("open-release-btn", "Open download page")
                     .on_click(|_, _, cx| cx.open_url(retrace_ui::updates::RELEASE_PAGE)),
             )
-            .child(
-                text_key("dismiss-update", "Dismiss").on_click(cx.listener(|this, _, _, cx| {
+            .child(text_key("dismiss-update", "Dismiss").on_click(cx.listener(
+                |this, _, _, cx| {
                     this.state.available_update = None;
                     cx.notify();
-                })),
-            )
-            .into_any_element(),
-        ));
+                },
+            ))),
+        );
     }
 
     notices
-        .into_iter()
-        .map(|(id, notice)| {
-            notice_arrival((id, 0usize), page_settled, theme::space_xl(), notice).into_any_element()
-        })
-        .collect()
 }
 
 fn render_recorder(
@@ -308,21 +276,40 @@ fn render_strip(state: &UiAppState, height: f32, moves: bool) -> impl IntoElemen
     } else {
         state.telemetry.target_secs
     };
-    let step = if held > 120 { 30 } else { 10 };
+    let step: u64 = if held > 120 { 30 } else { 10 };
 
-    let ticks = (1..)
-        .map(|n| n * step)
-        .take_while(|&secs| secs < held)
-        .map(|secs| {
-            div()
-                .absolute()
-                .top_0()
-                .bottom_0()
-                .right(relative(state.strip_position(secs)))
-                .w(px(1.0))
-                .bg(gpui_kit::rgba((theme::INK << 8) | 0x59))
-        })
-        .collect::<Vec<_>>();
+    // Marks in the recording, so they move away from now together with it.
+    let scale = state.strip_scale_secs() as f32;
+    let ticks = move |layer: Div, shift: f32| {
+        let ages = (0..).map(|n| (n as f32 + shift) * step as f32);
+        layer.children(
+            ages.take_while(|&secs| secs < held as f32)
+                .map(|secs| {
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .right(relative(strip_share(secs, scale)))
+                        .w(px(1.0))
+                        .bg(gpui_kit::rgba((theme::INK << 8) | 0x59))
+                })
+                .collect::<Vec<_>>(),
+        )
+    };
+    let layer = div().absolute().inset_0();
+    let ticks = if live && moves {
+        layer
+            .with_animation(
+                ("strip-ticks", step as usize),
+                Animation::new(Duration::from_secs(step))
+                    .repeat()
+                    .with_max_fps(STRIP_FPS),
+                ticks,
+            )
+            .into_any_element()
+    } else {
+        ticks(layer, 1.0).into_any_element()
+    };
 
     let mut strip = div()
         .relative()
@@ -367,24 +354,39 @@ fn render_strip(state: &UiAppState, height: f32, moves: bool) -> impl IntoElemen
                     |part, width| part.w(relative(width.max(0.0))),
                 ),
         )
-        .children(ticks);
+        .child(ticks);
 
-    // The flyback: one sweep from now back to the start of the clip that was just saved.
+    // The flyback: one sweep from now back to the start of the clip that was just saved, which
+    // lights up what is in the clip.
     if moves && state.last_saved_at.is_some_and(|at| at.elapsed() < FLYBACK) {
         let end = state.strip_position(held);
-        strip = strip.child(
-            div()
-                .absolute()
-                .top_0()
-                .bottom_0()
-                .w(px(3.0))
-                .bg(gpui_kit::white())
-                .with_animation(
-                    ("strip-flyback", state.last_saved_seq as usize),
-                    Animation::new(FLYBACK).with_easing(ease_out_quint()),
-                    move |line, progress| line.right(relative(end * progress)),
-                ),
-        );
+        strip = strip.child(div().absolute().inset_0().with_animation(
+            ("strip-flyback", state.last_saved_seq as usize),
+            Animation::new(FLYBACK),
+            move |layer, t| {
+                let front = end * motion::settle(t * 1.6);
+                let light = || {
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .bg(theme::hex(theme::BONE))
+                };
+                layer
+                    .child(
+                        light()
+                            .right_0()
+                            .w(relative(front))
+                            .opacity(0.85 * (1.0 - t).powi(2)),
+                    )
+                    .child(
+                        light()
+                            .right(relative(front))
+                            .w(px(4.0))
+                            .opacity(1.0 - t * t),
+                    )
+            },
+        ));
     }
 
     strip
@@ -423,11 +425,11 @@ fn render_facts(state: &UiAppState, show_pipeline: bool) -> impl IntoElement {
 }
 
 fn render_recent_clips(
-    state: &UiAppState,
+    app: &RetraceApp,
     grid: ClipGrid,
-    page_settled: bool,
     cx: &mut Context<RetraceApp>,
-) -> impl IntoElement {
+) -> impl IntoElement + use<> {
+    let state = &app.state;
     let header = div()
         .flex()
         .items_center()
@@ -451,20 +453,20 @@ fn render_recent_clips(
             .recent_clips
             .chunks(grid.columns)
             .take(grid.rows)
-            .map(|clips| {
+            .enumerate()
+            .map(|(row, clips)| {
                 // Keep thumbnails the same size in a row that is not full.
                 let empty = grid.columns - clips.len();
+                let first = row * grid.columns;
                 div()
                     .flex()
                     .w_full()
                     .gap(px(layout::CARD_GAP))
-                    .children(clips.iter().map(|clip| {
-                        arrival(
-                            ("recent-clip", clip.id as usize),
-                            page_settled,
-                            render_clip_card(clip, grid.thumbnail_height, cx),
-                        )
-                    }))
+                    .children(
+                        (first..)
+                            .zip(clips)
+                            .map(|(index, clip)| render_clip_card(app, index, clip, grid, cx)),
+                    )
                     .children((0..empty).map(|_| div().flex_1()))
             })
             .collect::<Vec<_>>();
@@ -486,52 +488,53 @@ fn render_recent_clips(
 }
 
 fn render_clip_card(
+    app: &RetraceApp,
+    index: usize,
     clip: &ClipRecord,
-    thumbnail_height: f32,
+    grid: ClipGrid,
     cx: &mut Context<RetraceApp>,
-) -> Stateful<Div> {
+) -> AnyElement {
     let clip_id = clip.id;
 
-    div()
+    let card = div()
         .id(("recent-clip-card", clip_id as usize))
-        .group("clip-card")
         .flex()
         .flex_col()
-        .flex_1()
-        .min_w_0()
+        .size_full()
         .cursor_pointer()
         .on_click(cx.listener(move |this, _, _, cx| {
             this.open_clips_tab(Some(clip_id), cx);
         }))
-        .child(
-            div()
-                .w_full()
-                .h(px(thumbnail_height))
-                .rounded(px(theme::radius()))
-                .bg(theme::bg_well())
-                .overflow_hidden()
-                .child(clip_thumbnail(clip)),
-        )
+        .child(thumbnail(
+            &app.thumbnails,
+            clip,
+            div().w_full().h(px(grid.thumbnail_height)),
+        ))
         .child(
             div()
                 .mt(px(8.0))
                 .text_sm()
                 .font_weight(FontWeight::SEMIBOLD)
                 .truncate()
-                .group_hover("clip-card", |s| s.underline())
                 .child(clip.app_name.clone()),
         )
-        .child(note(format_clip_subtitle(clip)).truncate())
-}
+        .child(note(format_clip_subtitle(clip)).truncate());
 
-/// Cached thumbnail filling its parent, or nothing but the parent's well when it is missing.
-pub fn clip_thumbnail(clip: &ClipRecord) -> AnyElement {
-    match clip.thumbnail_path.as_ref() {
-        Some(path) if path.is_file() => img(path.clone())
-            .size_full()
-            .rounded(px(theme::radius()))
-            .object_fit(ObjectFit::Cover)
-            .into_any_element(),
-        _ => div().size_full().into_any_element(),
-    }
+    let added = app.recent_shift.is_some_and(|shift| shift.added(index));
+    let delay = if !app.page_settled() {
+        Some(motion::staggered(index))
+    } else {
+        // The clips next to it make room first.
+        added.then(|| motion::staggered(3))
+    };
+    let slot =
+        div()
+            .flex_1()
+            .min_w_0()
+            .child(arrival(("recent-clip", clip_id as usize), delay, card));
+    let step = point(
+        grid.thumbnail_height * 16.0 / 9.0 + layout::CARD_GAP,
+        grid.row_height(),
+    );
+    motion::shifted(app.recent_shift, index, grid.columns, step, slot)
 }

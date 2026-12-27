@@ -12,9 +12,9 @@ use gpui_kit::{App, BoxShadow, FontFeatures, Hsla, Rgba, px, rgb, rgba};
 use retrace_config::{AccentColor, CornerRadiusStyle, ThemePreset, UiConfig, UiDensity};
 
 /// UI font bundled with the application.
-pub const FONT_BODY: &str = "Archivo";
-/// Wider cut of the UI font, used for the product name and page headings.
-pub const FONT_HEADING: &str = "Archivo Expanded";
+pub const FONT: &str = "Barlow";
+/// Size that the relative text sizes start from. Barlow is narrow, so it is set a little larger.
+pub const FONT_SIZE: f32 = 17.0;
 
 /// Fill of primary keys and of the selected option.
 pub const BONE: u32 = 0xd9ddd3;
@@ -156,12 +156,9 @@ static ACTIVE_PALETTE: LazyLock<RwLock<ThemePalette>> =
 /// Registers the bundled fonts and styles the component library to match.
 pub fn init(cx: &mut App) {
     let fonts: Vec<Cow<'static, [u8]>> = vec![
-        Cow::Borrowed(include_bytes!("../assets/fonts/Archivo-Regular.ttf")),
-        Cow::Borrowed(include_bytes!("../assets/fonts/Archivo-Medium.ttf")),
-        Cow::Borrowed(include_bytes!("../assets/fonts/Archivo-SemiBold.ttf")),
-        Cow::Borrowed(include_bytes!(
-            "../assets/fonts/ArchivoExpanded-SemiBold.ttf"
-        )),
+        Cow::Borrowed(include_bytes!("../assets/fonts/Barlow-Regular.ttf")),
+        Cow::Borrowed(include_bytes!("../assets/fonts/Barlow-Medium.ttf")),
+        Cow::Borrowed(include_bytes!("../assets/fonts/Barlow-SemiBold.ttf")),
     ];
     if let Err(err) = cx.text_system().add_fonts(fonts) {
         tracing::warn!(error = %err, "failed to load bundled fonts, using the system font");
@@ -185,7 +182,8 @@ pub fn apply_ui_config(cfg: &UiConfig, cx: &mut App) {
 fn style_components(p: &ThemePalette, cx: &mut App) {
     let solid = |color: u32| -> Hsla { rgb(color).into() };
     Theme::update(cx, |theme| {
-        theme.font_family = FONT_BODY.into();
+        theme.font_family = FONT.into();
+        theme.font_size = px(FONT_SIZE);
         theme.radius = px(p.radius);
         theme.radius_lg = px(p.radius);
         theme.shadow = false;

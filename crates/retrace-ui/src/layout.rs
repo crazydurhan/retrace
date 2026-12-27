@@ -1,5 +1,7 @@
 //! Sizes that follow the window, in logical pixels.
 
+use gpui_kit::{Bounds, Pixels, size};
+
 /// Height of the bar with the tabs.
 pub const NAV_HEIGHT: f32 = 52.0;
 /// Width of the trim and file options when they stand beside the video.
@@ -40,6 +42,12 @@ pub fn timeline_height(height: f32, video_height: f32) -> f32 {
     (48.0 + height - CONTROLS_HEIGHT - video_height).clamp(48.0, 96.0)
 }
 
+/// The largest place with the proportions `aspect` in the middle of `bounds`.
+pub fn contain(bounds: Bounds<Pixels>, aspect: f32) -> Bounds<Pixels> {
+    let width = bounds.size.width.min(bounds.size.height * aspect);
+    Bounds::centered_at(bounds.center(), size(width, width / aspect))
+}
+
 /// Height of the memory strip for a window height.
 pub fn strip_height(window: f32) -> f32 {
     (window * 0.125).clamp(92.0, 190.0)
@@ -54,6 +62,13 @@ pub struct ClipGrid {
     pub rows: usize,
     /// Height of a 16:9 thumbnail as wide as its column.
     pub thumbnail_height: f32,
+}
+
+impl ClipGrid {
+    /// Distance from one row to the next.
+    pub fn row_height(&self) -> f32 {
+        self.thumbnail_height + CARD_TEXT_HEIGHT + CARD_GAP
+    }
 }
 
 /// Fits the dashboard's clips into a window with `padding` around the content.
@@ -75,6 +90,8 @@ pub fn clip_grid(window_width: f32, window_height: f32, padding: f32) -> ClipGri
 
 #[cfg(test)]
 mod tests {
+    use gpui_kit::{point, px};
+
     use super::*;
 
     const WIDE: f32 = 16.0 / 9.0;
@@ -95,6 +112,15 @@ mod tests {
         assert!(!beside((1920.0, 1040.0), 21.0 / 9.0));
         // An old game's 4:3 video is limited by the height.
         assert!(beside((1920.0, 1040.0), 4.0 / 3.0));
+    }
+
+    #[test]
+    fn video_is_centered_in_its_space() {
+        let space = Bounds::new(point(px(10.0), px(20.0)), size(px(400.0), px(100.0)));
+        let video = contain(space, 2.0);
+        assert_eq!(video.size, size(px(200.0), px(100.0)));
+        assert_eq!(video.origin, point(px(110.0), px(20.0)));
+        assert_eq!(contain(space, 8.0).size, size(px(400.0), px(50.0)));
     }
 
     #[test]

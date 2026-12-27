@@ -15,7 +15,7 @@ use gpui_kit::{
     AppContext, Bounds, Context, Entity, FocusHandle, InteractiveElement, IntoElement,
     KeyDownEvent, ParentElement, Pixels, Point, Render, RenderImage, ScrollStrategy, Size,
     StatefulInteractiveElement, Styled, Subscription, Task, UniformListScrollHandle, Window,
-    WindowBounds, div, px,
+    WindowBounds, div, point, px,
 };
 use retrace_gallery::ClipRecord;
 use retrace_ipc::{IpcRequest, IpcResponse};
@@ -39,7 +39,9 @@ use retrace_ui::window_state::WindowState;
 
 use crate::views::clips::{AppChoices, app_choices, render_clips, render_fullscreen_player};
 use crate::views::dashboard::render_dashboard;
-use crate::views::motion::{self, Glide};
+use crate::views::motion::{self, Flight, Glide, PlaybackMark, Shift, Thumbnails};
+use crate::views::notices::NoticeBoard;
+use crate::views::scroll::WheelGlide;
 use crate::views::settings::render_settings;
 use crate::views::widgets::mark;
 
@@ -95,6 +97,10 @@ pub struct RetraceApp {
     /// Whether [`Self::clips_app_select`] still has to take over the apps or the filter.
     clips_app_select_stale: bool,
     pub(crate) clips_scroll: UniformListScrollHandle,
+    pub(crate) clips_wheel: WheelGlide,
+    pub(crate) clips_glide: Glide,
+    pub(crate) clips_shift: Option<Shift>,
+    pub(crate) clips_notices: NoticeBoard,
     pub(crate) clips_loading: bool,
     pub(crate) selected_clip: Option<ClipRecord>,
     pub(crate) trim_state: Option<TrimRangeState>,
@@ -107,8 +113,22 @@ pub struct RetraceApp {
     /// The page on screen, and whether it is the full-screen player.
     page: (AppTab, bool),
     page_since: Instant,
+    /// The side that the page came from, see [`motion::page`].
+    page_from: f32,
     nav_glide: Glide,
+    /// The settings section on screen and the side that it came from.
+    pub(crate) section: (SettingsSection, f32),
     pub(crate) rail_glide: Glide,
+    pub(crate) dashboard_notices: NoticeBoard,
+    pub(crate) recent_shift: Option<Shift>,
+    pub(crate) thumbnails: Thumbnails,
+    /// The thumbnail on its way to the player.
+    flight: Option<Flight>,
+    pub(crate) playback_mark: Option<PlaybackMark>,
+    /// Counts motions, so that each has its own id.
+    motions: usize,
+    /// Window bounds of the video, recorded on every layout.
+    pub(crate) video_bounds: Rc<Cell<Bounds<Pixels>>>,
     /// Whether the video fills the window.
     pub(crate) player_fullscreen: bool,
     /// Whether the controls are on the full-screen video. They hide during playback.
@@ -307,6 +327,8 @@ impl RetraceApp {
         let player = ClipPlayerController::new();
         let player_snapshot = player.snapshot();
 
+        let clips_scroll = UniformListScrollHandle::new();
+        let clips_wheel = WheelGlide::new(clips_scroll.0.borrow().base_handle.clone());
         let mut app = Self {
             state,
             ipc,
@@ -324,7 +346,11 @@ impl RetraceApp {
             clips_apps: Vec::new(),
             clips_app_select,
             clips_app_select_stale: false,
-            clips_scroll: UniformListScrollHandle::new(),
+            clips_wheel,
+            clips_scroll,
+            clips_glide: Glide::default(),
+            clips_shift: None,
+            clips_notices: NoticeBoard::default(),
             clips_loading: false,
             selected_clip: None,
             trim_state: None,
@@ -334,8 +360,17 @@ impl RetraceApp {
             player_frame_since: None,
             page: (AppTab::Dashboard, false),
             page_since: Instant::now(),
+            page_from: 0.0,
             nav_glide: Glide::default(),
+            section: (SettingsSection::General, 0.0),
             rail_glide: Glide::default(),
+            dashboard_notices: NoticeBoard::default(),
+            recent_shift: None,
+            thumbnails: Thumbnails::default(),
+            flight: None,
+            playback_mark: None,
+            motions: 0,
+            video_bounds: Rc::default(),
             pending_drop_images: Vec::new(),
             player_fullscreen: false,
             player_controls_shown: true,
@@ -490,14 +525,11 @@ impl RetraceApp {
                         }
 
                         if let Some(frame) = app.player.take_latest_frame() {
-                            if let Some(old) = app.player_frame.replace(frame) {
-                                // Cap pending drops in case window isn't actively repainting.
-                                if app.pending_drop_images.len() < 8 {
-                                    app.pending_drop_images.push(old);
-                                }
-                            } else {
+                            let old = app.player_frame.replace(frame);
+                            if old.is_none() {
                                 app.player_frame_since = Some(Instant::now());
                             }
+                            app.drop_image(old);
                             changed = true;
                         }
 
@@ -567,9 +599,68 @@ impl RetraceApp {
         self.page_since.elapsed() > motion::PAGE_SETTLED
     }
 
+    /// The thumbnail on its way to the player, if it has not arrived.
+    pub(crate) fn flight(&self) -> Option<&Flight> {
+        self.flight
+            .as_ref()
+            .filter(|flight| Instant::now() < flight.lands())
+    }
+
+    /// Since when the first frame of the selected clip can be seen.
+    pub(crate) fn video_since(&self) -> Option<Instant> {
+        let landed = self.flight.as_ref().map(Flight::lands);
+        self.player_frame_since
+            .map(|since| landed.map_or(since, |landed| landed.max(since)))
+    }
+
+    fn next_motion(&mut self) -> usize {
+        self.motions += 1;
+        self.motions
+    }
+
+    /// Lets the clip's thumbnail grow into the player from where it is on screen.
+    fn fly_to_player(&mut self, clip: &ClipRecord, cx: &Context<Self>) {
+        self.end_flight();
+        if cx.reduce_motion() {
+            return;
+        }
+        if let (Some(thumbnail), Some(from)) =
+            (self.thumbnails.file(clip), self.thumbnails.place(clip.id))
+        {
+            self.flight = Some(Flight {
+                thumbnail,
+                from,
+                since: Instant::now(),
+                seq: self.next_motion(),
+                replaces: None,
+            });
+        }
+    }
+
+    fn end_flight(&mut self) {
+        let replaced = self.flight.take().and_then(|flight| flight.replaces);
+        self.drop_image(replaced);
+    }
+
+    /// Frees the frame's memory on the graphics card before the next render.
+    fn drop_image(&mut self, frame: Option<Arc<RenderImage>>) {
+        // The cap is for a window that does not repaint.
+        if self.pending_drop_images.len() < 8 {
+            self.pending_drop_images.extend(frame);
+        }
+    }
+
     pub(crate) fn toggle_playback(&mut self, cx: &mut Context<Self>) {
+        let plays = !self.player_snapshot.is_playing();
         self.player.toggle_play_pause();
         self.player_snapshot = self.player.snapshot();
+        if self.player_frame.is_some() && !cx.reduce_motion() {
+            self.playback_mark = Some(PlaybackMark {
+                plays,
+                since: Instant::now(),
+                seq: self.next_motion(),
+            });
+        }
         if self.player_fullscreen {
             self.show_player_controls(cx);
         }
@@ -843,7 +934,13 @@ impl RetraceApp {
             match result {
                 Ok(clips) => {
                     let _ = this.update(cx, |app, cx| {
+                        let before = clip_ids(&app.state.recent_clips);
                         app.state.set_recent_clips(clips);
+                        let after = clip_ids(&app.state.recent_clips);
+                        if before != after {
+                            app.recent_shift = Shift::between(&before, &after, app.next_motion());
+                        }
+                        app.thumbnails.forget_files();
                         cx.notify();
                     });
                 }
@@ -879,7 +976,13 @@ impl RetraceApp {
                 app.clips_loading = false;
                 match result {
                     Ok(snapshot) => {
+                        let before = clip_ids(&app.clips_list);
                         app.clips_list = snapshot.clips;
+                        let after = clip_ids(&app.clips_list);
+                        if before != after {
+                            app.clips_shift = Shift::between(&before, &after, app.next_motion());
+                        }
+                        app.thumbnails.forget_files();
                         app.set_clips_apps(snapshot.apps, cx);
                         if sync_dir {
                             app.refresh_recent_clips(cx);
@@ -971,6 +1074,9 @@ impl RetraceApp {
             .as_ref()
             .is_some_and(|c| c.file_path == clip.file_path);
 
+        if !same_path || self.page.0 != AppTab::Clips {
+            self.fly_to_player(&clip, cx);
+        }
         self.trim_state = Some(TrimRangeState::for_clip(
             clip.duration_ms,
             clip.audio_track_names.clone(),
@@ -979,10 +1085,10 @@ impl RetraceApp {
         self.selected_clip = Some(clip);
 
         if !same_path {
-            if let Some(old) = self.player_frame.take()
-                && self.pending_drop_images.len() < 8
-            {
-                self.pending_drop_images.push(old);
+            let old = self.player_frame.take();
+            match &mut self.flight {
+                Some(flight) if self.page.0 == AppTab::Clips => flight.replaces = old,
+                _ => self.drop_image(old),
             }
             self.player.load(path);
             self.player_snapshot = self.player.snapshot();
@@ -1633,7 +1739,6 @@ impl RetraceApp {
                     .child(mark(24.0))
                     .child(
                         div()
-                            .font_family(theme::FONT_HEADING)
                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                             .text_base()
                             .child("Retrace"),
@@ -1666,6 +1771,13 @@ impl Render for RetraceApp {
         theme::apply_ui_config(&self.settings.draft.ui, cx);
         self.viewport = window.viewport_size();
 
+        if self.flight().is_none() {
+            let replaced = self
+                .flight
+                .as_mut()
+                .and_then(|flight| flight.replaces.take());
+            self.drop_image(replaced);
+        }
         for stale in self.pending_drop_images.drain(..) {
             let _ = window.drop_image(stale);
         }
@@ -1694,10 +1806,20 @@ impl Render for RetraceApp {
 
         let page = (self.state.active_tab, fullscreen);
         if self.page != page {
+            self.page_from = (page.0 as i32 - self.page.0 as i32).signum() as f32;
             self.page = page;
+            // Highlights of a page that opens are in place.
+            self.clips_glide.forget();
+            self.rail_glide.forget();
             self.page_since = Instant::now();
         }
-        let page_id = ("page", page.0 as usize * 2 + usize::from(fullscreen));
+        let section = self.settings.section;
+        if self.section.0 != section {
+            let from = (section as i32 - self.section.0 as i32).signum() as f32;
+            self.section = (section, from);
+        }
+        self.thumbnails.begin_frame();
+        let page_id = ("page", page.0 as usize);
 
         let content = match self.state.active_tab {
             _ if fullscreen => render_fullscreen_player(self, cx).into_any_element(),
@@ -1716,11 +1838,12 @@ impl Render for RetraceApp {
                     this.handle_player_key(event, window, cx);
                 }
             }))
+            .relative()
             .flex()
             .flex_col()
             .size_full()
             .bg(theme::bg_window())
-            .font_family(theme::FONT_BODY)
+            .font_family(theme::FONT)
             .font_features(theme::tabular_digits())
             .text_color(theme::text_primary())
             .children((!fullscreen).then(|| self.render_top_nav(cx)))
@@ -1731,10 +1854,20 @@ impl Render for RetraceApp {
                     .flex_1()
                     .min_h_0()
                     .overflow_hidden()
-                    .child(motion::page(
-                        page_id,
-                        div().flex().flex_col().size_full().child(content),
-                    )),
+                    .child(if fullscreen {
+                        content
+                    } else {
+                        motion::page(
+                            page_id,
+                            point(self.page_from, 0.0),
+                            div().flex().flex_col().size_full().child(content),
+                        )
+                        .into_any_element()
+                    }),
+            )
+            .children(
+                self.flight()
+                    .map(|flight| flight.render(self.video_bounds.clone(), theme::radius())),
             )
     }
 }
@@ -1762,6 +1895,10 @@ fn parse_optional_u32(raw: &str) -> Option<u32> {
         // Invalid non-empty input maps to `Some(0)` so `validate_config` flags it clearly.
         Some(trimmed.parse::<u32>().unwrap_or(0))
     }
+}
+
+fn clip_ids(clips: &[ClipRecord]) -> Vec<i64> {
+    clips.iter().map(|clip| clip.id).collect()
 }
 
 /// Tells the user where a deleted clip went.

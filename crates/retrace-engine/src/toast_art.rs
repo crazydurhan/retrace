@@ -9,8 +9,8 @@ use tiny_skia::{FillRule, Mask, Path, PathBuilder, Transform};
 
 use crate::brand;
 
-const TITLE_FONT: &[u8] = include_bytes!("../../retrace-ui/assets/fonts/Archivo-SemiBold.ttf");
-const DETAIL_FONT: &[u8] = include_bytes!("../../retrace-ui/assets/fonts/Archivo-Medium.ttf");
+const TITLE_FONT: &[u8] = include_bytes!("../../retrace-ui/assets/fonts/Barlow-SemiBold.ttf");
+const DETAIL_FONT: &[u8] = include_bytes!("../../retrace-ui/assets/fonts/Barlow-Medium.ttf");
 
 // Layout in pixels at 100 % display scale.
 const CELL_WIDTH: f32 = 62.0;

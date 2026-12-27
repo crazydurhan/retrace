@@ -1,12 +1,12 @@
-//! Shared building blocks for all views: keys, option groups, notices, and the logo.
+//! Shared building blocks for all views: keys, option groups, and the logo.
 
 use std::sync::{Arc, LazyLock};
 
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
 use gpui_kit::component::{Disableable, Selectable};
 use gpui_kit::{
-    App, ClickEvent, Div, ElementId, FontWeight, Image, ImageFormat, InteractiveElement,
-    IntoElement, ParentElement, RenderOnce, SharedString, Stateful, Styled, Window, div, img, px,
+    App, ClickEvent, Div, ElementId, FontWeight, Image, ImageFormat, IntoElement, ParentElement,
+    RenderOnce, SharedString, Styled, Window, div, img, px,
 };
 use retrace_ui::theme;
 
@@ -212,10 +212,9 @@ impl RenderOnce for OptionGroup {
 /// Page heading.
 pub fn heading(text: impl Into<SharedString>) -> Div {
     div()
-        .font_family(theme::FONT_HEADING)
         .font_weight(FontWeight::SEMIBOLD)
-        .text_size(px(21.0))
-        .line_height(px(27.0))
+        .text_size(px(24.0))
+        .line_height(px(29.0))
         .text_color(theme::text_primary())
         .child(text.into())
 }
@@ -223,7 +222,7 @@ pub fn heading(text: impl Into<SharedString>) -> Div {
 /// Heading of a group inside a page.
 pub fn group_title(text: impl Into<SharedString>) -> Div {
     div()
-        .text_size(px(15.0))
+        .text_size(px(16.5))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(theme::text_primary())
         .child(text.into())
@@ -232,56 +231,8 @@ pub fn group_title(text: impl Into<SharedString>) -> Div {
 /// Secondary text at the regular UI size.
 pub fn note(text: impl Into<SharedString>) -> Div {
     div()
-        .text_size(px(13.0))
-        .line_height(px(18.0))
+        .text_size(px(14.0))
+        .line_height(px(19.0))
         .text_color(theme::text_secondary())
         .child(text.into())
-}
-
-/// What a [`notice`] reports.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NoticeKind {
-    /// Something finished as asked.
-    Info,
-    /// Something needs attention but Retrace keeps working.
-    Warning,
-    /// Something failed.
-    Error,
-}
-
-impl NoticeKind {
-    /// Text color for this kind on any dark surface.
-    pub fn color(self) -> gpui_kit::Rgba {
-        match self {
-            Self::Info => theme::text_primary(),
-            Self::Warning => theme::hex(theme::WARNING_TEXT),
-            Self::Error => theme::hex(theme::ERROR_TEXT),
-        }
-    }
-}
-
-/// A full-width message bar. Append the action or dismiss control with `.child(..)`.
-pub fn notice(id: impl Into<ElementId>, kind: NoticeKind, text: String) -> Stateful<Div> {
-    div()
-        .id(id)
-        .flex()
-        .flex_shrink_0()
-        .items_center()
-        .justify_between()
-        .gap(px(theme::space_md()))
-        .w_full()
-        .min_h(px(44.0))
-        .pl(px(16.0))
-        .pr(px(6.0))
-        .py(px(4.0))
-        .rounded(px(theme::radius()))
-        .bg(theme::bg_panel())
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .text_sm()
-                .text_color(kind.color())
-                .child(text),
-        )
 }

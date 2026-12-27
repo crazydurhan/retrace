@@ -36,7 +36,7 @@ In the tray, the end of the mark shows the status: yellow while recording, orang
 
 ## Type
 
-Archivo at regular, medium, and semibold weights. Archivo Expanded semibold is for the product name and page headings. Digits have equal width, so running counters stay still.
+Barlow at regular, medium, and semibold weights. It is narrow, so text is one step larger than usual: 14 pixels for descriptions and 15 for controls. Digits have equal width, so running counters stay still.
 
 ## Components
 
@@ -52,14 +52,19 @@ Shared controls are in `crates/retrace-ui/src/views/widgets.rs`.
 
 The flyback is a white line that runs from right to left. When a clip is saved, it crosses the memory strip from the present to the start of the clip. In the corner notification it uncovers the message and then writes the logo, which ends in the status color.
 
-All other motion answers an action and takes less than a quarter of a second. It is in `crates/retrace-ui/src/views/motion.rs`.
+All other motion answers an action, starts fast, and comes to rest slowly within 0.4 seconds. It is in `crates/retrace-ui/src/views/motion.rs`.
 
-- The highlight of a tab, settings section, or option moves to the new choice.
-- A new page fades in. A clip opens from its thumbnail.
-- Notices push the page down as they appear, and a new clip fades in at its place.
-- The memory strip grows and shrinks smoothly, and the full-screen controls slide.
+- A page comes from the side of its tab, and a settings section from above or below, as in the list.
+- The highlight of a tab, section, option, or clip moves to the new choice and stretches on its way.
+- A clip's thumbnail grows into the player from where it was clicked. Full screen grows from the page.
+- The other clips make room for a new one and close the gap after a deleted one.
+- Notices push the page down as they appear and let it back up as they leave.
+- The mouse wheel moves pages and lists smoothly (`views/scroll.rs`). Touchpads already do.
+- A thumbnail comes closer under the pointer. A click on the video shows whether it plays.
 
-Nothing repeats, so an idle window draws nothing extra. Motion is off while the window is in the background and when "Animation effects" is off in the Windows settings.
+The marks on the memory strip are the only motion that repeats. They move away from the present together with the recording, at 30 frames a second. All motion is off while the window is in the background, so a game never pays for it, and when "Animation effects" is off in the Windows settings.
+
+Do not ask the disk for anything while rendering. A frame takes about 2 milliseconds on the processor in a release build. Keep it under 4, so that 240 Hz displays get every frame.
 
 ## Layout
 

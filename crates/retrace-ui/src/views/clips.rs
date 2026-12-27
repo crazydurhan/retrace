@@ -1,30 +1,32 @@
 //! Clips: searchable list, player, trim timeline, and export actions.
 
+use std::path::PathBuf;
+use std::sync::Arc;
+
 use gpui_kit::component::Disableable;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::Input;
-use gpui_kit::component::scroll::{ScrollableElement, Scrollbar};
+use gpui_kit::component::scroll::Scrollbar;
 use gpui_kit::component::select::{SearchableVec, Select, SelectItem};
 use gpui_kit::component::slider::Slider;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnimationExt, AnyElement, App, ClickEvent, Context, Corners, Div, FontWeight,
     InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit,
-    ParentElement, SharedString, SpringAnimation, StatefulInteractiveElement, Styled, StyledImage,
-    Window, canvas, div, img, px, relative, uniform_list,
+    ParentElement, RenderImage, SharedString, SpringAnimation, StatefulInteractiveElement, Styled,
+    StyledImage, Window, canvas, div, img, point, px, relative, uniform_list,
 };
-use retrace_gallery::ClipRecord;
 use retrace_ui::layout;
 use retrace_ui::player::{PlayerStatus, format_clip_created_time, format_timestamp_ms};
 use retrace_ui::state::{format_clip_subtitle, format_duration_ms, format_resolution};
 use retrace_ui::theme;
 
 use crate::app::RetraceApp;
-use crate::views::dashboard::clip_thumbnail;
-use crate::views::motion::{self, notice_arrival};
+use crate::views::motion::{self, PlaybackMark, arrival, hover_fill, thumbnail};
+use crate::views::notices::{NoticeKind, notice};
+use crate::views::scroll::{WheelLayer, scroll_area};
 use crate::views::widgets::{
-    KeyExt, NoticeKind, danger_key, group_title, key, main_key, note, notice, option, option_group,
-    text_key,
+    KeyExt, danger_key, group_title, key, main_key, note, option, option_group, text_key,
 };
 
 /// Below this height the page scrolls instead of shrinking the video.
@@ -143,10 +145,9 @@ fn render_sidebar(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoEl
             "clips-list",
             app.clips_list.len(),
             cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
-                let selected_id = this.selected_clip.as_ref().map(|clip| clip.id);
-                this.clips_list[range]
-                    .iter()
-                    .map(|clip| render_clip_row(clip, selected_id == Some(clip.id), cx))
+                let first = range.start;
+                range
+                    .map(|index| render_clip_row(this, index, index - first, cx))
                     .collect::<Vec<_>>()
             }),
         )
@@ -157,6 +158,12 @@ fn render_sidebar(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoEl
             .relative()
             .flex_1()
             .min_h_0()
+            .overflow_hidden()
+            .child(WheelLayer(app.clips_wheel.clone()))
+            .children(app.selected_clip.as_ref().map(|clip| {
+                app.clips_glide
+                    .highlight(clip.id as usize, theme::bg_window(), theme::radius())
+            }))
             .child(rows)
             .child(Scrollbar::vertical(&app.clips_scroll))
             .into_any_element()
@@ -197,42 +204,36 @@ fn sidebar_empty_message(text: &'static str) -> AnyElement {
     note(text).px(px(6.0)).into_any_element()
 }
 
+/// `order` is the row's place on screen when the list opens.
 fn render_clip_row(
-    clip: &ClipRecord,
-    selected: bool,
+    app: &RetraceApp,
+    index: usize,
+    order: usize,
     cx: &mut Context<RetraceApp>,
-) -> impl IntoElement + use<> {
+) -> AnyElement {
+    let clip = &app.clips_list[index];
+    let selected = app.selected_clip.as_ref().is_some_and(|c| c.id == clip.id);
     let clip_clone = clip.clone();
     let created = format_clip_created_time(&clip.file_name);
 
     let row = div()
         .id(("gallery-clip-row", clip.id as usize))
+        .relative()
         .flex()
         .items_center()
         .gap(px(12.0))
         .size_full()
         .px(px(theme::space_sm()))
-        .rounded(px(theme::radius()))
         .cursor_pointer()
-        .bg(if selected {
-            theme::bg_window()
-        } else {
-            theme::bg_panel()
-        })
-        .hover(|s| if selected { s } else { s.bg(theme::key()) })
+        .children(selected.then(|| app.clips_glide.target()))
         .on_click(cx.listener(move |this, _, _, cx| {
             this.select_gallery_clip(clip_clone.clone(), cx);
         }))
-        .child(
-            div()
-                .w(px(80.0))
-                .h(px(45.0))
-                .flex_shrink_0()
-                .rounded(px(theme::radius()))
-                .bg(theme::bg_well())
-                .overflow_hidden()
-                .child(clip_thumbnail(clip)),
-        )
+        .child(thumbnail(
+            &app.thumbnails,
+            clip,
+            div().w(px(80.0)).h(px(45.0)).flex_shrink_0(),
+        ))
         .child(
             div()
                 .flex()
@@ -249,12 +250,35 @@ fn render_clip_row(
                 .children((!created.is_empty()).then(|| note(created).truncate()))
                 .child(note(format_clip_subtitle(clip)).truncate()),
         );
+    let lit = if selected {
+        gpui_kit::rgba(0)
+    } else {
+        theme::key()
+    };
+    let row = hover_fill(
+        ("gallery-clip-fill", clip.id as usize),
+        lit,
+        theme::radius(),
+        row,
+    );
 
-    div()
+    let added = app.clips_shift.is_some_and(|shift| shift.added(index));
+    let delay = if !app.page_settled() {
+        Some(motion::staggered(order))
+    } else {
+        added.then(|| motion::staggered(3))
+    };
+    let slot = div()
         .w_full()
         .h(px(CLIP_ROW_HEIGHT_PX))
         .pb(px(CLIP_ROW_GAP_PX))
-        .child(row)
+        .child(arrival(
+            ("gallery-clip", clip.id as usize),
+            delay,
+            div().size_full().child(row),
+        ));
+    let step = point(0.0, CLIP_ROW_HEIGHT_PX);
+    motion::shifted(app.clips_shift, index, 1, step, slot)
 }
 
 fn render_main_pane(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> AnyElement {
@@ -267,40 +291,34 @@ fn render_main_pane(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> AnyElemen
     // The tallest the video gets, so nothing opens up between it and the timeline.
     let video_height = (width - options_width - 2.0 * padding) / app.video_aspect();
 
-    let mut pane = div()
-        .id("clips-main-scroll")
-        .flex()
-        .flex_col()
-        .flex_1()
-        .min_w_0()
-        .min_h_0()
-        .h_full()
-        .gap(px(theme::space_md()))
-        .p(px(padding))
-        .overflow_y_scrollbar();
-
-    if let Some((is_error, ref message)) = app.clips_status_banner {
-        let kind = if is_error {
-            NoticeKind::Error
-        } else {
-            NoticeKind::Info
-        };
-        pane = pane.child(notice_arrival(
-            ("clips-notice", 0usize),
-            app.page_settled(),
-            theme::space_md(),
-            notice("clips-notice", kind, message.clone()).child(
+    let notices = app
+        .clips_status_banner
+        .iter()
+        .map(|(is_error, message)| {
+            let kind = if *is_error {
+                NoticeKind::Error
+            } else {
+                NoticeKind::Info
+            };
+            notice("clips-notice", kind, message).child(
                 text_key("clips-notice-dismiss", "Dismiss").on_click(cx.listener(
                     |this, _, _, cx| {
                         this.clips_status_banner = None;
                         cx.notify();
                     },
                 )),
-            ),
-        ));
-    }
-
-    pane = pane
+            )
+        })
+        .collect();
+    let pane = div()
+        .flex()
+        .flex_col()
+        .gap(px(theme::space_md()))
+        .p(px(padding))
+        .children(
+            app.clips_notices
+                .render(notices, app.page_settled(), theme::space_md()),
+        )
         .child(render_video(app, video_height, cx))
         .child(render_timeline(
             app,
@@ -314,22 +332,16 @@ fn render_main_pane(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> AnyElemen
         .child(render_transport(app, cx));
 
     if !beside {
-        return pane
+        let pane = pane
             .child(render_export_options(app, false, cx))
-            .child(render_actions(app, false, cx))
-            .into_any_element();
+            .child(render_actions(app, false, cx));
+        return scroll_area("clips-main-scroll", pane).into_any_element();
     }
     let options = div()
-        .id("clips-options-scroll")
         .flex()
         .flex_col()
-        .h_full()
-        .w(px(options_width))
-        .flex_shrink_0()
         .gap(px(theme::space_lg()))
         .p(px(padding))
-        .bg(theme::bg_panel())
-        .overflow_y_scrollbar()
         .children(app.selected_clip.as_ref().map(|clip| {
             div()
                 .flex()
@@ -347,38 +359,43 @@ fn render_main_pane(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> AnyElemen
         .min_w_0()
         .min_h_0()
         .h_full()
-        .child(pane)
-        .child(options)
+        .child(scroll_area("clips-main-scroll", pane))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .h_full()
+                .w(px(options_width))
+                .flex_shrink_0()
+                .bg(theme::bg_panel())
+                .child(scroll_area("clips-options-scroll", options)),
+        )
         .into_any_element()
 }
 
 /// The video, or what stands in its place while there is none.
 fn video_content(app: &RetraceApp, corner_radius: f32) -> AnyElement {
+    if let Some(flight) = app.flight() {
+        // The clip's thumbnail is on the way here.
+        let before = flight.replaces.clone();
+        let before = before.map(|frame| div().size_full().child(video_frame(frame, corner_radius)));
+        return match before {
+            Some(before) => motion::clip_leaving(flight.seq, before).into_any_element(),
+            None => div().into_any_element(),
+        };
+    }
     if let Some(frame) = &app.player_frame {
-        let frame = frame.clone();
-        // An `img` would insist on its own proportions and grow past the space there is.
-        let video = canvas(
-            |_, _, _| {},
-            move |bounds, (), window, _| {
-                let place = ObjectFit::Contain.get_bounds(bounds, frame.size(0));
-                let corners = Corners::all(px(corner_radius));
-                let drawn = window.paint_image(place, place, corners, frame, 0, false);
-                if let Err(err) = drawn {
-                    tracing::warn!(error = %err, "failed to draw a video frame");
-                }
-            },
-        )
-        .size_full();
+        let video = video_frame(frame.clone(), corner_radius);
         let opening = app
-            .player_frame_since
+            .video_since()
             .is_some_and(|since| since.elapsed() < 2 * motion::CLIP_OPENING);
         // Changing to full screen must not open the clip again.
         return match &app.selected_clip {
             Some(clip) if opening && !app.player_fullscreen => {
-                let shown = clip.clone();
+                let thumbnail = app.thumbnails.file(clip);
                 motion::clip_opening(
                     clip.id,
-                    move || poster(&shown),
+                    move || thumbnail.clone().map(poster),
                     div().relative().size_full().child(video),
                 )
                 .into_any_element()
@@ -387,9 +404,9 @@ fn video_content(app: &RetraceApp, corner_radius: f32) -> AnyElement {
         };
     }
     if let (Some(clip), PlayerStatus::Loading) = (&app.selected_clip, &app.player_snapshot.status)
-        && let Some(poster) = poster(clip)
+        && let Some(thumbnail) = app.thumbnails.file(clip)
     {
-        return poster.into_any_element();
+        return poster(thumbnail).into_any_element();
     }
     let message = match (&app.selected_clip, &app.player_snapshot.status) {
         (None, _) => "Select a clip to play and trim it.".to_string(),
@@ -411,26 +428,43 @@ fn video_content(app: &RetraceApp, corner_radius: f32) -> AnyElement {
         .into_any_element()
 }
 
+/// One frame of the video, as large as its parent allows.
+fn video_frame(frame: Arc<RenderImage>, corner_radius: f32) -> impl IntoElement {
+    // An `img` would insist on its own proportions and grow past the space there is.
+    canvas(
+        |_, _, _| {},
+        move |bounds, (), window, _| {
+            let place = ObjectFit::Contain.get_bounds(bounds, frame.size(0));
+            let corners = Corners::all(px(corner_radius));
+            let drawn = window.paint_image(place, place, corners, frame, 0, false);
+            if let Err(err) = drawn {
+                tracing::warn!(error = %err, "failed to draw a video frame");
+            }
+        },
+    )
+    .size_full()
+}
+
 /// The clip's thumbnail in place of the video, until the first frame is there.
-fn poster(clip: &ClipRecord) -> Option<Div> {
-    let thumbnail = clip.thumbnail_path.as_ref().filter(|path| path.is_file())?;
-    Some(
-        div().absolute().inset_0().overflow_hidden().child(
-            img(thumbnail.clone())
-                .absolute()
-                .inset_0()
-                .size_full()
-                .rounded(px(theme::radius()))
-                .object_fit(ObjectFit::Contain),
-        ),
+fn poster(thumbnail: PathBuf) -> Div {
+    div().absolute().inset_0().overflow_hidden().child(
+        img(thumbnail)
+            .absolute()
+            .inset_0()
+            .size_full()
+            .rounded(px(theme::radius()))
+            .object_fit(ObjectFit::Contain),
     )
 }
 
 /// Tells the player how many pixels the video has, so frames are neither blurry nor wasted.
 fn measure_video(app: &RetraceApp) -> impl IntoElement {
     let player = app.player.handle();
+    let video_bounds = app.video_bounds.clone();
+    let aspect = app.video_aspect();
     canvas(
         move |bounds, window, _| {
+            video_bounds.set(layout::contain(bounds, aspect));
             let scale = window.scale_factor();
             let pixels = |length| (f32::from(length) * scale).round() as u32;
             player.set_frame_size(pixels(bounds.size.width), pixels(bounds.size.height));
@@ -480,6 +514,7 @@ fn render_video(
                 .size_full()
                 .child(video_content(app, theme::radius())),
         )
+        .children(app.playback_mark.and_then(PlaybackMark::render))
         .children(app.player_frame.is_some().then(|| {
             div()
                 .absolute()
@@ -527,8 +562,11 @@ pub fn render_fullscreen_player(
                 .id("fullscreen-video")
                 .size_full()
                 .on_click(cx.listener(on_video_click))
-                .child(video_content(app, 0.0)),
+                .child(motion::fullscreen_opening(
+                    div().size_full().child(video_content(app, 0.0)),
+                )),
         )
+        .children(app.playback_mark.and_then(PlaybackMark::render))
         .child(
             div()
                 .id("fullscreen-controls")

@@ -115,6 +115,11 @@ pub struct UiAppState {
     pub pending_buffer_target: Option<ReplayState>,
 }
 
+/// See [`UiAppState::strip_position`]. `scale` is the length that fills the strip.
+pub fn strip_share(secs: f32, scale: f32) -> f32 {
+    (secs / scale).sqrt().clamp(0.0, 1.0)
+}
+
 impl UiAppState {
     /// Creates an initial disconnected view-model with default configuration and empty telemetry.
     pub fn new_disconnected() -> Self {
@@ -409,9 +414,7 @@ impl UiAppState {
     /// Square-root spacing gives recent seconds more room, so 30 s and 60 s stay easy to tell
     /// apart next to 5 min.
     pub fn strip_position(&self, secs: u32) -> f32 {
-        (secs as f32 / self.strip_scale_secs() as f32)
-            .sqrt()
-            .clamp(0.0, 1.0)
+        strip_share(secs as f32, self.strip_scale_secs() as f32)
     }
 
     /// Lengths marked along the memory strip: the presets plus a custom configured length.

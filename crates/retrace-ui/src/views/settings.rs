@@ -4,12 +4,11 @@
 use gpui_kit::component::Disableable;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::{
     AnyElement, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    StatefulInteractiveElement, Styled, div, px,
+    StatefulInteractiveElement, Styled, div, point, px,
 };
 use retrace_config::{
     AccentColor, AudioMode, AudioSourceConfig, CornerRadiusStyle, MAX_AUDIO_TRACKS,
@@ -28,9 +27,11 @@ use retrace_ui::theme;
 
 use crate::app::RetraceApp;
 use crate::views::motion::{self, Glide};
+use crate::views::notices::{NoticeKind, notice};
+use crate::views::scroll::scroll_area;
 use crate::views::widgets::{
-    KeyExt, NoticeKind, group_title, heading, key, main_key, note, notice, option, option_group,
-    text_key, unavailable_option,
+    KeyExt, group_title, heading, key, main_key, note, option, option_group, text_key,
+    unavailable_option,
 };
 
 const RAIL_WIDTH_PX: f32 = 200.0;
@@ -250,24 +251,23 @@ fn render_section_scroll_body(app: &RetraceApp, cx: &mut Context<RetraceApp>) ->
         SettingsSection::Notifications => render_notifications_section(app, cx).into_any_element(),
     };
 
-    div()
-        .id(("settings-body-scroll", section as usize))
-        .flex()
-        .flex_col()
-        .flex_1()
-        .min_h_0()
-        .w_full()
-        .overflow_y_scrollbar()
-        .px(px(theme::space_xl()))
-        .pb(px(theme::space_xl()))
-        .child(motion::page(
-            "settings-section",
-            div()
-                .w_full()
-                .max_w(px(CONTENT_WIDTH_PX))
-                .mx_auto()
-                .child(body),
-        ))
+    scroll_area(
+        ("settings-body-scroll", section as usize),
+        div()
+            .flex()
+            .flex_col()
+            .px(px(theme::space_xl()))
+            .pb(px(theme::space_xl()))
+            .child(motion::page(
+                "settings-section",
+                point(0.0, app.section.1),
+                div()
+                    .w_full()
+                    .max_w(px(CONTENT_WIDTH_PX))
+                    .mx_auto()
+                    .child(body),
+            )),
+    )
 }
 
 fn render_appearance_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoElement {
@@ -422,7 +422,7 @@ fn render_appearance_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> 
         .child(setting_switch_row(
             "ui-show-recent",
             "Show recent clips",
-            "Shows the last four clips below the memory strip.",
+            "Shows the newest clips below the memory strip.",
             ui.show_recent_clips,
             cx.listener(|this, checked: &bool, _, cx| {
                 this.settings.draft.ui.show_recent_clips = *checked;
