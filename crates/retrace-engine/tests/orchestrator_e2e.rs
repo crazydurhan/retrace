@@ -1367,6 +1367,67 @@ async fn a_clip_does_not_contain_the_time_the_screen_was_locked() {
     }
 }
 
+/// The sound was restarted while the picture went on, as after a failure of the sound.
+#[cfg(feature = "ffmpeg")]
+#[tokio::test]
+async fn sound_stays_in_step_with_the_picture_after_a_hole() {
+    let env = TestEngineHarness::start_with_mock_h264_aac_stream().await;
+    let fixture = build_h264_aac_fixture();
+    for (idx, (data, is_keyframe)) in fixture.video_frames.iter().enumerate().take(120) {
+        let pts = ClockUs(10_000_000 + idx as i64 * 33_333);
+        let packet = EncodedVideoPacket::new(data.clone(), pts, pts, 33_333, *is_keyframe);
+        env.handle.push_video_packet(packet);
+    }
+    let sound_at = |from_us: i64| {
+        for (idx, frame) in fixture.audio_frames.iter().enumerate().take(47) {
+            let pts = ClockUs(from_us + idx as i64 * 1024 * 1_000_000 / 48_000);
+            let packet = EncodedAudioPacket::new(0, frame.clone(), pts, 21_333);
+            env.handle.push_audio_packet(packet);
+        }
+    };
+    sound_at(10_000_000);
+    sound_at(12_500_000);
+
+    let saved = env.handle.trigger_save_replay(None).await.unwrap();
+    let probe = Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", "a:0"])
+        .args(["-show_entries", "packet=pts_time", "-of", "csv=p=0"])
+        .arg(&saved.path)
+        .output()
+        .unwrap();
+    let times: Vec<f64> = String::from_utf8_lossy(&probe.stdout)
+        .lines()
+        .filter_map(|line| line.trim_end_matches(',').parse().ok())
+        .collect();
+    assert_eq!(times.len(), 94);
+    assert!((times[47] - times[0] - 2.5).abs() < 0.03, "{times:?}");
+    env.shutdown().await;
+}
+
+/// Players show an empty track as a clip whose sound is broken.
+#[cfg(feature = "ffmpeg")]
+#[tokio::test]
+async fn a_clip_without_any_sound_has_no_sound_track() {
+    let env = TestEngineHarness::start_with_mock_h264_aac_stream().await;
+    let fixture = build_h264_aac_fixture();
+    for (idx, (data, is_keyframe)) in fixture.video_frames.iter().enumerate().take(60) {
+        let pts = ClockUs(10_000_000 + idx as i64 * 33_333);
+        let packet = EncodedVideoPacket::new(data.clone(), pts, pts, 33_333, *is_keyframe);
+        env.handle.push_video_packet(packet);
+    }
+
+    let saved = env.handle.trigger_save_replay(None).await.unwrap();
+    let probe = Command::new("ffprobe")
+        .args(["-v", "error", "-show_entries", "stream=codec_type"])
+        .args(["-of", "csv=p=0"])
+        .arg(&saved.path)
+        .output()
+        .unwrap();
+    let streams = String::from_utf8_lossy(&probe.stdout);
+    assert_eq!(streams.split_whitespace().collect::<Vec<_>>(), ["video"]);
+    env.shutdown().await;
+}
+
 #[cfg(feature = "ffmpeg")]
 #[tokio::test(flavor = "multi_thread")]
 async fn clips_are_written_one_at_a_time() {

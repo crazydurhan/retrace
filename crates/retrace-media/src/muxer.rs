@@ -127,6 +127,16 @@ fn write_snapshot_atomic_ffmpeg(
         }
     }
 
+    // Nothing was recorded for the other tracks, and players show an empty one as broken sound.
+    let sounding_tracks: Vec<_> = snapshot
+        .audio_tracks
+        .iter()
+        .filter(|track| {
+            let mut packets = snapshot.audio_packets.iter();
+            packets.any(|pkt| pkt.track_index == track.track_index && !pkt.data.is_empty())
+        })
+        .collect();
+
     // Compute unified non-negative rebase origin anchored to the leading IDR keyframe so
     // B-frame streams (first_dts < anchor_pts) stay non-negative while preserving exact A/V
     // presentation alignment and preventing a corrupt later DTS from pulling the origin backward.
@@ -187,7 +197,7 @@ fn write_snapshot_atomic_ffmpeg(
         };
 
         // 2. Configure audio streams.
-        for track in &snapshot.audio_tracks {
+        for track in &sounding_tracks {
             let mut astream = octx
                 .add_stream(None::<ffmpeg_next::Codec>)
                 .map_err(|e| RetraceError::Media(format!("failed to add audio stream: {e}")))?;
@@ -332,7 +342,7 @@ fn write_snapshot_atomic_ffmpeg(
         height: snapshot.video_extradata.height,
         video_codec: snapshot.video_extradata.video_codec,
         video_packet_count,
-        audio_track_count: snapshot.audio_tracks.len(),
+        audio_track_count: sounding_tracks.len(),
         audio_packet_count,
     })
 }
