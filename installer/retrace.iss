@@ -617,6 +617,9 @@ end;
 { The window runs from the temporary folder, which is deleted after this. }
 procedure DeinitializeUninstall();
 begin
-  if AskedInWindow then
-    WaitForMutex(WindowMutex, 600000);
+  if not AskedInWindow then
+    Exit;
+  WaitForMutex(WindowMutex, 600000);
+  { Windows lets go of the program a moment later. }
+  Sleep(500);
 end;

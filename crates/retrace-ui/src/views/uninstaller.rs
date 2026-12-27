@@ -76,8 +76,8 @@ fn render_question(this: &Uninstaller, cx: &mut Context<Uninstaller>) -> Div {
     column(div())
         .child(title_line(tr("Remove Retrace?", "Retrace kaldırılsın mı?")))
         .child(text(tr!(
-            "Your clips stay where they are, in {clips}.",
-            "Kliplerin olduğu yerde kalır: {clips}"
+            "Your clips stay where they are:\n{clips}",
+            "Kliplerin olduğu yerde kalır:\n{clips}"
         )))
         .child(
             row(
@@ -102,8 +102,8 @@ fn render_done(this: &Uninstaller) -> Div {
         .child(title_line(tr("Retrace is removed", "Retrace kaldırıldı")))
         .children(has_clips.then(|| {
             text(tr!(
-                "Your clips are still in {clips}.",
-                "Kliplerin hâlâ burada: {clips}"
+                "Your clips are still here:\n{clips}",
+                "Kliplerin hâlâ burada:\n{clips}"
             ))
         }))
         .child(render_keys(has_clips, this))

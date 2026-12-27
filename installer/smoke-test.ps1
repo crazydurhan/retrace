@@ -99,7 +99,7 @@ function Test-Card {
 # Folders that installers have left in the temporary folder. Inno Setup removes the ones of its
 # uninstaller the next time.
 function Get-Leftovers {
-    return @(Get-ChildItem -Path $env:TEMP -Directory -Filter "is-*.tmp" | Where-Object Name -NotLike "*-uninstall.tmp").Count
+    return @(Get-ChildItem -Path $env:TEMP -Directory -Filter "is-*.tmp" | Where-Object Name -NotLike "*-uninstall.tmp" | ForEach-Object FullName)
 }
 
 function Save-Picture([IntPtr]$Window, [string]$Name) {
@@ -178,7 +178,6 @@ function Install-InWindow([string]$Name, [int[][]]$Clicks) {
 try {
     New-Item -ItemType Directory -Force -Path $Pictures | Out-Null
 
-    $leftovers = Get-Leftovers
     # The setup window: closed again, opened twice, and broken.
     $p = Open-Setup
     $second = Start-Process -FilePath $Setup -PassThru
@@ -191,6 +190,8 @@ try {
     Get-Process -Name "retrace-setup" | Stop-Process -Force
     Assert (Wait-Until { Test-Wizard }) "the installer's own pages appear if the window fails"
     Close-Setup
+    # That one could not clean up.
+    $leftovers = @(Get-Leftovers)
 
     # Cancelled while files are being copied.
     $config = Join-Path $env:APPDATA "Retrace\config.toml"
@@ -245,7 +246,9 @@ try {
     Save-Picture $window "remove-3"
     [Win32.Windows]::PostMessage($window, 0x10, [IntPtr]0, [IntPtr]0) | Out-Null
     Assert (Wait-Until { (Get-SetupWindow "Remove Retrace") -eq 0 }) "the window can be closed then"
-    Assert (Wait-Until { (Get-Leftovers) -le $leftovers }) "no temporary files stay"
+    $clean = Wait-Until { -not (Get-Leftovers | Where-Object { $_ -notin $leftovers }) }
+    if (-not $clean) { Get-Leftovers | Where-Object { $_ -notin $leftovers } | Get-ChildItem -Recurse | Out-Host }
+    Assert $clean "no temporary files stay"
 
     # A disk without enough room.
     $disk = Join-Path $env:TEMP "small.vhdx"
