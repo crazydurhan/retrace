@@ -31,6 +31,7 @@ use retrace_ui::updates::package::built_in_key;
 use retrace_ui::updates::{self, UpdateCheck};
 
 use crate::app::RetraceApp;
+use crate::updating::UpdateDownload;
 use crate::views::motion::{self, Glide};
 use crate::views::notices::{Notice, NoticeKind, notice, problem_notices};
 use crate::views::scroll::scroll_area;
@@ -2358,7 +2359,10 @@ fn render_updates_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> imp
     let status = newer
         .and_then(|version| download.describe(version))
         .unwrap_or_else(|| check.describe());
-    let offers_page = newer.is_some() && !download.is_ready() && download.percent().is_none();
+    let offers_page = newer.is_some()
+        && !download.is_ready()
+        && download.percent().is_none()
+        && !matches!(download, UpdateDownload::Installing);
 
     let status = if download.is_ready() {
         let after = tr(

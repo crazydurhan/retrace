@@ -4,7 +4,11 @@
     Meant for CI: it changes the current user's real installation.
 #>
 [CmdletBinding()]
-param([Parameter(Mandatory)][string]$Setup)
+param(
+    [Parameter(Mandatory)][string]$Setup,
+    # An older release to update from.
+    [Parameter(Mandatory)][string]$OldSetup
+)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
@@ -64,7 +68,41 @@ function Test-Takeover([string]$Text) {
         Select-String -SimpleMatch "took over after an update" | Where-Object { $_.Line -match $Text }).Count -gt 0 }
 }
 
+function Get-Hashes {
+    return (Get-ChildItem -Path $App -File -Exclude "unins*" | Sort-Object Name | Get-FileHash).Hash -join " "
+}
+
 try {
+    # From the last release to this version, by the code that the window runs.
+    Invoke-Setup $OldSetup
+    $config = Join-Path $env:APPDATA "Retrace\config.toml"
+    New-Item -ItemType Directory -Force -Path (Split-Path $config) | Out-Null
+    Set-Content -Path $config -Value "[video]`nfps = 48"
+    $engine = @(Start-Engine)[-1]
+    $old = Get-Hashes
+
+    # A file that cannot be replaced: the old version stays whole and records again.
+    $dll = @(Get-ChildItem -Path $App -Filter "avutil-*.dll")[0].FullName
+    $lock = [IO.File]::Open($dll, "Open", "Read", "Read")
+    $p = Start-Process -FilePath $Setup -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/UPDATE=recording" -PassThru
+    Assert ($p.WaitForExit(120000) -and $p.ExitCode -ne 0) "an update that cannot replace a file fails"
+    $lock.Dispose()
+    Assert ((Get-Hashes) -eq $old) "a failed update changes no file"
+    Assert (Wait-Until { (Get-Retrace "retrace-engine").Count -gt 0 }) "the old version starts again"
+
+    $env:RETRACE_TEST_SETUP = (Resolve-Path $Setup).Path
+    cargo test -p retrace-ui --test real_update -- --ignored | Out-Host
+    Assert ($LASTEXITCODE -eq 0) "the window's code installs the update"
+    Assert ((Get-Hashes) -ne $old) "the files are the new ones"
+    Assert (Test-Takeover "was_recording.*true") "the new engine records again"
+    Assert ((Get-Content -Path $config -Raw) -match "fps = 48") "the settings are kept"
+    $attempt = Join-Path $env:LOCALAPPDATA "Retrace\updates\installing.txt"
+    Assert (Wait-Until { (Get-Retrace "retrace-ui").Count -gt 0 -and -not (Test-Path -Path $attempt) }) "the window opens and tells that it worked"
+    Get-Retrace "retrace-ui" | Stop-Process -Force
+    Invoke-Setup (Join-Path $App "unins000.exe")
+    Assert (Wait-Until { -not (Test-Path -LiteralPath (Join-Path $App "retrace-engine.exe")) }) "an updated Retrace can be uninstalled"
+    Get-ChildItem -Path $Logs -Filter "retrace-engine.*.log" | Remove-Item
+
     Invoke-Setup $Setup @("/TASKS=autostart")
     Assert (Test-Autostart) "installing registers autostart"
     $engine = @(Start-Engine)[-1]

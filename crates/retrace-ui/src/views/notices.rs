@@ -11,6 +11,7 @@ use gpui_kit::{
 use retrace_core::tr;
 use retrace_ui::theme;
 use retrace_ui::trouble::Problem;
+use retrace_ui::updates::{self, LastUpdate};
 
 use crate::app::RetraceApp;
 use crate::views::motion::{self, notice_arrival, notice_departure};
@@ -85,7 +86,7 @@ pub fn problem_notice(
         .child(dismiss_key("dismiss-problem", dismiss, cx))
 }
 
-/// What went wrong with the recording and with the settings.
+/// What went wrong with the recording, the settings, and the last update.
 pub fn problem_notices(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> Vec<Notice> {
     let mut notices = Vec::new();
     if let Some(problem) = &app.state.problem {
@@ -95,6 +96,24 @@ pub fn problem_notices(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> Vec<No
     if let Some(problem) = &app.settings.problem {
         let dismiss = |app: &mut RetraceApp| app.settings.problem = None;
         notices.push(problem_notice("settings-problem", problem, dismiss, cx));
+    }
+    if let Some(LastUpdate::Failed(version)) = &app.last_update {
+        let current = env!("CARGO_PKG_VERSION");
+        let text = tr!(
+            "Retrace {version} could not be installed. You still have {current}.",
+            "Retrace {version} kurulamadı. Hâlâ {current} sürümünü kullanıyorsun.",
+        );
+        let dismiss = |app: &mut RetraceApp| {
+            app.last_update = None;
+            updates::forget_failed_update();
+        };
+        notices.push(
+            notice("update-failed", NoticeKind::Error, text).child(dismiss_key(
+                "dismiss-update-failed",
+                dismiss,
+                cx,
+            )),
+        );
     }
     notices
 }

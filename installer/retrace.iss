@@ -55,6 +55,10 @@ english.AutostartTask=Start in the background when Windows starts
 turkish.AutostartTask=Windows açılınca arka planda başlat
 english.StartEngine=Start the Retrace background engine
 turkish.StartEngine=Retrace'i arka planda başlat
+english.DiskFull=There is not enough free space on the disk. Make some room and try again. Nothing was changed.
+turkish.DiskFull=Diskte yeterli boş yer yok. Biraz yer açıp yeniden dene. Hiçbir şey değiştirilmedi.
+english.FileInUse=Another program uses this file: %1%nClose it and try again. Nothing was changed.
+turkish.FileInUse=Bu dosyayı başka bir program kullanıyor: %1%nOnu kapatıp yeniden dene. Hiçbir şey değiştirilmedi.
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
@@ -96,6 +100,8 @@ Type: dirifempty; Name: "{localappdata}\{#AppName}"
 [Code]
 const
   EVENT_MODIFY_STATE = $0002;
+  { More than Retrace takes, as the old files are still there while the new ones are written. }
+  FreeBytesNeeded = 400 * 1024 * 1024;
   UninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{8F3B4D92-6A7C-4E15-9B2D-7C8E4F1A2B30}_is1';
   StartupApprovedKey = 'Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run';
 
@@ -119,12 +125,23 @@ begin
   Exec(ExpandConstant('{sys}\taskkill.exe'), Arguments, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 end;
 
+procedure WaitForMutex(const Name: String; const Milliseconds: Integer);
+var
+  Waited: Integer;
+begin
+  Waited := 0;
+  while CheckForMutexes(Name) and (Waited < Milliseconds) do
+  begin
+    Sleep(100);
+    Waited := Waited + 100;
+  end;
+end;
+
 { Asks the engine to finish and waits, so a clip being saved is written completely. Versions
   before 0.2.0 have no quit event and are ended by the taskkill that follows. }
 procedure QuitEngine();
 var
   QuitEvent: THandle;
-  Waited: Integer;
 begin
   QuitEvent := OpenEvent(EVENT_MODIFY_STATE, False, 'Local\RetraceEngineQuit');
   if QuitEvent = 0 then
@@ -133,19 +150,14 @@ begin
   CloseHandle(QuitEvent);
 
   { The engine holds this mutex until its process ends. }
-  Waited := 0;
-  while CheckForMutexes('Local\RetraceEngineSingleton') and (Waited < 20000) do
-  begin
-    Sleep(100);
-    Waited := Waited + 100;
-  end;
+  WaitForMutex('Local\RetraceEngineSingleton', 20000);
 end;
 
 procedure StopRunningRetraceProcesses();
 begin
   { The window first: it could start the engine again. }
   RunTaskkill('/IM "{#UiExe}"');
-  Sleep(400);
+  WaitForMutex('Local\RetraceUiSingleton', 3000);
   RunTaskkill('/F /IM "{#UiExe}"');
   QuitEngine();
   RunTaskkill('/F /IM "{#EngineExe}"');
@@ -184,11 +196,65 @@ begin
     RegDeleteValue(HKEY_CURRENT_USER, '{#RunRegKey}', '{#AppName}');
 end;
 
+function CanReplace(const FileName: String): Boolean;
+var
+  Stream: TFileStream;
+begin
+  try
+    Stream := TFileStream.Create(FileName, fmOpenReadWrite or fmShareDenyNone);
+    Stream.Free;
+    Result := True;
+  except
+    Result := False;
+  end;
+end;
+
+{ Returns an installed file that cannot be replaced, or nothing. A virus scanner may hold a file
+  for a moment, so this tries for a while. }
+function FindFileInUse(): String;
+var
+  Found: TFindRec;
+  Tries: Integer;
+begin
+  for Tries := 1 to 20 do
+  begin
+    Result := '';
+    if FindFirst(ExpandConstant('{app}\*'), Found) then
+    try
+      repeat
+        if (Found.Attributes and FILE_ATTRIBUTE_DIRECTORY = 0) and
+          not CanReplace(ExpandConstant('{app}\') + Found.Name) then
+          Result := Found.Name;
+      until (Result <> '') or not FindNext(Found);
+    finally
+      FindClose(Found);
+    end;
+    if Result = '' then
+      Exit;
+    Sleep(250);
+  end;
+end;
+
+{ Setup cannot bring back files that it has replaced. So it finds out what could stop it halfway
+  before it changes the first one. }
 function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Free, Total: Int64;
+  FileName: String;
 begin
   StopRunningRetraceProcesses();
   RetraceWasStopped := True;
   Result := '';
+  if not IsUpgrade then
+    Exit;
+  if GetSpaceOnDisk64(ExpandConstant('{app}'), Free, Total) and (Free < FreeBytesNeeded) then
+    Result := CustomMessage('DiskFull')
+  else
+  begin
+    FileName := FindFileInUse();
+    if FileName <> '' then
+      Result := FmtMessage(CustomMessage('FileInUse'), [FileName]);
+  end;
 end;
 
 { Retrace passes UPDATE and WINDOW when it updates itself. See crates/retrace-ui/src/updates. This

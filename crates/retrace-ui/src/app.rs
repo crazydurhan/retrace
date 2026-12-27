@@ -34,6 +34,7 @@ use retrace_ui::settings::{
 use retrace_ui::state::{AppTab, ConnectionStatus, UiAppState, default_data_dir};
 use retrace_ui::theme;
 use retrace_ui::trouble::{Problem, Remedy};
+use retrace_ui::updates::LastUpdate;
 use retrace_ui::window_state::WindowState;
 
 use crate::clip_actions::{Trash, UNDO_TIME, Undo};
@@ -110,6 +111,8 @@ pub struct RetraceApp {
     /// Set once this window has looked for a new version.
     pub(crate) update_task: Option<Task<()>>,
     pub(crate) update_download: UpdateDownload,
+    /// How the last update went, until the user has read it.
+    pub(crate) last_update: Option<LastUpdate>,
     _subscriptions: Vec<Subscription>,
 
     // Clip Gallery, D3D11VA Player & Trimmer state
@@ -328,6 +331,7 @@ impl RetraceApp {
             _clips_query_task: None,
             update_task: None,
             update_download: UpdateDownload::default(),
+            last_update: retrace_ui::updates::last_update(),
             _subscriptions: subscriptions,
             clips_filter: ClipsFilterState::default(),
             library: Browser::new(view, sort_select),

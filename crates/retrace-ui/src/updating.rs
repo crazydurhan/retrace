@@ -4,9 +4,8 @@ use std::sync::Arc;
 
 use gpui_kit::{Context, Task};
 use retrace_core::{ReplayState, RetraceError, tr};
-use retrace_ui::trouble::Problem;
 use retrace_ui::updates::package::{DownloadError, Package, Transfer, built_in_key};
-use retrace_ui::updates::{self, After, UpdateCheck};
+use retrace_ui::updates::{self, After, LastUpdate, UpdateCheck};
 
 use crate::app::RetraceApp;
 
@@ -22,6 +21,8 @@ pub enum UpdateDownload {
         _task: Task<()>,
     },
     Ready(Package),
+    /// The installer runs and closes the window soon.
+    Installing,
     /// Waits for the user to try again.
     Failed(DownloadError),
 }
@@ -58,6 +59,10 @@ impl UpdateDownload {
             Self::Ready(_) => tr!(
                 "Retrace {version} is ready to install.",
                 "Retrace {version} kurulmaya hazır.",
+            ),
+            Self::Installing => tr!(
+                "Installing Retrace {version}. This window closes and opens again.",
+                "Retrace {version} kuruluyor. Bu pencere kapanıp yeniden açılacak.",
             ),
             Self::Failed(DownloadError::Cancelled) => tr!(
                 "Retrace {version} is available. The download was cancelled.",
@@ -134,7 +139,7 @@ impl RetraceApp {
         };
         if matches!(
             self.update_download,
-            UpdateDownload::Running { .. } | UpdateDownload::Ready(_)
+            UpdateDownload::Running { .. } | UpdateDownload::Ready(_) | UpdateDownload::Installing
         ) {
             return;
         }
@@ -182,33 +187,34 @@ impl RetraceApp {
             return;
         };
         let package = package.clone();
+        self.update_download = UpdateDownload::Installing;
+        self.last_update = None;
+        cx.notify();
         let recording = self
             .state
             .connection_status
             .is_connected()
             .then(|| self.state.telemetry.state != ReplayState::Stopped);
         cx.spawn(async move |this, cx| {
-            let started = cx
+            let installing = package.clone();
+            let ended = cx
                 .background_executor()
-                .spawn(async move { updates::install(&package, After::Reopen { recording }) })
-                .await;
-            let _ = this.update(cx, |app, cx| {
-                match started {
-                    Ok(true) => {
-                        if app.may_close(cx) {
-                            app.remove_window(cx);
-                        }
+                .spawn(async move {
+                    let after = After::Reopen { recording };
+                    match updates::install(&installing, after)? {
+                        Some(mut installer) => installer.wait().map(Some),
+                        None => Ok(None),
                     }
-                    Ok(false) => app.update_download = UpdateDownload::None,
-                    Err(err) => {
-                        tracing::warn!(error = %err, "the installer did not start");
-                        app.state.problem = Some(Problem::new(
-                            tr(
-                                "The installer did not start. Download it from the release page.",
-                                "Kurulum başlatılamadı. İndirme sayfasından indirip dene.",
-                            )
-                            .to_string(),
-                        ));
+                })
+                .await;
+            // The installer closes this window, so it did not get that far.
+            let _ = this.update(cx, |app, cx| {
+                tracing::warn!(?ended, "the update was not installed");
+                match ended {
+                    Ok(None) => app.update_download = UpdateDownload::None,
+                    Ok(Some(_)) | Err(_) => {
+                        app.last_update = Some(LastUpdate::Failed(package.version.clone()));
+                        app.update_download = UpdateDownload::Ready(package);
                     }
                 }
                 cx.notify();

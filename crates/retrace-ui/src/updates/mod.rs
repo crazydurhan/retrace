@@ -7,8 +7,8 @@ mod github;
 pub mod package;
 
 use std::io;
-use std::path::PathBuf;
-use std::process::Command;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
 
 use retrace_core::{Language, language, tr, update};
 
@@ -168,17 +168,61 @@ fn installer_args(after: After, language: Language) -> Vec<&'static str> {
 }
 
 /// Starts the installer of an update. It closes Retrace, once a clip that is being saved is
-/// complete. Returns `false` if the file is not the signed one any more.
-pub fn install(package: &Package, after: After) -> io::Result<bool> {
+/// complete. Returns `None` if the file is not the signed one any more.
+pub fn install(package: &Package, after: After) -> io::Result<Option<Child>> {
     // Days may have passed since the download.
     if !package.is_intact() {
-        return Ok(false);
+        return Ok(None);
     }
-    Command::new(&package.path)
+    let dir = package.path.parent().unwrap_or(Path::new(""));
+    if let Err(err) = note_attempt(dir, &package.version) {
+        tracing::warn!(error = %err, "the window will not tell how the update went");
+    }
+    let installer = Command::new(&package.path)
         .args(installer_args(after, language()))
-        .spawn()?;
+        .spawn()
+        .inspect_err(|_| forget_attempt(dir))?;
     tracing::info!(version = package.version, ?after, "installing an update");
-    Ok(true)
+    Ok(Some(installer))
+}
+
+/// Names the version that is being installed, until the window has told how that went.
+const ATTEMPT: &str = "installing.txt";
+
+fn note_attempt(dir: &Path, version: &str) -> io::Result<()> {
+    std::fs::write(dir.join(ATTEMPT), version)
+}
+
+fn forget_attempt(dir: &Path) {
+    let _ = std::fs::remove_file(dir.join(ATTEMPT));
+}
+
+/// How the last update went.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LastUpdate {
+    /// This version was installed.
+    Installed,
+    /// The old version still runs instead of this one.
+    Failed(String),
+}
+
+/// Tells how the last update went: once if it worked, and otherwise until
+/// [`forget_failed_update`].
+pub fn last_update() -> Option<LastUpdate> {
+    last_update_in(&download_dir(), env!("CARGO_PKG_VERSION"))
+}
+
+fn last_update_in(dir: &Path, current: &str) -> Option<LastUpdate> {
+    let version = std::fs::read_to_string(dir.join(ATTEMPT)).ok()?;
+    if is_newer(&version, current) {
+        return Some(LastUpdate::Failed(version));
+    }
+    forget_attempt(dir);
+    parse(&version).map(|_| LastUpdate::Installed)
+}
+
+pub fn forget_failed_update() {
+    forget_attempt(&download_dir());
 }
 
 /// Returns what to do after the update if the engine asks to install one.
@@ -204,6 +248,10 @@ pub fn install_downloaded(after: After) {
         return;
     };
     package.forget();
+    if last_update_in(&dir, current).is_some() {
+        // It failed before. The user hears of that in the window and can try again there.
+        return;
+    }
     if let Err(err) = install(&package, after) {
         tracing::warn!(error = %err, "the installer did not start");
     }
@@ -252,6 +300,25 @@ mod tests {
             args(After::Quit),
             format!("/VERYSILENT {quiet} /UPDATE=quit")
         );
+    }
+
+    #[test]
+    fn the_window_learns_how_the_last_update_went() {
+        let folder = tempfile::tempdir().unwrap();
+        let dir = folder.path();
+        assert_eq!(last_update_in(dir, "0.2.0"), None);
+
+        note_attempt(dir, "0.3.0").unwrap();
+        // The old version still runs. This is said until the user has seen it.
+        let failed = Some(LastUpdate::Failed("0.3.0".to_string()));
+        assert_eq!(last_update_in(dir, "0.2.0"), failed);
+        assert_eq!(last_update_in(dir, "0.2.0"), failed);
+        // Meanwhile a second attempt or the user's own installation worked. This is said once.
+        assert_eq!(last_update_in(dir, "0.3.0"), Some(LastUpdate::Installed));
+        assert_eq!(last_update_in(dir, "0.3.0"), None);
+
+        std::fs::write(dir.join(ATTEMPT), "nonsense").unwrap();
+        assert_eq!(last_update_in(dir, "0.2.0"), None);
     }
 
     #[test]

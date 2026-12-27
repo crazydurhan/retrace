@@ -14,8 +14,10 @@ use retrace_ui::settings::HotkeyCaptureSlot;
 use retrace_ui::state::{ConnectionStatus, UiAppState, format_clip_subtitle, strip_share};
 use retrace_ui::theme;
 use retrace_ui::trouble::Remedy;
+use retrace_ui::updates::{self, LastUpdate};
 
 use crate::app::RetraceApp;
+use crate::updating::UpdateDownload;
 use crate::views::library::clip_source;
 use crate::views::motion::{self, arrival, thumbnail};
 use crate::views::notices::{Notice, NoticeKind, dismiss_key, notice, problem_notices};
@@ -115,9 +117,30 @@ fn notices(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> Vec<Notice> {
         );
     }
 
-    // While it is downloaded, there is nothing to do yet.
+    if app.last_update == Some(LastUpdate::Installed) {
+        let version = env!("CARGO_PKG_VERSION");
+        let text = tr!(
+            "Retrace was updated to {version}.",
+            "Retrace {version} sürümüne güncellendi.",
+        );
+        notices.push(
+            notice("updated-notice", NoticeKind::Info, text)
+                .child(
+                    key("updated-notes-btn", tr("What's new", "Yenilikler"))
+                        .on_click(|_, _, cx| cx.open_url(&updates::notes_of_this_version())),
+                )
+                .child(dismiss_key(
+                    "dismiss-updated",
+                    |app| app.last_update = None,
+                    cx,
+                )),
+        );
+    }
+
+    // While it is downloaded or installed, there is nothing to do.
     if let Some(version) = state.available_update.as_deref()
         && app.update_download.percent().is_none()
+        && !matches!(app.update_download, UpdateDownload::Installing)
     {
         let ready = app.update_download.is_ready();
         let text = match app.update_download.describe(version) {
@@ -134,7 +157,7 @@ fn notices(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> Vec<Notice> {
                 "open-release-btn",
                 tr("Open download page", "İndirme sayfasını aç"),
             )
-            .on_click(|_, _, cx| cx.open_url(retrace_ui::updates::RELEASE_PAGE))
+            .on_click(|_, _, cx| cx.open_url(updates::RELEASE_PAGE))
         };
         notices.push(
             notice("update-notice", NoticeKind::Info, text)
