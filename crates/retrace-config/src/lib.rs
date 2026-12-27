@@ -11,7 +11,7 @@ pub use schema::{
     NotificationCorner, NvencMultipass, NvencOptions, NvencPreset, NvencTuning, OneVplOptions,
     OneVplRateControl, OneVplTargetUsage, ReplayConfig, RetraceConfig, SaveLastHotkey,
     SettingsMode, ThemePreset, UiConfig, UiDensity, VideoConfig, VideoProfile, default_config_path,
-    default_output_dir,
+    default_output_dir, fallback_output_dirs,
 };
 pub use store::{ConfigError, ConfigLoadStatus, ConfigStore};
 pub use validate::{

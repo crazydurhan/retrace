@@ -140,6 +140,7 @@ mod unix_main {
             ipc_endpoint: endpoint.clone(),
             gallery_db_path,
             thumb_cache_dir,
+            fallback_dirs: retrace_config::fallback_output_dirs(),
             notifier: Arc::new(TracingNotifier),
             hardware: Arc::new(NullHardwareProvider::new()),
             telemetry_tick_interval: Duration::from_secs(1),
@@ -674,6 +675,10 @@ mod win_main {
 
         fn open_clips_folder(&self, dir: &Path) -> Result<(), RetraceError> {
             open_clips_folder(dir)
+        }
+
+        fn free_bytes(&self, dir: &Path) -> Option<u64> {
+            retrace_core::free_bytes(dir)
         }
 
         fn toggle_mic_mute(&self) -> Result<bool, RetraceError> {
@@ -1551,6 +1556,7 @@ mod win_main {
             ipc_endpoint: endpoint.clone(),
             gallery_db_path,
             thumb_cache_dir,
+            fallback_dirs: retrace_config::fallback_output_dirs(),
             notifier,
             hardware: hardware.clone(),
             telemetry_tick_interval: Duration::from_secs(1),

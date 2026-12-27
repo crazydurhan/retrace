@@ -31,7 +31,7 @@ flowchart LR
 3. **Encoding:** Retrace detects the available hardware encoders. It uses a native backend where one is available and otherwise falls back to the universal Windows Media Foundation backend.
 4. **Audio:** WASAPI sources are mixed into one to six tracks and encoded as AAC.
 5. **Buffering:** Encoded packets are kept in a RAM ring buffer limited by both duration and memory use. A pause of more than five seconds, such as a locked screen or sleep, is cut out.
-6. **Saving:** The hotkey takes a snapshot of the buffer. A background task writes it to a temporary file, then renames it when the clip is complete. Clips are written one at a time.
+6. **Saving:** The hotkey takes a snapshot of the buffer. A background task writes it to a temporary file, then renames it when the clip is complete. Clips are written one at a time. If the chosen folder cannot be written to, the clip goes to `Videos\Retrace` or, failing that, to `Retrace Clips` in the user folder.
 
 ## Idle load
 

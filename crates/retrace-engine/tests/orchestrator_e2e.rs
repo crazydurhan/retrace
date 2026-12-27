@@ -405,6 +405,7 @@ impl TestEngineHarness {
             ipc_endpoint: endpoint.clone(),
             gallery_db_path: gallery_db_path.clone(),
             thumb_cache_dir: thumb_cache_dir.clone(),
+            fallback_dirs: vec![temp.path().join("fallback")],
             initial_video_extradata: video_extradata,
             initial_audio_tracks: audio_tracks,
             notifier: notifier.clone(),
@@ -1475,6 +1476,110 @@ async fn clips_are_written_one_at_a_time() {
     env.shutdown().await;
 }
 
+#[cfg(feature = "ffmpeg")]
+#[tokio::test]
+async fn a_clip_goes_to_another_folder_if_the_chosen_one_cannot_be_used() {
+    let env = TestEngineHarness::start_with_mock_h264_aac_stream().await;
+    env.feed_seconds(3).await;
+    let chosen = env.handle.get_config().replay.output_dir;
+    std::fs::write(&chosen, "a file where the folder should be").unwrap();
+
+    let saved = env.handle.trigger_save_replay(Some(2)).await.unwrap();
+
+    let other = env._temp.path().join("fallback");
+    assert_eq!(saved.path.parent(), Some(other.as_path()));
+    assert!(saved.path.is_file());
+    assert_eq!(env.gallery_count(), 1);
+    assert_eq!(env.notifier.saved_notifications().len(), 1);
+    let warnings = env.notifier.error_notifications();
+    assert_eq!(warnings.len(), 1);
+    assert!(
+        warnings[0].1.contains(&other.display().to_string()),
+        "{warnings:?}"
+    );
+
+    // Without any folder that works, the user learns about the chosen one.
+    std::fs::remove_dir_all(&other).unwrap();
+    std::fs::write(&other, "").unwrap();
+    assert!(env.handle.trigger_save_replay(Some(2)).await.is_err());
+    assert_eq!(env.notifier.saved_notifications().len(), 1);
+    assert_eq!(env.notifier.error_notifications().len(), 2);
+    env.shutdown().await;
+}
+
+/// Hardware on a computer with this much free space.
+struct Disk(std::sync::atomic::AtomicU64);
+
+impl EngineHardwareProvider for Disk {
+    fn free_bytes(&self, _dir: &Path) -> Option<u64> {
+        Some(self.0.load(std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+#[cfg(feature = "ffmpeg")]
+#[tokio::test]
+async fn the_user_is_told_once_that_the_disk_is_almost_full() {
+    let disk = Arc::new(Disk((600 << 20).into()));
+    let env =
+        TestEngineHarness::start_with_options(ContainerFormat::Fmp4, "", Some(disk.clone()), None)
+            .await;
+    env.feed_seconds(3).await;
+    let warnings_after = async |free_mb: u64| {
+        disk.0
+            .store(free_mb << 20, std::sync::atomic::Ordering::Relaxed);
+        env.handle.trigger_save_replay(Some(2)).await.unwrap();
+        env.notifier.error_notifications().len()
+    };
+
+    // The replay may take 256 MB here, and two of them have to fit.
+    assert_eq!(warnings_after(600).await, 0);
+    assert_eq!(warnings_after(500).await, 1);
+    assert_eq!(warnings_after(400).await, 1);
+    assert_eq!(warnings_after(600).await, 1);
+    assert_eq!(warnings_after(400).await, 2);
+    env.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_almost_full_disk_is_reported_when_recording_starts() {
+    let disk = Arc::new(Disk((100 << 20).into()));
+    let env =
+        TestEngineHarness::start_with_options(ContainerFormat::Fmp4, "", Some(disk), None).await;
+    env.handle.start_buffer_async().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while env.notifier.error_notifications().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("a warning");
+    env.shutdown().await;
+}
+
+#[cfg(feature = "ffmpeg")]
+#[tokio::test(flavor = "multi_thread")]
+async fn saving_does_not_wait_for_a_long_scan_of_the_folder() {
+    let env = TestEngineHarness::start_with_mock_h264_aac_stream().await;
+    env.feed_seconds(3).await;
+    let first = env.handle.trigger_save_replay(Some(2)).await.unwrap().path;
+    for i in 0..300 {
+        std::fs::copy(&first, first.with_file_name(format!("old{i}.mp4"))).unwrap();
+    }
+    let handle = env.handle.clone();
+    let scan = std::thread::spawn(move || handle.sync_gallery().unwrap());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let saved = env.handle.trigger_save_replay(Some(2)).await.unwrap();
+
+    assert!(!scan.is_finished(), "the clip waited for the scan");
+    scan.join().unwrap();
+    assert_eq!(env.gallery_count(), 302);
+    let store = GalleryStore::open(&env.gallery_db_path, &env.thumb_cache_dir).unwrap();
+    let clip = store.get_clip_by_path(&saved.path).unwrap().unwrap();
+    assert!(clip.recorded);
+    env.shutdown().await;
+}
+
 #[test]
 fn own_windows_are_not_mistaken_for_the_recorded_app() {
     use retrace_engine::filename::is_retrace_process;
@@ -1504,6 +1609,7 @@ async fn a_damaged_gallery_does_not_stop_the_engine() {
         ipc_endpoint: IpcEndpoint::unique_temp("retrace-damaged-gallery"),
         gallery_db_path: temp.path().join("gallery.db"),
         thumb_cache_dir: temp.path().join("thumbs"),
+        fallback_dirs: vec![],
         initial_video_extradata: CodecExtradata::new(VideoCodec::H264, 320, 180, 30, 1, vec![]),
         initial_audio_tracks: vec![],
         notifier: notifier.clone(),

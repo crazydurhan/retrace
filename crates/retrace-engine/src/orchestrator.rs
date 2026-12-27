@@ -2,6 +2,7 @@
 //! non-blocking clip flush pipeline, gallery registration, and live telemetry state.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -11,7 +12,7 @@ use retrace_config::{ConfigStore, RetraceConfig, validate_config};
 use retrace_core::{
     AudioDeviceInfo, AudioTrackMetadata, CodecExtradata, EncodedAudioPacket, EncodedVideoPacket,
     EncoderBackendKind, EncoderCapability, GpuAdapterInfo, Language, MonitorInfo, Notifier,
-    ReplayState, RetraceError, SaveNotification, VideoCodec, set_language, tr,
+    ReplayState, RetraceError, SaveNotification, VideoCodec, file_size, set_language, tr,
 };
 use retrace_gallery::GalleryStore;
 use retrace_ipc::{
@@ -28,6 +29,9 @@ const EVENT_BUS_CAPACITY: usize = 256;
 
 /// Age from which an unfinished file is certainly not being written any more.
 const LEFTOVER_MIN_AGE: Duration = Duration::from_secs(3_600);
+
+/// The disk is almost full when two of the largest clips do not fit, but never above this.
+const MAX_LOW_SPACE_MB: u64 = 4 * 1024;
 
 /// Enumerated local graphics, encoder, monitor, and audio hardware capabilities.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -78,6 +82,11 @@ pub trait EngineHardwareProvider: Send + Sync {
     fn open_clips_folder(&self, dir: &Path) -> Result<(), RetraceError> {
         std::fs::create_dir_all(dir)?;
         Ok(())
+    }
+
+    /// Free space on the drive of `dir`, if it is known.
+    fn free_bytes(&self, _dir: &Path) -> Option<u64> {
+        None
     }
 
     /// Toggles microphone mute state on the active audio pipeline, returning the new mute state.
@@ -166,6 +175,8 @@ pub struct EngineOrchestratorOptions {
     pub gallery_db_path: PathBuf,
     /// Directory storing cached JPEG gallery thumbnails.
     pub thumb_cache_dir: PathBuf,
+    /// Where a clip goes when the folder that the user chose cannot be written to, best first.
+    pub fallback_dirs: Vec<PathBuf>,
     /// Initial video codec extradata used to seed [`ReplayRingBuffer`].
     pub initial_video_extradata: CodecExtradata,
     /// Initial audio track descriptors used to seed [`ReplayRingBuffer`].
@@ -191,6 +202,10 @@ struct EngineState {
     lifecycle: Mutex<()>,
     /// Held while a clip is written. Several at once would only slow each other and the game down.
     save_turn: Arc<Mutex<()>>,
+    /// Where clips go when the chosen folder cannot be written to.
+    fallback_dirs: Vec<PathBuf>,
+    /// Whether the user knows that the disk is almost full.
+    low_space_reported: AtomicBool,
     shutdown_tx: watch::Sender<bool>,
 }
 
@@ -424,6 +439,35 @@ impl EngineState {
         }
     }
 
+    /// Tells the user, once, that the disk for the clips is almost full. This may wait for a
+    /// sleeping or disconnected drive.
+    fn check_free_space(&self) {
+        let (dir, max_clip_mb) = {
+            let cfg = self.config.read().unwrap_or_else(|e| e.into_inner());
+            (cfg.replay.output_dir.clone(), cfg.replay.max_memory_mb)
+        };
+        let Some(free) = self.hardware.free_bytes(&dir) else {
+            return;
+        };
+        let needed = (u64::from(max_clip_mb) * 2).min(MAX_LOW_SPACE_MB) * 1024 * 1024;
+        let low = free < needed;
+        if self.low_space_reported.swap(low, Ordering::Relaxed) || !low {
+            return;
+        }
+        let left = file_size(free);
+        tracing::warn!(dir = %dir.display(), free, "the disk for the clips is almost full");
+        self.notifier.notify_error(
+            &tr!(
+                "Only {left} left for clips",
+                "Klipler için {left} yer kaldı"
+            ),
+            tr(
+                "Free some space, or choose a folder on another drive.",
+                "Biraz yer aç ya da başka bir sürücüde klasör seç.",
+            ),
+        );
+    }
+
     /// Deletes the oldest recorded clips when they take more space than the user allows.
     async fn enforce_clip_limit(&self, newest: &Path) {
         let limit_gb = {
@@ -482,11 +526,12 @@ impl EngineState {
         let hardware = Arc::clone(&self.hardware);
         let save_turn = Arc::clone(&self.save_turn);
         let gallery = Arc::clone(&self.gallery);
+        let fallback_dirs = self.fallback_dirs.clone();
 
         // Everything that can block runs inside spawn_blocking. That also keeps the turn until the
         // clip is written, even when the caller stops waiting for it.
-        let saved_meta =
-            tokio::task::spawn_blocking(move || -> Result<SavedReplayInfo, RetraceError> {
+        let (saved_meta, other_dir) = tokio::task::spawn_blocking(
+            move || -> Result<(SavedReplayInfo, Option<PathBuf>), RetraceError> {
                 let raw_app_name = hardware.active_app_name();
                 let app_name = {
                     let trimmed = raw_app_name.trim();
@@ -501,10 +546,23 @@ impl EngineState {
 
                 // The clip and its name are already those of the moment the key was pressed.
                 let _turn = save_turn.lock().unwrap_or_else(|e| e.into_inner());
-                std::fs::create_dir_all(&output_dir)?;
-                let dest_path =
-                    unique_clip_path(&output_dir, &template, &app_name, container, pressed_at);
-                let meta = ClipMuxer::write_snapshot_atomic(&snapshot, container, &dest_path)?;
+                let write_to = |dir: &Path| {
+                    std::fs::create_dir_all(dir)?;
+                    let path = unique_clip_path(dir, &template, &app_name, container, pressed_at);
+                    ClipMuxer::write_snapshot_atomic(&snapshot, container, &path)
+                };
+                let (meta, other_dir) = match write_to(&output_dir) {
+                    Ok(meta) => (meta, None),
+                    // The moment cannot be repeated, so the clip goes wherever it can.
+                    Err(err) => {
+                        let dir = output_dir.display();
+                        tracing::warn!(%dir, error = %err, "trying another folder");
+                        let mut others = fallback_dirs.iter().filter(|dir| **dir != output_dir);
+                        others
+                            .find_map(|dir| Some((write_to(dir).ok()?, Some(dir.clone()))))
+                            .ok_or(err)?
+                    }
+                };
                 {
                     let mut store = gallery.lock().unwrap_or_else(|e| e.into_inner());
                     // The clip is already safe on disk. The next gallery sync picks it up, so an
@@ -517,19 +575,21 @@ impl EngineState {
                         );
                     }
                 }
-                Ok(SavedReplayInfo {
+                let saved = SavedReplayInfo {
                     path: meta.path,
                     app_name,
                     duration_ms: meta.duration_ms,
                     size_bytes: meta.size_bytes,
-                })
-            })
-            .await
-            .map_err(|join_err| {
-                RetraceError::Media(format!(
-                    "replay flush worker panicked or cancelled: {join_err}"
-                ))
-            })??;
+                };
+                Ok((saved, other_dir))
+            },
+        )
+        .await
+        .map_err(|join_err| {
+            RetraceError::Media(format!(
+                "replay flush worker panicked or cancelled: {join_err}"
+            ))
+        })??;
 
         let notification = SaveNotification {
             path: saved_meta.path.clone(),
@@ -538,7 +598,22 @@ impl EngineState {
             size_bytes: saved_meta.size_bytes,
         };
         self.notifier.notify_clip_saved(&notification);
+        let in_chosen_dir = other_dir.is_none();
+        if let Some(dir) = other_dir {
+            let dir = dir.display();
+            self.notifier.notify_error(
+                tr("Saved in another folder", "Başka klasöre kaydedildi"),
+                &tr!(
+                    "The chosen folder cannot be used. The clip is in {dir}",
+                    "Seçtiğin klasör kullanılamıyor. Klip burada: {dir}",
+                ),
+            );
+        }
         self.enforce_clip_limit(&saved_meta.path).await;
+        if in_chosen_dir {
+            let state = Arc::clone(self);
+            let _ = tokio::task::spawn_blocking(move || state.check_free_space()).await;
+        }
 
         let _ = self.event_tx.send(EngineEvent::ClipSaved {
             path: saved_meta.path.clone(),
@@ -705,9 +780,15 @@ impl EngineHandle {
     /// Starts background capture and buffering on a blocking pool thread so async workers never stall.
     pub async fn start_buffer_async(&self) -> Result<(), RetraceError> {
         let state = Arc::clone(&self.state);
-        tokio::task::spawn_blocking(move || state.start_buffer())
+        let started = tokio::task::spawn_blocking(move || state.start_buffer())
             .await
-            .map_err(|e| RetraceError::Capture(format!("start_buffer task failed: {e}")))?
+            .map_err(|e| RetraceError::Capture(format!("start_buffer task failed: {e}")))?;
+        if started.is_ok() {
+            let state = Arc::clone(&self.state);
+            // Not awaited: a sleeping or disconnected drive can take long to answer.
+            tokio::task::spawn_blocking(move || state.check_free_space());
+        }
+        started
     }
 
     /// Stops background capture and buffering cleanly synchronously.
@@ -767,7 +848,12 @@ impl EngineHandle {
     pub fn sync_gallery(&self) -> Result<retrace_gallery::SyncReport, RetraceError> {
         let output_dir = self.get_config().replay.output_dir;
         std::fs::create_dir_all(&output_dir)?;
-        let mut store = self.state.gallery.lock().unwrap_or_else(|e| e.into_inner());
+        // Reading many new clips takes long, so it has a connection of its own. A clip that is
+        // saved meanwhile does not have to wait for it.
+        let mut store = {
+            let shared = self.state.gallery.lock().unwrap_or_else(|e| e.into_inner());
+            GalleryStore::open(shared.db_path(), shared.thumb_cache_dir())?
+        };
         for dir in [output_dir.as_path(), store.thumb_cache_dir()] {
             let removed = retrace_media::remove_leftovers(dir, LEFTOVER_MIN_AGE);
             if removed > 0 {
@@ -856,6 +942,8 @@ impl EngineOrchestrator {
             telemetry: Arc::new(RwLock::new(initial_telemetry)),
             lifecycle: Mutex::new(()),
             save_turn: Arc::new(Mutex::new(())),
+            fallback_dirs: options.fallback_dirs,
+            low_space_reported: AtomicBool::new(false),
             shutdown_tx,
         });
 
@@ -1056,14 +1144,12 @@ async fn dispatch_request(state: &Arc<EngineState>, request: IpcRequest) -> IpcR
             Err(err) => error_to_ipc_response(&err),
         },
         IpcRequest::StartBuffer => {
-            let state = Arc::clone(state);
-            match tokio::task::spawn_blocking(move || state.start_buffer()).await {
-                Ok(Ok(())) => IpcResponse::Ok,
-                Ok(Err(err)) => error_to_ipc_response(&err),
-                Err(err) => IpcResponse::error(
-                    "START_BUFFER_FAILED",
-                    format!("start_buffer worker failed: {err}"),
-                ),
+            let handle = EngineHandle {
+                state: Arc::clone(state),
+            };
+            match handle.start_buffer_async().await {
+                Ok(()) => IpcResponse::Ok,
+                Err(err) => error_to_ipc_response(&err),
             }
         }
         IpcRequest::StopBuffer => {

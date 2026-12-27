@@ -724,6 +724,7 @@ fn trim_clip_ffmpeg(
     if progress.is_cancelled() {
         return Err(RetraceError::Cancelled);
     }
+    guard.flush_to_disk();
     guard.commit()?;
     progress.reach(end_us.0, start_us.0, end_us.0);
 

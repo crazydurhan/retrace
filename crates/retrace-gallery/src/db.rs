@@ -311,6 +311,22 @@ pub(crate) fn upsert_clip(conn: &Connection, p: &UpsertClipParams) -> Result<i64
     .map_err(|err| sqlite_err("failed to upsert clip record", err))
 }
 
+/// Whether the clip is in the index already and has not changed since.
+pub(crate) fn is_current(conn: &Connection, p: &UpsertClipParams) -> Result<bool, RetraceError> {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM clips WHERE file_path = ?1 AND size_bytes = ?2
+            AND mtime_secs = ?3 AND mtime_nanos = ?4)",
+        params![
+            p.file_path,
+            i64::try_from(p.size_bytes).unwrap_or(i64::MAX),
+            p.mtime_secs,
+            i64::from(p.mtime_nanos),
+        ],
+        |row| row.get(0),
+    )
+    .map_err(|err| sqlite_err("failed to look for a clip record", err))
+}
+
 /// Updates only the `thumbnail_path` column for an existing clip row.
 pub(crate) fn update_thumbnail_path(
     conn: &Connection,
@@ -513,4 +529,36 @@ pub(crate) fn row_to_clip_record(row: &Row<'_>) -> rusqlite::Result<ClipRecord> 
         recorded: row.get(13)?,
         kept: row.get(14)?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_clip_is_current_until_its_file_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = open_and_init(&dir.path().join("gallery.db")).unwrap();
+        let mut clip = UpsertClipParams {
+            file_path: "a.mp4".into(),
+            file_name: "a.mp4".into(),
+            app_name: "A: B".into(),
+            created_at_unix: 0,
+            mtime_secs: 5,
+            mtime_nanos: 6,
+            duration_ms: 1,
+            size_bytes: 7,
+            width: 1,
+            height: 1,
+            fps: 1.0,
+            codec: "h264".into(),
+            audio_track_names: vec![],
+            thumbnail_path: None,
+        };
+        assert!(!is_current(&conn, &clip).unwrap());
+        upsert_clip(&conn, &clip).unwrap();
+        assert!(is_current(&conn, &clip).unwrap());
+        clip.mtime_nanos += 1;
+        assert!(!is_current(&conn, &clip).unwrap());
+    }
 }

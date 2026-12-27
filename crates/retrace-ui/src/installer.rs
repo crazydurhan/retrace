@@ -13,9 +13,9 @@ use gpui_kit::{
     SharedString, Size, TitlebarOptions, Window, WindowBounds, WindowOptions, px, size,
 };
 use retrace_config::{ConfigStore, default_config_path};
-use retrace_core::{LOG_DIR_NAME, Language, set_language, tr};
+use retrace_core::{LOG_DIR_NAME, Language, free_bytes, set_language, tr};
 use retrace_ui::installation::{
-    Answers, Failure, Installation, Occasion, SetupRequest, folder_in, free_bytes, is_writable,
+    Answers, Failure, Installation, Occasion, SetupRequest, folder_in, is_writable,
 };
 use retrace_ui::settings::{HotkeyCaptureOutcome, format_keystroke_chord};
 use retrace_ui::state::{QUICK_DURATIONS, default_data_dir, strip_share};

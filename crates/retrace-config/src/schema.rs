@@ -916,6 +916,15 @@ pub fn default_output_dir() -> PathBuf {
     }
 }
 
+/// Returns the folders for a clip when the folder that the user chose cannot be written to, best
+/// first. Windows can protect Videos from programs that it does not know, but not the last one.
+pub fn fallback_output_dirs() -> Vec<PathBuf> {
+    let videos = default_output_dir();
+    let home = videos.ancestors().nth(2);
+    let own = home.map(|home| home.join("Retrace Clips"));
+    [Some(videos.clone()), own].into_iter().flatten().collect()
+}
+
 /// Returns the platform-appropriate default path for `config.toml`.
 ///
 /// - Windows: `%AppData%\Retrace\config.toml`

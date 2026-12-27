@@ -73,14 +73,73 @@ impl TempFileGuard {
         &self.tmp_path
     }
 
-    /// Atomically renames the staged temporary file to the final destination path.
+    /// Makes sure that the content is on the disk, so that a power cut right after
+    /// [`Self::commit`] cannot leave an empty or damaged file under the final name.
+    #[cfg(feature = "ffmpeg")]
+    pub(crate) fn flush_to_disk(&self) {
+        let file = std::fs::OpenOptions::new().write(true).open(&self.tmp_path);
+        if let Err(err) = file.and_then(|file| file.sync_all()) {
+            tracing::warn!(path = %self.tmp_path.display(), error = %err, "file not flushed");
+        }
+    }
+
+    /// Gives the staged temporary file its final name.
     ///
     /// Callers must ensure all open file handles / FFmpeg output contexts referencing
     /// [`Self::tmp_path`] have been flushed and dropped before invoking this method.
     pub(crate) fn commit(mut self) -> Result<(), RetraceError> {
-        std::fs::rename(&self.tmp_path, &self.dest_path)?;
-        self.committed = true;
+        move_finished_file(
+            &self.tmp_path,
+            &self.dest_path,
+            |from, to| std::fs::rename(from, to),
+            std::thread::sleep,
+        )?;
+        // After a copy the temporary file is still there.
+        self.committed = !self.tmp_path.exists();
         Ok(())
+    }
+}
+
+/// Pauses between attempts to rename a finished file, about three seconds in all.
+#[cfg(any(feature = "ffmpeg", test))]
+const RENAME_PAUSES_MS: [u64; 7] = [20, 50, 100, 200, 400, 800, 1_500];
+
+/// Renames a finished file. A virus scanner may hold a new file for a moment, which makes Windows
+/// refuse that, so it tries again and finally makes a copy.
+#[cfg(any(feature = "ffmpeg", test))]
+fn move_finished_file(
+    tmp: &Path,
+    dest: &Path,
+    mut rename: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+    mut pause: impl FnMut(Duration),
+) -> Result<(), RetraceError> {
+    let mut pauses = RENAME_PAUSES_MS.into_iter();
+    loop {
+        let Err(err) = rename(tmp, dest).map_err(RetraceError::Io) else {
+            return Ok(());
+        };
+        if !matches!(err.code(), "FILE_IN_USE" | "NO_ACCESS") {
+            return Err(err);
+        }
+        if let Some(ms) = pauses.next() {
+            pause(Duration::from_millis(ms));
+            continue;
+        }
+        tracing::warn!(path = %tmp.display(), error = %err, "finished file is held; copying it");
+        // Never writes over anything, so whatever is there after a failure is only a part.
+        let copied = std::fs::File::create_new(dest).and_then(|mut to| {
+            let copied = std::fs::File::open(tmp)
+                .and_then(|mut from| std::io::copy(&mut from, &mut to))
+                .and_then(|_| to.sync_all());
+            drop(to);
+            copied.inspect_err(|_| {
+                let _ = std::fs::remove_file(dest);
+            })
+        });
+        return copied.map_err(|copy_err| {
+            tracing::warn!(path = %dest.display(), error = %copy_err, "copy failed too");
+            err
+        });
     }
 }
 
@@ -1105,9 +1164,62 @@ pub(crate) mod ff {
 #[cfg(test)]
 mod tests {
     use super::{
-        MonotonicDtsTracker, TempFileGuard, paths_refer_to_same_file, remove_leftovers,
-        temp_path_for,
+        MonotonicDtsTracker, TempFileGuard, move_finished_file, paths_refer_to_same_file,
+        remove_leftovers, temp_path_for,
     };
+
+    /// A finished file and a rename that Windows refuses `refusals` times.
+    fn move_with_refusals(refusals: usize, dest_exists_as_folder: bool) -> (bool, usize, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let (tmp, dest) = (dir.path().join("a.retrace.tmp"), dir.path().join("a.mp4"));
+        std::fs::write(&tmp, b"complete").unwrap();
+        if dest_exists_as_folder {
+            std::fs::create_dir(&dest).unwrap();
+        }
+        let (mut calls, mut pauses) = (0, 0);
+        let moved = move_finished_file(
+            &tmp,
+            &dest,
+            |from, to| {
+                calls += 1;
+                if calls <= refusals {
+                    return Err(std::io::ErrorKind::PermissionDenied.into());
+                }
+                std::fs::rename(from, to)
+            },
+            |_| pauses += 1,
+        );
+        let content = std::fs::read_to_string(&dest).unwrap_or_default();
+        (moved.is_ok(), pauses, content)
+    }
+
+    #[test]
+    fn a_finished_file_waits_for_a_program_that_holds_it() {
+        assert_eq!(move_with_refusals(0, false), (true, 0, "complete".into()));
+        assert_eq!(move_with_refusals(3, false), (true, 3, "complete".into()));
+    }
+
+    #[test]
+    fn a_finished_file_that_stays_held_is_copied() {
+        let (moved, _, content) = move_with_refusals(usize::MAX, false);
+        assert!(moved);
+        assert_eq!(content, "complete");
+        assert!(!move_with_refusals(usize::MAX, true).0);
+    }
+
+    #[test]
+    fn a_rename_that_cannot_work_is_not_tried_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut pauses = 0;
+        let moved = move_finished_file(
+            &dir.path().join("none"),
+            &dir.path().join("a.mp4"),
+            |from, to| std::fs::rename(from, to),
+            |_| pauses += 1,
+        );
+        assert!(moved.is_err());
+        assert_eq!(pauses, 0);
+    }
 
     #[test]
     fn only_old_unfinished_files_are_removed() {

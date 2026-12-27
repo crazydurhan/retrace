@@ -442,6 +442,10 @@ pub(crate) fn sync_directory_impl(
             .map_err(|err| sqlite_err("failed to begin gallery sync transaction", err))?;
 
         for params in &pending_upserts {
+            // The recorder may have added it since, and it knows the real name of the app.
+            if db::is_current(&tx, params)? {
+                continue;
+            }
             db::upsert_clip(&tx, params)?;
         }
         for (id, thumb) in &pending_thumb_repairs {

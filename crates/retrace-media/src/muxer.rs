@@ -328,6 +328,7 @@ fn write_snapshot_atomic_ffmpeg(
     }
 
     // Atomically move `<dest>.retrace.tmp` -> `dest_path`.
+    guard.flush_to_disk();
     guard.commit()?;
 
     let size_bytes = std::fs::metadata(dest_path)?.len();
