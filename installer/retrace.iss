@@ -586,6 +586,7 @@ begin
   DelTree(Folder + 'gallery.*', False, True, False);
   DelTree(Folder + 'library.*', False, True, False);
   DelTree(Folder + 'window.*', False, True, False);
+  DelTree(Folder + 'microphone-muted', False, True, False);
   DelTree(Folder + 'logs', True, True, True);
   DelTree(Folder + 'thumbs', True, True, True);
   RemoveDir(Folder);
