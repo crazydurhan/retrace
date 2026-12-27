@@ -809,3 +809,30 @@ fn decoding_times_stay_in_order_across_a_break() {
         }
     }
 }
+
+/// Eight hours at 60 fps with two sound tracks, saved every half hour.
+#[test]
+fn a_long_session_keeps_its_length_and_memory() {
+    const FRAME_US: i64 = 16_667;
+    const SOUND_US: i64 = 21_333;
+    let mut buffer = make_test_buffer(60, 256 * 1024 * 1024);
+    let (mut sound_pts, mut most_bytes) = (0, 0);
+    for frame in 0..8 * 3_600 * 60i64 {
+        let pts = frame * FRAME_US;
+        buffer.push_video(fake_video_pkt(pts, frame % 120 == 0, 400));
+        while sound_pts <= pts {
+            for track in 0..2 {
+                buffer.push_audio(fake_audio_pkt(track, sound_pts, 64));
+            }
+            sound_pts += SOUND_US;
+        }
+        if frame % (30 * 60 * 60) == 30 * 60 * 60 - 1 {
+            let length = buffer.snapshot(60).unwrap().duration_us();
+            assert!((59_000_000..=63_000_000).contains(&length), "{length}");
+            most_bytes = most_bytes.max(buffer.stats().memory_bytes);
+        }
+    }
+    // A minute, plus at most one group of frames that starts with a key frame.
+    let a_second = 60 * 400 + 2 * 47 * 64;
+    assert!(most_bytes <= 64 * a_second, "{most_bytes}");
+}
