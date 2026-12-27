@@ -923,8 +923,9 @@ fn a_clip_fits_a_size_limit_and_plays_everywhere() {
     assert!((2_998..=3_000).contains(&result.duration_ms));
     assert_eq!(info.codec_name, "h264");
     assert_eq!(info.audio_tracks.len(), 1);
-    assert_eq!(info.height, 480);
-    assert_eq!(info.width % 2, 0);
+    // The smaller one if the encoder went over the limit at first.
+    let size = (info.width, info.height);
+    assert!([(852, 480), (640, 360)].contains(&size), "{size:?}");
     assert!((info.fps - 30.0).abs() < 1.0, "{} fps", info.fps);
     assert!((89..=91).contains(&result.video_packet_count));
     // Chats read the length from the start of the file.
