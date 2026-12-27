@@ -1,0 +1,2 @@
+# Public half of the key that signs updates. `.\dev -NewUpdateKey` makes both halves.
+# While there is no key here, Retrace only tells about new versions and downloads nothing.

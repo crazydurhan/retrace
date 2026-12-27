@@ -24,6 +24,9 @@ jobs:
     name: Publish GitHub Release Asset
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
       - name: Download installer artifact
         env:
           GH_TOKEN: ${{ github.token }}
@@ -35,15 +38,29 @@ jobs:
             -D release-assets
           ls -lh release-assets
 
+      # Installed copies download only what is signed with the key they were built with.
+      - name: Sign the update
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          VERSION="${TAG#v}"
+          EXE_FILE="release-assets/Retrace-Setup-$VERSION-x64.exe"
+          if [ ! -f "$EXE_FILE" ]; then
+            echo "The artifact has no $EXE_FILE!" >&2
+            exit 1
+          fi
+          if ! grep -qv '^#' installer/update-key.pub; then
+            echo "::warning::There is no update key yet, so this release cannot be downloaded by the app."
+            exit 0
+          fi
+          installer/sign-update.sh "$VERSION" "$EXE_FILE" "release-assets/Retrace-$VERSION-update.txt"
+
       - name: Compute SHA-256 and publish release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           EXE_FILE="$(ls release-assets/*.exe | head -n 1)"
-          if [ -z "$EXE_FILE" ]; then
-            echo "No .exe installer found in artifact!" >&2
-            exit 1
-          fi
           SHA="$(sha256sum "$EXE_FILE" | awk '{print toupper($1)}')"
           SIZE="$(du -h "$EXE_FILE" | awk '{print $1}')"
           FILE_NAME="$(basename "$EXE_FILE")"
@@ -107,10 +124,10 @@ jobs:
           EOF
 
           if gh release view "${{ inputs.tag }}" -R "${{ github.repository }}" >/dev/null 2>&1; then
-            gh release upload "${{ inputs.tag }}" "$EXE_FILE" -R "${{ github.repository }}" --clobber
+            gh release upload "${{ inputs.tag }}" release-assets/* -R "${{ github.repository }}" --clobber
             gh release edit "${{ inputs.tag }}" -R "${{ github.repository }}" --notes-file release-notes.md
           else
-            gh release create "${{ inputs.tag }}" "$EXE_FILE" \
+            gh release create "${{ inputs.tag }}" release-assets/* \
               -R "${{ github.repository }}" \
               --target main \
               --title "Retrace ${{ inputs.tag }}" \

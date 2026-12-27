@@ -79,6 +79,9 @@ Filename: "{app}\{#UiExe}"; Description: "{cm:LaunchProgram,{#StringChange(AppNa
 [UninstallDelete]
 ; Clean up leftover application directory only; NEVER touch %UserProfile%\Videos\Retrace clips.
 Type: filesandordirs; Name: "{app}\LICENSES"
+; Installers that Retrace downloaded to update itself.
+Type: filesandordirs; Name: "{localappdata}\{#AppName}\updates"
+Type: dirifempty; Name: "{localappdata}\{#AppName}"
 
 [Code]
 const

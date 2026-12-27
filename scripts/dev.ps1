@@ -17,6 +17,9 @@
 .PARAMETER Measure
     Measure how much of the computer the running Retrace uses. Builds nothing.
 
+.PARAMETER NewUpdateKey
+    Make the key that signs updates. Needed once. Builds nothing.
+
 .PARAMETER Check
     Only report which tools were found. Changes nothing.
 
@@ -33,6 +36,7 @@ param(
     [switch]$Test,
     [switch]$Installer,
     [switch]$Measure,
+    [switch]$NewUpdateKey,
     [switch]$Check
 )
 
@@ -202,6 +206,11 @@ function Invoke-Main {
 
     if ($Measure) {
         & (Join-Path $PSScriptRoot "measure.ps1")
+        return
+    }
+
+    if ($NewUpdateKey) {
+        & (Join-Path $PSScriptRoot "new-update-key.ps1")
         return
     }
 
