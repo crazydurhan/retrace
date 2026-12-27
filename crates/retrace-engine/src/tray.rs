@@ -1,6 +1,6 @@
 //! System tray icon status model, RGBA badge generator, and Windows `tray-icon` controller.
 
-use retrace_core::{ReplayState, decimal, tr};
+use retrace_core::{ReplayState, tr};
 use retrace_ipc::EngineTelemetry;
 
 use crate::brand;
@@ -65,7 +65,8 @@ pub fn format_tray_tooltip(telemetry: &EngineTelemetry) -> String {
     match TrayStatus::from_telemetry(telemetry) {
         TrayStatus::Buffering => {
             let secs = telemetry.buffered_secs.round();
-            let mb = decimal(f64::from(telemetry.buffer_ram_mb), 1);
+            // Whole numbers change seldom, and each change is a call to the taskbar.
+            let mb = telemetry.buffer_ram_mb.round();
             tr!(
                 "Retrace is recording, {secs} s in {mb} MB",
                 "Retrace kaydediyor, {mb} MB'ta {secs} sn",
@@ -127,15 +128,13 @@ mod win_impl {
     use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
     use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::WindowsAndMessaging::{
-        DispatchMessageW, GetMessageW, KillTimer, MSG, PostThreadMessageW, SetTimer,
-        TranslateMessage, WM_QUIT, WM_TIMER, WM_USER,
+        DispatchMessageW, GetMessageW, MSG, PostThreadMessageW, TranslateMessage, WM_QUIT, WM_USER,
     };
 
     use super::{TrayAction, TrayStatus, generate_status_icon_rgba};
 
     const ICON_SIZE: u32 = 32;
     const WM_TRAY_UPDATE: u32 = WM_USER + 301;
-    const TRAY_POLL_TIMER_MS: u32 = 50;
 
     struct ComStaGuard {
         should_uninit: bool,
@@ -294,39 +293,27 @@ mod win_impl {
             .map_err(|e| RetraceError::Unsupported(format!("failed to build tray icon: {e}")))
     }
 
-    fn drain_tray_events(
-        action_tx: &mpsc::UnboundedSender<TrayAction>,
-        id_open_ui: &tray_icon::menu::MenuId,
-        id_save: &tray_icon::menu::MenuId,
-        id_toggle: &tray_icon::menu::MenuId,
-        id_folder: &tray_icon::menu::MenuId,
-        id_exit: &tray_icon::menu::MenuId,
+    /// Forwards clicks as they happen, so the thread need not look for them on a timer.
+    fn forward_clicks(
+        action_tx: mpsc::UnboundedSender<TrayAction>,
+        items: [(&MenuItem, TrayAction); 5],
     ) {
-        while let Ok(menu_evt) = MenuEvent::receiver().try_recv() {
-            if menu_evt.id == *id_open_ui {
-                let _ = action_tx.send(TrayAction::OpenUi);
-            } else if menu_evt.id == *id_save {
-                let _ = action_tx.send(TrayAction::SaveReplay);
-            } else if menu_evt.id == *id_toggle {
-                let _ = action_tx.send(TrayAction::ToggleBuffer);
-            } else if menu_evt.id == *id_folder {
-                let _ = action_tx.send(TrayAction::OpenClipsFolder);
-            } else if menu_evt.id == *id_exit {
-                let _ = action_tx.send(TrayAction::Exit);
+        let actions = items.map(|(item, action)| (item.id().clone(), action));
+        let menu_tx = action_tx.clone();
+        MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
+            if let Some((_, action)) = actions.iter().find(|(id, _)| *id == event.id) {
+                let _ = menu_tx.send(*action);
             }
-        }
-
-        while let Ok(tray_evt) = TrayIconEvent::receiver().try_recv() {
-            if matches!(
-                tray_evt,
-                TrayIconEvent::DoubleClick {
-                    button: MouseButton::Left,
-                    ..
-                }
-            ) {
+        })));
+        TrayIconEvent::set_event_handler(Some(move |event| {
+            if let TrayIconEvent::DoubleClick {
+                button: MouseButton::Left,
+                ..
+            } = event
+            {
                 let _ = action_tx.send(TrayAction::OpenUi);
             }
-        }
+        }));
     }
 
     /// Texts of the menu from top to bottom.
@@ -400,16 +387,20 @@ mod win_impl {
             }
         };
 
-        let id_open_ui = item_open_ui.id().clone();
-        let id_save = item_save.id().clone();
-        let id_toggle = item_toggle.id().clone();
-        let id_folder = item_folder.id().clone();
-        let id_exit = item_exit.id().clone();
-
-        let timer_id = unsafe { SetTimer(None, 0, TRAY_POLL_TIMER_MS, None) };
+        forward_clicks(
+            action_tx,
+            [
+                (&item_open_ui, TrayAction::OpenUi),
+                (&item_save, TrayAction::SaveReplay),
+                (&item_toggle, TrayAction::ToggleBuffer),
+                (&item_folder, TrayAction::OpenClipsFolder),
+                (&item_exit, TrayAction::Exit),
+            ],
+        );
         let _ = ready_tx.send(Ok(thread_id));
 
         let mut current_status = initial_status;
+        let mut current_tooltip = String::new();
         let mut msg = MSG::default();
 
         loop {
@@ -430,7 +421,10 @@ mod win_impl {
                         }
                         current_status = upd.status;
                     }
-                    let _ = tray.set_tooltip(Some(upd.tooltip));
+                    if upd.tooltip != current_tooltip {
+                        let _ = tray.set_tooltip(Some(&upd.tooltip));
+                        current_tooltip = upd.tooltip;
+                    }
                     let items = [
                         &item_open_ui,
                         &item_save,
@@ -449,37 +443,13 @@ mod win_impl {
                 continue;
             }
 
-            if msg.message == WM_TIMER {
-                drain_tray_events(
-                    &action_tx,
-                    &id_open_ui,
-                    &id_save,
-                    &id_toggle,
-                    &id_folder,
-                    &id_exit,
-                );
-                continue;
-            }
-
             unsafe {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
-            drain_tray_events(
-                &action_tx,
-                &id_open_ui,
-                &id_save,
-                &id_toggle,
-                &id_folder,
-                &id_exit,
-            );
         }
 
-        if timer_id != 0 {
-            unsafe {
-                let _ = KillTimer(None, timer_id);
-            }
-        }
+        MenuEvent::set_event_handler(None);
         drop(tray);
     }
 }

@@ -8,6 +8,7 @@
 //! `WasapiAudioPipeline` are gated behind `#[cfg(windows)]`.
 
 use std::f32::consts::FRAC_1_SQRT_2;
+use std::time::Duration;
 
 use retrace_config::{AudioConfig, AudioSourceConfig};
 use retrace_core::{AudioCodec, RetraceError};
@@ -149,6 +150,12 @@ fn decode_single_sample(bytes: &[u8], format: PcmSampleFormat) -> f32 {
     }
 }
 
+/// Time until a sound device is tried again after `failures` failed attempts in a row. A new or
+/// changed device ends the wait early, so a missing one need not be looked for all the time.
+pub fn reconnect_wait(failures: u32) -> Duration {
+    Duration::from_millis(250 << failures.saturating_sub(1).min(4))
+}
+
 /// Validates an [`AudioConfig`] before starting the WASAPI capture and encoding pipeline.
 ///
 /// Enforces:
@@ -231,6 +238,7 @@ mod win_impl {
     use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
     use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 
+    use super::reconnect_wait;
     use crate::aac_encoder::AacTrackEncoder;
     use crate::mixer::{
         AAC_FRAME_SAMPLES, AudioTrackMixer, BlockClock, BlockTick, DriftCompensator,
@@ -255,14 +263,17 @@ mod win_impl {
     /// default-device hot-swap checks.
     const WASAPI_EVENT_WAIT_MS: u32 = 20;
 
+    /// The same while nothing plays. Sound that starts again ends the wait at once.
+    const WASAPI_SILENT_WAIT_MS: u32 = 50;
+
     /// Sleep interval used when falling back to `StreamMode::PollingShared`.
     const WASAPI_POLLING_SLEEP_MS: u32 = 5;
 
     /// Blocks in a row (about a second) an encoder may reject before the pipeline gives up.
     const MAX_FAILED_BLOCKS: u32 = 47;
 
-    /// Backoff interval between device/process reconnect attempts.
-    const RECONNECT_BACKOFF: Duration = Duration::from_millis(250);
+    /// A stream that ends sooner than this counts as a failed attempt.
+    const STABLE_STREAM: Duration = Duration::from_secs(5);
 
     /// Interval for polling target process launch/exit in process loopback sources.
     const PROCESS_POLL_INTERVAL: Duration = Duration::from_millis(500);
@@ -525,6 +536,18 @@ mod win_impl {
                 capture_default_gen: AtomicU64::new(0),
                 device_state_gen: AtomicU64::new(0),
             }
+        }
+
+        /// Changes whenever Windows reports anything about the sound devices.
+        fn total(&self) -> u64 {
+            [
+                &self.render_default_gen,
+                &self.capture_default_gen,
+                &self.device_state_gen,
+            ]
+            .map(|counter| counter.load(Ordering::Acquire))
+            .iter()
+            .sum()
         }
     }
 
@@ -801,18 +824,18 @@ mod win_impl {
     fn sleep_interruptible(
         duration: Duration,
         stop_flag: &AtomicBool,
-        state_gen: &AtomicU64,
-        seen_state_gen: u64,
+        gens: &DeviceGenerations,
+        seen_gen: u64,
     ) {
         let end = Instant::now() + duration;
         while !stop_flag.load(Ordering::Acquire) {
-            if state_gen.load(Ordering::Acquire) != seen_state_gen {
+            if gens.total() != seen_gen {
                 break;
             }
             let Some(rem) = end.checked_duration_since(Instant::now()) else {
                 break;
             };
-            thread::sleep(rem.min(Duration::from_millis(25)));
+            thread::sleep(rem.min(Duration::from_millis(50)));
         }
     }
 
@@ -840,11 +863,12 @@ mod win_impl {
             .map_err(|e| RetraceError::Audio(format!("DeviceEnumerator::new failed: {e}")))?;
 
         let mut raw_buf = Vec::<u8>::new();
+        let mut failures = 0u32;
 
         while !stop_flag.load(Ordering::Acquire) {
             let render_gen_at_open = gens.render_default_gen.load(Ordering::Acquire);
             let capture_gen_at_open = gens.capture_default_gen.load(Ordering::Acquire);
-            let state_gen_at_open = gens.device_state_gen.load(Ordering::Acquire);
+            let gen_at_open = gens.total();
 
             let opened = match open_source_stream(
                 &enumerator,
@@ -855,23 +879,14 @@ mod win_impl {
                 Ok(Some(stream)) => stream,
                 Ok(None) => {
                     channel.set_connected(false);
-                    sleep_interruptible(
-                        PROCESS_POLL_INTERVAL,
-                        &stop_flag,
-                        &gens.device_state_gen,
-                        state_gen_at_open,
-                    );
+                    sleep_interruptible(PROCESS_POLL_INTERVAL, &stop_flag, &gens, gen_at_open);
                     continue;
                 }
                 Err(err) => {
+                    failures = failures.saturating_add(1);
                     tracing::debug!(source_index, %err, "WASAPI open source failed; retrying");
                     channel.set_connected(false);
-                    sleep_interruptible(
-                        RECONNECT_BACKOFF,
-                        &stop_flag,
-                        &gens.device_state_gen,
-                        state_gen_at_open,
-                    );
+                    sleep_interruptible(reconnect_wait(failures), &stop_flag, &gens, gen_at_open);
                     continue;
                 }
             };
@@ -926,28 +941,20 @@ mod win_impl {
             let mut active = match ActiveWasapiCapture::initialize(audio_client, is_event_driven) {
                 Ok(cap) => cap,
                 Err(err) => {
+                    failures = failures.saturating_add(1);
                     tracing::warn!(source_index, %err, "WASAPI capture client initialization failed");
                     channel.set_connected(false);
-                    sleep_interruptible(
-                        RECONNECT_BACKOFF,
-                        &stop_flag,
-                        &gens.device_state_gen,
-                        state_gen_at_open,
-                    );
+                    sleep_interruptible(reconnect_wait(failures), &stop_flag, &gens, gen_at_open);
                     continue;
                 }
             };
 
             if let Err(err) = active.start() {
+                failures = failures.saturating_add(1);
                 tracing::warn!(source_index, %err, "WASAPI start_stream failed");
                 drop(active);
                 channel.set_connected(false);
-                sleep_interruptible(
-                    RECONNECT_BACKOFF,
-                    &stop_flag,
-                    &gens.device_state_gen,
-                    state_gen_at_open,
-                );
+                sleep_interruptible(reconnect_wait(failures), &stop_flag, &gens, gen_at_open);
                 continue;
             }
 
@@ -955,11 +962,13 @@ mod win_impl {
             let input_channels = wavefmt.get_nchannels();
             let block_align = wavefmt.get_blockalign() as usize;
             let mut drift = DriftCompensator::with_sample_rates(input_rate, target_sample_rate);
-            let mut last_process_check = Instant::now();
+            let opened_at = Instant::now();
+            let mut last_process_check = opened_at;
 
             channel.set_connected(true);
 
             let mut need_reconnect = false;
+            let mut wait_ms = WASAPI_EVENT_WAIT_MS;
             while !stop_flag.load(Ordering::Acquire) && !need_reconnect {
                 if follows_default_render
                     && gens.render_default_gen.load(Ordering::Acquire) != render_gen_at_open
@@ -1011,7 +1020,8 @@ mod win_impl {
                 }
 
                 // Short timeout ensures silent loopback endpoints never block shutdown or hot-swap.
-                active.wait_for_packets(WASAPI_EVENT_WAIT_MS);
+                active.wait_for_packets(wait_ms);
+                wait_ms = WASAPI_SILENT_WAIT_MS;
 
                 loop {
                     let next_frames = match active.capture_client().get_next_packet_size() {
@@ -1053,6 +1063,7 @@ mod win_impl {
                             if frames_read == 0 {
                                 continue;
                             }
+                            wait_ms = WASAPI_EVENT_WAIT_MS;
                             let now_qpc = qpc_now_us();
                             let bytes_read = (frames_read as usize).saturating_mul(block_align);
                             let stereo_f32 = convert_pcm_bytes_to_stereo_f32(
@@ -1099,13 +1110,14 @@ mod win_impl {
             drop(active);
             channel.set_connected(false);
             if need_reconnect && !stop_flag.load(Ordering::Acquire) {
-                let state_now = gens.device_state_gen.load(Ordering::Acquire);
-                sleep_interruptible(
-                    Duration::from_millis(50),
-                    &stop_flag,
-                    &gens.device_state_gen,
-                    state_now,
-                );
+                let wait = if opened_at.elapsed() >= STABLE_STREAM {
+                    failures = 0;
+                    Duration::from_millis(50)
+                } else {
+                    failures = failures.saturating_add(1);
+                    reconnect_wait(failures)
+                };
+                sleep_interruptible(wait, &stop_flag, &gens, gens.total());
             }
         }
         Ok(())
@@ -1186,7 +1198,8 @@ mod win_impl {
             // Pace cleanly on monotonic QPC so emitted audio matches real-time 48 kHz cadence.
             let (block_pts_us, after_gap) = match clock.next_tick(qpc_now_us()) {
                 BlockTick::Wait(remaining) => {
-                    thread::sleep(remaining.min(Duration::from_millis(5)));
+                    // A block is 21 ms, so stopping never waits longer than that.
+                    thread::sleep(remaining);
                     continue;
                 }
                 BlockTick::Mix { start, after_gap } => (start, after_gap),

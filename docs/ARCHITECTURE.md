@@ -33,6 +33,10 @@ flowchart LR
 5. **Buffering:** Encoded packets are kept in a RAM ring buffer limited by both duration and memory use. A pause of more than five seconds, such as a locked screen or sleep, is cut out.
 6. **Saving:** The hotkey takes a snapshot of the buffer. A background task writes it to a temporary file, then renames it when the clip is complete. Clips are written one at a time.
 
+## Idle load
+
+The engine runs all day, so a thread that has nothing to do sleeps until something happens. No thread looks for clicks, shortcuts, or crashes on a timer. The sound mixer wakes once per block, 47 times a second. A missing microphone is tried less and less often, and at once when Windows reports a new device. Encoders are probed once per set of GPUs. `.\dev -Measure` shows what a running Retrace uses.
+
 ## Recovery
 
 If the encoder keeps rejecting frames for a second, does not answer for two, or produces nothing for five, the engine rebuilds the capture and encoding pipeline. Compatible recording already in memory is kept. The status stays at "Recovering" until new video arrives.

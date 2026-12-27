@@ -7,7 +7,7 @@ use retrace_audio_win::{
     aac_frame_duration_us, build_aac_lc_audio_specific_config, clock_us_to_hns,
     convert_pcm_bytes_to_stereo_f32, db_to_linear, extract_aac_audio_specific_config,
     f32_stereo_to_pcm16_le, hns_to_clock_us, is_process_loopback_build,
-    nearest_mf_aac_avg_bytes_per_sec, normalize_process_name, process_name_matches,
+    nearest_mf_aac_avg_bytes_per_sec, normalize_process_name, process_name_matches, reconnect_wait,
     select_root_process_id, soft_clip, supports_process_loopback, validate_audio_capture_config,
 };
 use retrace_config::{AudioConfig, AudioMode, AudioSourceConfig};
@@ -835,4 +835,11 @@ fn sound_goes_on_from_now_after_sleep() {
     for pair in after.windows(2) {
         assert!((21_333..=21_334).contains(&(pair[1] - pair[0])), "{pair:?}");
     }
+}
+
+#[test]
+fn a_missing_device_is_looked_for_less_and_less_often() {
+    let waits: Vec<_> = (1..=7).map(|n| reconnect_wait(n).as_millis()).collect();
+    assert_eq!(waits, [250, 500, 1_000, 2_000, 4_000, 4_000, 4_000]);
+    assert_eq!(reconnect_wait(u32::MAX).as_millis(), 4_000);
 }

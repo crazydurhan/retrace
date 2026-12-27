@@ -45,7 +45,7 @@ pub use process_loopback::{
     ProcessLoopbackMode, normalize_process_name, process_name_matches, select_root_process_id,
 };
 pub use wasapi_capture::{
-    PcmSampleFormat, convert_pcm_bytes_to_stereo_f32, validate_audio_capture_config,
+    PcmSampleFormat, convert_pcm_bytes_to_stereo_f32, reconnect_wait, validate_audio_capture_config,
 };
 
 #[cfg(windows)]
