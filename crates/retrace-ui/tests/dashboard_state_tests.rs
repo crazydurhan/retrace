@@ -230,9 +230,9 @@ fn stale_telemetry_tick_preserves_buffer_toggle_in_flight() {
 }
 
 #[test]
-fn recent_clips_capped_at_four_and_selection_opens_clips_tab() {
+fn recent_clips_are_capped_and_selection_opens_clips_tab() {
     let mut st = UiAppState::new_disconnected();
-    let clips = vec![
+    let mut clips = vec![
         sample_clip(1, "Valorant", 60_000, 42 * 1024 * 1024),
         sample_clip(2, "CS2", 60_000, 39 * 1024 * 1024),
         sample_clip(3, "Desktop", 45_000, 18 * 1024 * 1024),
@@ -240,6 +240,7 @@ fn recent_clips_capped_at_four_and_selection_opens_clips_tab() {
         sample_clip(5, "Extra1", 30_000, 10 * 1024 * 1024),
         sample_clip(6, "Extra2", 30_000, 10 * 1024 * 1024),
     ];
+    clips.extend((7..100).map(|id| sample_clip(id, "Extra", 30_000, 10 * 1024 * 1024)));
     st.set_recent_clips(clips);
     assert_eq!(st.recent_clips.len(), MAX_RECENT_CLIPS);
     assert_eq!(st.recent_clips[0].app_name, "Valorant");

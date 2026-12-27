@@ -34,6 +34,8 @@ use crate::views::widgets::{
 
 const RAIL_WIDTH_PX: f32 = 200.0;
 const LABEL_WIDTH_PX: f32 = 232.0;
+/// Wider rows would put a label too far from its switch.
+const CONTENT_WIDTH_PX: f32 = 1080.0;
 
 /// Renders the settings page. It fits cleanly down to `920×620`.
 pub fn render_settings(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoElement {
@@ -194,6 +196,9 @@ fn render_settings_header(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> imp
         .justify_between()
         .gap(px(theme::space_md()))
         .flex_shrink_0()
+        .w_full()
+        .max_w(px(CONTENT_WIDTH_PX + 2.0 * theme::space_xl()))
+        .mx_auto()
         .px(px(theme::space_xl()))
         .pt(px(theme::space_xl()))
         .pb(px(theme::space_md()))
@@ -245,7 +250,13 @@ fn render_section_scroll_body(app: &RetraceApp, cx: &mut Context<RetraceApp>) ->
         .overflow_y_scrollbar()
         .px(px(theme::space_xl()))
         .pb(px(theme::space_xl()))
-        .child(body)
+        .child(
+            div()
+                .w_full()
+                .max_w(px(CONTENT_WIDTH_PX))
+                .mx_auto()
+                .child(body),
+        )
 }
 
 fn render_appearance_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoElement {

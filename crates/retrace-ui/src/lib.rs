@@ -6,8 +6,10 @@
 //! display server or GPU.
 
 pub mod ipc_client;
+pub mod layout;
 pub mod player;
 pub mod settings;
 pub mod state;
 pub mod theme;
 pub mod updates;
+pub mod window_state;

@@ -9,13 +9,16 @@
 mod app;
 mod views;
 
+use std::rc::Rc;
+
 use gpui_kit::{
-    AppContext, Bounds, SharedString, TaskExt, TitlebarOptions, WindowBounds, WindowOptions, px,
-    size,
+    App, AppContext, Bounds, DisplayId, Pixels, PlatformDisplay, SharedString, Size, TaskExt,
+    TitlebarOptions, WindowBounds, WindowOptions, point, px, size,
 };
 use retrace_core::{LOG_DIR_NAME, init_logging};
 use retrace_ui::state::default_data_dir;
 use retrace_ui::theme;
+use retrace_ui::window_state::WindowState;
 
 use crate::app::RetraceApp;
 
@@ -191,6 +194,53 @@ mod singleton {
     }
 }
 
+const MIN_WINDOW_SIZE: Size<Pixels> = size(px(920.0), px(620.0));
+
+/// Where the window was when it was last open, or the middle of the main screen if that place is
+/// unknown or its monitor is gone.
+fn opening_place(cx: &App) -> (WindowBounds, Option<DisplayId>) {
+    if let Some(state) = WindowState::load(&default_data_dir()) {
+        let center = state.center();
+        let center = point(px(center.0), px(center.1));
+        let on_display = |display: &Rc<dyn PlatformDisplay>| display.bounds().contains(&center);
+        let same_display = |display: &Rc<dyn PlatformDisplay>| {
+            let id = display.uuid().ok().map(|id| id.to_string());
+            on_display(display) && id == state.display
+        };
+        let displays = cx.displays();
+        let display = displays
+            .iter()
+            .find(|display| same_display(display))
+            .or_else(|| displays.iter().find(|display| on_display(display)));
+        if let Some(display) = display {
+            // The resolution may be lower than last time.
+            let saved = size(px(state.width), px(state.height)).max(&MIN_WINDOW_SIZE);
+            let bounds = Bounds::new(
+                point(px(state.x), px(state.y)),
+                saved.min(&display.visible_bounds().size),
+            );
+            let bounds = if state.maximized {
+                WindowBounds::Maximized(bounds)
+            } else {
+                WindowBounds::Windowed(bounds)
+            };
+            return (bounds, Some(display.id()));
+        }
+    }
+
+    let screen = cx
+        .primary_display()
+        .map_or(size(px(1920.0), px(1040.0)), |display| {
+            display.visible_bounds().size
+        });
+    let first = size(
+        (screen.width * 0.7).clamp(px(1120.0), px(1680.0)),
+        (screen.height * 0.78).clamp(px(740.0), px(1050.0)),
+    );
+    let bounds = Bounds::centered(None, first, cx);
+    (WindowBounds::Windowed(bounds), None)
+}
+
 fn main() {
     init_logging("retrace-ui", &default_data_dir().join(LOG_DIR_NAME));
 
@@ -216,10 +266,11 @@ fn main() {
             })
             .detach();
 
-            let bounds = Bounds::centered(None, size(px(1120.0), px(740.0)), cx);
+            let (window_bounds, display_id) = opening_place(cx);
             let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(920.0), px(620.0))),
+                window_bounds: Some(window_bounds),
+                display_id,
+                window_min_size: Some(MIN_WINDOW_SIZE),
                 titlebar: Some(TitlebarOptions {
                     title: Some(SharedString::from(WINDOW_TITLE)),
                     appears_transparent: false,

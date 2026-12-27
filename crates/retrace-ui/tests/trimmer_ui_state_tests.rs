@@ -3,11 +3,12 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use retrace_core::ClockUs;
-use retrace_media::AudioExportMode;
+use retrace_media::{AudioExportMode, DecodedVideoFrame};
 use retrace_ui::player::{
     AudioSampleQueue, ClipPlayerController, ClipsFilterState, MIN_TRIM_WINDOW_MS, PlayerSnapshot,
-    PlayerStatus, TrimRangeState, format_clip_created_time, format_timestamp_ms, next_trimmed_path,
-    rgba_to_bgra_scaled, scale_f32_samples_into, strip_windows_verbatim_prefix,
+    PlayerStatus, TrimRangeState, format_clip_created_time, format_timestamp_ms,
+    frame_to_render_image, next_trimmed_path, scale_f32_samples_into,
+    strip_windows_verbatim_prefix,
 };
 
 #[test]
@@ -195,21 +196,17 @@ fn player_snapshot_volume_mute_and_progress_helpers() {
 }
 
 #[test]
-fn rgba_to_bgra_scaled_swaps_channels_and_downscales_aspect_ratio() {
-    // 2x1 RGBA: pure red (255,0,0,255) and pure blue (0,0,255,128).
-    let rgba = [255, 0, 0, 255, 0, 0, 255, 128];
-    let (w, h, bgra) = rgba_to_bgra_scaled(&rgba, 2, 1, 1280, 720).expect("valid frame");
-    assert_eq!((w, h), (2, 1));
-    assert_eq!(bgra, vec![0, 0, 255, 255, 255, 0, 0, 128]);
-
-    // 4x2 frame scaled into max 2x2 should become 2x1.
-    let big = [200, 100, 50, 255].repeat(4 * 2);
-    let (sw, sh, sbgra) = rgba_to_bgra_scaled(&big, 4, 2, 2, 2).expect("scaled frame");
-    assert_eq!((sw, sh), (2, 1));
-    assert_eq!(sbgra, vec![50, 100, 200, 255, 50, 100, 200, 255]);
-
-    // Rejects mismatched buffer length.
-    assert!(rgba_to_bgra_scaled(&[0u8; 3], 2, 1, 1280, 720).is_none());
+fn frames_become_bgra_images() {
+    let frame = |rgba: Vec<u8>| DecodedVideoFrame {
+        width: 2,
+        height: 1,
+        pts_us: ClockUs(0),
+        rgba,
+    };
+    // Pure red and half-transparent blue.
+    let image = frame_to_render_image(frame(vec![255, 0, 0, 255, 0, 0, 255, 128])).unwrap();
+    assert_eq!(image.as_bytes(0).unwrap(), [0, 0, 255, 255, 255, 0, 0, 128]);
+    assert!(frame_to_render_image(frame(vec![0; 3])).is_none());
 }
 
 #[test]
@@ -338,12 +335,12 @@ fn audio_sample_queue_drains_prefix_with_bounded_capacity() {
 #[test]
 fn stop_and_wait_synchronously_clears_queued_load_and_resets_idle() {
     let player = ClipPlayerController::new();
-    let stop_handle = player.stop_handle();
+    let handle = player.handle();
 
     // Queue a Load immediately followed by StopAndAck without sleeping: stop_and_wait must
     // process the Load first and only return after resetting back to Idle.
     player.load(Path::new("/nonexistent/retrace_queued_before_stop.mp4").to_path_buf());
-    stop_handle.stop_and_wait();
+    handle.stop_and_wait();
 
     let snap = player.snapshot();
     assert_eq!(snap.status, PlayerStatus::Idle);

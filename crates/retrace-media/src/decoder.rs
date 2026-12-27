@@ -2,7 +2,6 @@
 //! container metadata prober, accurate seeker, and multi-track live audio preview mixer.
 
 use std::path::Path;
-use std::sync::Arc;
 
 use retrace_core::{ClockUs, RetraceError};
 use serde::{Deserialize, Serialize};
@@ -17,7 +16,7 @@ pub struct DecodedVideoFrame {
     /// Presentation timestamp in microseconds relative to the start of the clip.
     pub pts_us: ClockUs,
     /// Tightly-packed `width * height * 4` RGBA8 pixel buffer.
-    pub rgba: Arc<[u8]>,
+    pub rgba: Vec<u8>,
 }
 
 /// Probed metadata for one audio stream inside a media container.
@@ -137,6 +136,33 @@ impl ClipDecoder {
         }
     }
 
+    /// Limits frames to `max_width` × `max_height`, keeping their proportions. Frames are never
+    /// enlarged. Without a call, they have the size of the video.
+    pub fn set_max_frame_size(&mut self, max_width: u32, max_height: u32) {
+        #[cfg(not(feature = "ffmpeg"))]
+        let _ = (max_width, max_height);
+
+        #[cfg(feature = "ffmpeg")]
+        {
+            self.inner.max_frame_size = Some((max_width, max_height));
+        }
+    }
+
+    /// Returns the last decoded frame again, in the size that applies now.
+    pub fn last_video_frame(&mut self) -> Result<Option<DecodedVideoFrame>, RetraceError> {
+        #[cfg(not(feature = "ffmpeg"))]
+        {
+            Err(crate::ffmpeg_disabled_error(
+                "ClipDecoder::last_video_frame",
+            ))
+        }
+
+        #[cfg(feature = "ffmpeg")]
+        {
+            self.inner.last_video_frame()
+        }
+    }
+
     /// Decodes and mixes the next chunk of interleaved 48 kHz stereo `f32` PCM samples across
     /// all audio tracks listed in `enabled_tracks`.
     ///
@@ -168,7 +194,6 @@ mod imp {
     use std::ffi::CStr;
     use std::path::Path;
     use std::ptr;
-    use std::sync::Arc;
 
     use ffmpeg_next::ffi;
     use retrace_core::{ClockUs, RetraceError};
@@ -287,7 +312,9 @@ mod imp {
         video_flushed: bool,
         last_video_pts_us: Option<i64>,
         raw_video_frame: AvFrameGuard,
-        sw_video_frame: AvFrameGuard,
+        /// The last decoded frame in CPU memory.
+        last_video_frame: AvFrameGuard,
+        pub(crate) max_frame_size: Option<(u32, u32)>,
         sws_scaler: SwsScaler,
         audio_tracks: Vec<AudioTrackDecoder>,
         raw_audio_frame: AvFrameGuard,
@@ -497,7 +524,8 @@ mod imp {
                 video_flushed: false,
                 last_video_pts_us: None,
                 raw_video_frame: AvFrameGuard::alloc()?,
-                sw_video_frame: AvFrameGuard::alloc()?,
+                last_video_frame: AvFrameGuard::alloc()?,
+                max_frame_size: None,
                 sws_scaler: SwsScaler::new(),
                 audio_tracks,
                 raw_audio_frame: AvFrameGuard::alloc()?,
@@ -793,35 +821,69 @@ mod imp {
                 };
                 self.last_video_pts_us = Some(pts_us);
 
-                // If hardware-accelerated decode produced a GPU surface (e.g. D3D11VA on Windows),
-                // transfer it to CPU memory before invoking `swscale`.
+                // Scaling needs CPU memory, so download the frame if the GPU decoded it. The GPU
+                // surface goes back to the decoder's pool right away.
                 let is_hw_frame = !(*raw_ptr).hw_frames_ctx.is_null()
                     || (*raw_ptr).format == ffi::AVPixelFormat::AV_PIX_FMT_D3D11 as i32;
-
-                let cpu_frame_ptr = if is_hw_frame {
-                    self.sw_video_frame.unref();
-                    let rc =
-                        ffi::av_hwframe_transfer_data(self.sw_video_frame.as_mut_ptr(), raw_ptr, 0);
+                self.last_video_frame.unref();
+                if is_hw_frame {
+                    let rc = ffi::av_hwframe_transfer_data(
+                        self.last_video_frame.as_mut_ptr(),
+                        raw_ptr,
+                        0,
+                    );
+                    self.raw_video_frame.unref();
                     if rc < 0 {
                         return Err(av_err(rc, "av_hwframe_transfer_data"));
                     }
-                    self.sw_video_frame.as_ptr()
                 } else {
-                    raw_ptr
+                    ffi::av_frame_move_ref(
+                        self.last_video_frame.as_mut_ptr(),
+                        self.raw_video_frame.as_mut_ptr(),
+                    );
+                }
+            }
+            self.last_video_frame()?
+                .ok_or_else(|| RetraceError::Media("decoded video frame is empty".into()))
+        }
+
+        pub(crate) fn last_video_frame(
+            &mut self,
+        ) -> Result<Option<DecodedVideoFrame>, RetraceError> {
+            let frame = self.last_video_frame.as_ptr();
+            let Some(pts_us) = self.last_video_pts_us else {
+                return Ok(None);
+            };
+            unsafe {
+                if (*frame).data[0].is_null() {
+                    return Ok(None);
+                }
+                let source = ((*frame).width.max(0) as u32, (*frame).height.max(0) as u32);
+                let (width, height) = match self.max_frame_size {
+                    Some(max) => fit_within(source, max),
+                    None => source,
                 };
-
-                let width = (*cpu_frame_ptr).width.max(0) as u32;
-                let height = (*cpu_frame_ptr).height.max(0) as u32;
-                let rgba = self.sws_scaler.scale_frame_to_rgba(cpu_frame_ptr)?;
-
-                Ok(DecodedVideoFrame {
+                let rgba =
+                    self.sws_scaler
+                        .scale_frame_to_rgba(frame, width as i32, height as i32)?;
+                Ok(Some(DecodedVideoFrame {
                     width,
                     height,
                     pts_us: ClockUs(pts_us),
-                    rgba: Arc::from(rgba),
-                })
+                    rgba,
+                }))
             }
         }
+    }
+
+    /// Shrinks `source` to fit within `max`, keeping its proportions. It is never enlarged.
+    fn fit_within(source: (u32, u32), max: (u32, u32)) -> (u32, u32) {
+        let (width, height) = (f64::from(source.0), f64::from(source.1));
+        let scale = (f64::from(max.0) / width)
+            .min(f64::from(max.1) / height)
+            .min(1.0);
+        let fit = |length: f64| ((length * scale).round() as u32).max(1);
+        (fit(width), fit(height))
     }
 
     fn rational_to_fps(r: ffi::AVRational) -> Option<f32> {

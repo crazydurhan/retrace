@@ -50,6 +50,15 @@ Shared controls are in `crates/retrace-ui/src/views/widgets.rs`.
 
 The one animation is the flyback: a white line that runs from right to left. When a clip is saved, it crosses the memory strip from the present to the start of the clip. In the corner notification it uncovers the message and then writes the logo, which ends in the status color. Both follow the system setting for reduced motion.
 
+## Layout
+
+Sizes follow the window. The rules are in `crates/retrace-ui/src/layout.rs`.
+
+- The video takes the space the controls leave and has no bars around it. Its options stand below it, or beside it where that does not make the video much smaller.
+- The dashboard shows as many recent clips as fit, and the memory strip grows with the window.
+- Settings stay at most 1080 pixels wide, so a label is never far from its control.
+- Check changes at 920×620, 1120×740, 1920×1040, and 2560×1400, and with 21:9 and 4:3 clips.
+
 ## Notification
 
 The corner notification has the logo in a dark cell, a title, and one line of detail, up to three for errors. It is drawn at the display's scale in `crates/retrace-engine/src/toast_art.rs`. This command plays it without Windows:

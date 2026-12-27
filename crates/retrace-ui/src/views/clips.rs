@@ -6,13 +6,14 @@ use gpui_kit::component::input::Input;
 use gpui_kit::component::scroll::{ScrollableElement, Scrollbar};
 use gpui_kit::component::select::{SearchableVec, Select, SelectItem};
 use gpui_kit::component::slider::Slider;
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AnyElement, App, Context, FontWeight, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, MouseMoveEvent, ObjectFit, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, StyledImage, Window, canvas, div, img, px, relative,
-    uniform_list,
+    AnyElement, App, ClickEvent, Context, Corners, FontWeight, InteractiveElement, IntoElement,
+    MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, Window, canvas, div, px, relative, uniform_list,
 };
 use retrace_gallery::ClipRecord;
+use retrace_ui::layout;
 use retrace_ui::player::{PlayerStatus, format_clip_created_time, format_timestamp_ms};
 use retrace_ui::state::{format_clip_subtitle, format_duration_ms, format_resolution};
 use retrace_ui::theme;
@@ -24,15 +25,14 @@ use crate::views::widgets::{
     text_key,
 };
 
-/// Viewport height chosen so the video and every control below it fit on 1120×740 while
-/// scrolling cleanly inside the 920×620 minimum window size.
-const VIEWPORT_HEIGHT_PX: f32 = 336.0;
-const SIDEBAR_WIDTH_PX: f32 = 270.0;
+/// Below this height the page scrolls instead of shrinking the video.
+const MIN_VIDEO_HEIGHT_PX: f32 = 200.0;
 /// Every row has the same height, as [`uniform_list`] requires. Includes the gap below.
 const CLIP_ROW_HEIGHT_PX: f32 = 76.0;
 const CLIP_ROW_GAP_PX: f32 = 4.0;
 const LABEL_WIDTH_PX: f32 = 110.0;
 const HANDLE_WIDTH_PX: f32 = 14.0;
+const TIMELINE_HEIGHT_PX: f32 = 48.0;
 const TRIM_STEP_MS: i64 = 1_000;
 
 /// Choices of the app filter.
@@ -161,7 +161,7 @@ fn render_sidebar(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoEl
     div()
         .flex()
         .flex_col()
-        .w(px(SIDEBAR_WIDTH_PX))
+        .w(px(layout::clip_list_width(app.viewport.width.into())))
         .flex_shrink_0()
         .h_full()
         .min_h_0()
@@ -253,7 +253,16 @@ fn render_clip_row(
         .child(row)
 }
 
-fn render_main_pane(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoElement {
+fn render_main_pane(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> AnyElement {
+    let padding = theme::space_lg();
+    let window_width = f32::from(app.viewport.width);
+    let width = window_width - layout::clip_list_width(window_width);
+    let height = f32::from(app.viewport.height) - layout::NAV_HEIGHT;
+    let beside = layout::options_beside_video(width, height, app.video_aspect(), padding);
+    let options_width = if beside { layout::OPTIONS_WIDTH } else { 0.0 };
+    // The tallest the video gets, so nothing opens up between it and the timeline.
+    let video_height = (width - options_width - 2.0 * padding) / app.video_aspect();
+
     let mut pane = div()
         .id("clips-main-scroll")
         .flex()
@@ -263,7 +272,7 @@ fn render_main_pane(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl Into
         .min_h_0()
         .h_full()
         .gap(px(theme::space_md()))
-        .p(px(theme::space_lg()))
+        .p(px(padding))
         .overflow_y_scrollbar();
 
     if let Some((is_error, ref message)) = app.clips_status_banner {
@@ -281,61 +290,242 @@ fn render_main_pane(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl Into
     }
 
     pane = pane
-        .child(render_viewport(app))
-        .child(render_timeline(app, cx))
-        .child(render_transport(app, cx))
-        .child(render_export_options(app, cx))
-        .child(render_actions(app, cx));
+        .child(render_video(app, video_height, cx))
+        .child(render_timeline(
+            app,
+            if beside {
+                layout::timeline_height(height, video_height)
+            } else {
+                TIMELINE_HEIGHT_PX
+            },
+            cx,
+        ))
+        .child(render_transport(app, cx));
 
-    pane
+    if !beside {
+        return pane
+            .child(render_export_options(app, false, cx))
+            .child(render_actions(app, false, cx))
+            .into_any_element();
+    }
+    let options = div()
+        .id("clips-options-scroll")
+        .flex()
+        .flex_col()
+        .h_full()
+        .w(px(options_width))
+        .flex_shrink_0()
+        .gap(px(theme::space_lg()))
+        .p(px(padding))
+        .bg(theme::bg_panel())
+        .overflow_y_scrollbar()
+        .children(app.selected_clip.as_ref().map(|clip| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(group_title(clip.app_name.clone()).truncate())
+                .child(note(clip.file_name.clone()))
+                .child(note(format_clip_subtitle(clip)))
+        }))
+        .child(render_export_options(app, true, cx))
+        .child(render_actions(app, true, cx));
+    div()
+        .flex()
+        .flex_1()
+        .min_w_0()
+        .min_h_0()
+        .h_full()
+        .child(pane)
+        .child(options)
+        .into_any_element()
 }
 
-fn render_viewport(app: &RetraceApp) -> impl IntoElement {
-    let snap = &app.player_snapshot;
-    let body = if let Some(frame_img) = &app.player_frame {
-        img(frame_img.clone())
-            .w_full()
-            .h_full()
-            .object_fit(ObjectFit::Contain)
-            .into_any_element()
-    } else {
-        let message = match (&app.selected_clip, &snap.status) {
-            (None, _) => "Select a clip to play and trim it.".to_string(),
-            (Some(_), PlayerStatus::Loading) => "Loading clip".to_string(),
-            (Some(_), PlayerStatus::Error(err)) => format!("Playback failed: {err}"),
-            (Some(_), PlayerStatus::Idle) => "Ready to play.".to_string(),
-            (Some(_), PlayerStatus::Playing | PlayerStatus::Paused | PlayerStatus::Ended) => {
-                "Loading clip".to_string()
-            }
-        };
-        div()
-            .flex()
-            .items_center()
-            .justify_center()
-            .w_full()
-            .h_full()
-            .px(px(theme::space_lg()))
-            .text_sm()
-            .text_color(theme::text_secondary())
-            .child(message)
-            .into_any_element()
+/// The video, or what stands in its place while there is none.
+fn video_content(app: &RetraceApp, corner_radius: f32) -> AnyElement {
+    if let Some(frame) = &app.player_frame {
+        let frame = frame.clone();
+        // An `img` would insist on its own proportions and grow past the space there is.
+        return canvas(
+            |_, _, _| {},
+            move |bounds, (), window, _| {
+                let place = ObjectFit::Contain.get_bounds(bounds, frame.size(0));
+                let corners = Corners::all(px(corner_radius));
+                let drawn = window.paint_image(place, place, corners, frame, 0, false);
+                if let Err(err) = drawn {
+                    tracing::warn!(error = %err, "failed to draw a video frame");
+                }
+            },
+        )
+        .size_full()
+        .into_any_element();
+    }
+    let message = match (&app.selected_clip, &app.player_snapshot.status) {
+        (None, _) => "Select a clip to play and trim it.".to_string(),
+        (Some(_), PlayerStatus::Error(err)) => format!("Playback failed: {err}"),
+        (Some(_), PlayerStatus::Idle) => "Ready to play.".to_string(),
+        (Some(_), _) => "Loading clip".to_string(),
     };
-
     div()
         .flex()
         .items_center()
         .justify_center()
-        .w_full()
-        .h(px(VIEWPORT_HEIGHT_PX))
-        .flex_shrink_0()
+        .size_full()
+        .px(px(theme::space_lg()))
         .rounded(px(theme::radius()))
         .bg(theme::bg_well())
-        .overflow_hidden()
-        .child(body)
+        .text_sm()
+        .text_color(theme::text_secondary())
+        .child(div().min_w_0().text_center().child(message))
+        .into_any_element()
+}
+
+/// Tells the player how many pixels the video has, so frames are neither blurry nor wasted.
+fn measure_video(app: &RetraceApp) -> impl IntoElement {
+    let player = app.player.handle();
+    canvas(
+        move |bounds, window, _| {
+            let scale = window.scale_factor();
+            let pixels = |length| (f32::from(length) * scale).round() as u32;
+            player.set_frame_size(pixels(bounds.size.width), pixels(bounds.size.height));
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .size_full()
+}
+
+/// Click to play or pause, double-click for full screen.
+fn on_video_click(
+    this: &mut RetraceApp,
+    event: &ClickEvent,
+    window: &mut Window,
+    cx: &mut Context<RetraceApp>,
+) {
+    if this.player_frame.is_none() {
+        return;
+    }
+    // The second click undoes the first one's play or pause.
+    this.toggle_playback(cx);
+    if event.click_count() == 2 {
+        this.toggle_player_fullscreen(window, cx);
+    }
+}
+
+fn render_video(
+    app: &RetraceApp,
+    max_height: f32,
+    cx: &mut Context<RetraceApp>,
+) -> impl IntoElement {
+    div()
+        .id("clip-video")
+        .group("clip-video")
+        .relative()
+        .w_full()
+        .flex_1()
+        .flex_basis(px(MIN_VIDEO_HEIGHT_PX))
+        .min_h(px(MIN_VIDEO_HEIGHT_PX))
+        .max_h(px(max_height.max(MIN_VIDEO_HEIGHT_PX)))
+        .on_click(cx.listener(on_video_click))
+        .child(measure_video(app))
+        .child(
+            div()
+                .absolute()
+                .size_full()
+                .child(video_content(app, theme::radius())),
+        )
+        .children(app.player_frame.is_some().then(|| {
+            div()
+                .absolute()
+                .right(px(theme::space_md()))
+                .bottom(px(theme::space_md()))
+                .invisible()
+                .group_hover("clip-video", |s| s.visible())
+                .child(
+                    key("player-fullscreen-btn", "Full screen")
+                        .tooltip("F, or double-click the video")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.toggle_player_fullscreen(window, cx);
+                        })),
+                )
+        }))
+}
+
+/// The video alone on the whole screen, with controls while the pointer moves.
+pub fn render_fullscreen_player(
+    app: &RetraceApp,
+    cx: &mut Context<RetraceApp>,
+) -> impl IntoElement {
+    let shown = app.player_controls_shown || !app.player_snapshot.is_playing();
+    div()
+        .id("fullscreen-player")
+        .relative()
+        .size_full()
+        .bg(gpui_kit::black())
+        .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+            if this.timeline_drag.is_some() && event.dragging() {
+                this.update_timeline_drag(event.position.x, cx);
+            } else {
+                this.end_timeline_drag(cx);
+            }
+            this.player_pointer_moved(event.position, cx);
+        }))
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| this.end_timeline_drag(cx)),
+        )
+        .child(measure_video(app))
+        .child(
+            div()
+                .id("fullscreen-video")
+                .size_full()
+                .on_click(cx.listener(on_video_click))
+                .child(video_content(app, 0.0)),
+        )
+        .children(shown.then(|| {
+            div()
+                .id("fullscreen-controls")
+                .occlude()
+                .absolute()
+                .left_0()
+                .right_0()
+                .bottom_0()
+                .flex()
+                .flex_col()
+                .gap(px(theme::space_md()))
+                .p(px(theme::space_lg()))
+                .bg(theme::bg_panel())
+                .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                    if this.timeline_drag.is_some() && event.dragging() {
+                        this.update_timeline_drag(event.position.x, cx);
+                    }
+                    this.player_pointer_moved(event.position, cx);
+                }))
+                .child(render_timeline(app, TIMELINE_HEIGHT_PX, cx))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(render_playback(app, cx))
+                        .child(
+                            text_key("leave-fullscreen-btn", "Leave full screen")
+                                .tooltip("Esc")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.toggle_player_fullscreen(window, cx);
+                                })),
+                        ),
+                )
+        }))
 }
 
 /// The whole clip, with the kept range between two drag handles and the playback position.
-fn render_timeline(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoElement {
+fn render_timeline(
+    app: &RetraceApp,
+    height: f32,
+    cx: &mut Context<RetraceApp>,
+) -> impl IntoElement {
     let duration_ms = app.clip_duration_ms();
     let position_ms = app
         .scrub_preview_ms
@@ -348,7 +538,7 @@ fn render_timeline(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoE
         .relative()
         .flex_shrink_0()
         .w_full()
-        .h(px(48.0))
+        .h(px(height))
         .rounded(px(theme::radius()))
         .overflow_hidden()
         .bg(theme::bg_well())
@@ -406,7 +596,8 @@ fn render_timeline(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoE
     bar
 }
 
-fn render_transport(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoElement {
+/// Play, position, and volume.
+fn render_playback(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoElement {
     let snap = &app.player_snapshot;
     let duration_ms = app.clip_duration_ms();
     let position_ms = app
@@ -418,50 +609,47 @@ fn render_transport(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl Into
 
     div()
         .flex()
+        .items_center()
+        .gap(px(theme::space_sm()))
+        .child(
+            key("player-play-pause-btn", play_label)
+                .w(px(72.0))
+                .off_when(
+                    app.selected_clip.is_none() || matches!(snap.status, PlayerStatus::Error(_)),
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_playback(cx))),
+        )
+        .child(note(format!(
+            "{} / {}",
+            format_duration_ms(position_ms),
+            format_duration_ms(duration_ms)
+        )))
+        .child(
+            text_key("player-mute-btn", if silent { "Unmute" } else { "Mute" })
+                .w(px(72.0))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.player.toggle_mute();
+                    this.player_snapshot = this.player.snapshot();
+                    cx.notify();
+                })),
+        )
+        .child(
+            div()
+                .w(px(76.0))
+                .flex_shrink_0()
+                .child(Slider::new(&app.volume_slider)),
+        )
+}
+
+fn render_transport(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoElement {
+    div()
+        .flex()
         .flex_wrap()
         .flex_shrink_0()
         .items_center()
         .justify_between()
         .gap(px(theme::space_sm()))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(theme::space_sm()))
-                .child(
-                    key("player-play-pause-btn", play_label)
-                        .w(px(72.0))
-                        .off_when(
-                            app.selected_clip.is_none()
-                                || matches!(snap.status, PlayerStatus::Error(_)),
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.player.toggle_play_pause();
-                            this.player_snapshot = this.player.snapshot();
-                            cx.notify();
-                        })),
-                )
-                .child(note(format!(
-                    "{} / {}",
-                    format_duration_ms(position_ms),
-                    format_duration_ms(duration_ms)
-                )))
-                .child(
-                    text_key("player-mute-btn", if silent { "Unmute" } else { "Mute" })
-                        .w(px(72.0))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.player.toggle_mute();
-                            this.player_snapshot = this.player.snapshot();
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    div()
-                        .w(px(76.0))
-                        .flex_shrink_0()
-                        .child(Slider::new(&app.volume_slider)),
-                ),
-        )
+        .child(render_playback(app, cx))
         .children(app.trim_state.as_ref().map(|trim| {
             div()
                 .flex()
@@ -527,22 +715,28 @@ fn trim_bound(
         )
 }
 
-fn render_export_options(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoElement {
+/// What the trimmed clip contains. `narrow` puts labels above their controls.
+fn render_export_options(
+    app: &RetraceApp,
+    narrow: bool,
+    cx: &mut Context<RetraceApp>,
+) -> impl IntoElement {
     let row = |label: &'static str, control: AnyElement| {
-        div()
-            .flex()
-            .items_center()
-            .gap(px(theme::space_md()))
-            .min_h(px(36.0))
-            .child(
-                div()
-                    .w(px(LABEL_WIDTH_PX))
-                    .flex_shrink_0()
-                    .text_sm()
-                    .text_color(theme::text_secondary())
-                    .child(label),
-            )
-            .child(control)
+        let row = div().flex().min_h(px(36.0));
+        let row = if narrow {
+            row.flex_col().gap(px(6.0))
+        } else {
+            row.items_center().gap(px(theme::space_md()))
+        };
+        row.child(
+            div()
+                .w(px(LABEL_WIDTH_PX))
+                .flex_shrink_0()
+                .text_sm()
+                .text_color(theme::text_secondary())
+                .child(label),
+        )
+        .child(control)
     };
 
     let Some(trim) = app.trim_state.as_ref() else {
@@ -598,35 +792,66 @@ fn render_export_options(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl
         note("The trimmed clip will have no audio.").into_any_element()
     };
 
-    div()
-        .flex()
-        .flex_col()
-        .flex_shrink_0()
+    let start = row(
+        "Start at",
+        option_group([
+            option(
+                "trim-keyframe",
+                "Nearest keyframe, no quality loss",
+                !trim.exact,
+                cx.listener(|this, _, _, cx| this.set_trim_exact(false, cx)),
+            ),
+            option(
+                "trim-exact",
+                "Exact frame, re-encoded",
+                trim.exact,
+                cx.listener(|this, _, _, cx| this.set_trim_exact(true, cx)),
+            ),
+        ])
+        .into_any_element(),
+    );
+    let options = div().flex().flex_col().flex_shrink_0();
+    if narrow {
+        return options
+            .gap(px(theme::space_md()))
+            .children(source.map(|text| row("Video", note(text).into_any_element())))
+            .child(row("Audio tracks", tracks))
+            .child(row("Export as", export))
+            .child(start);
+    }
+    // Two rows leave the height to the video.
+    let pair = || {
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_x(px(theme::space_xl()))
+    };
+    options
         .gap(px(2.0))
-        .children(source.map(|text| row("Video", note(text).into_any_element())))
-        .child(row("Audio tracks", tracks))
-        .child(row("Export as", export))
-        .child(row(
-            "Start at",
-            option_group([
-                option(
-                    "trim-keyframe",
-                    "Nearest keyframe, no quality loss",
-                    !trim.exact,
-                    cx.listener(|this, _, _, cx| this.set_trim_exact(false, cx)),
+        .child(
+            pair()
+                .child(row("Audio tracks", tracks))
+                .child(row("Export as", export)),
+        )
+        .child(
+            pair()
+                .child(start)
+                // It would take a row of its own in a small window.
+                .children(
+                    source
+                        .filter(|_| f32::from(app.viewport.width) > 1100.0)
+                        .map(note),
                 ),
-                option(
-                    "trim-exact",
-                    "Exact frame, re-encoded",
-                    trim.exact,
-                    cx.listener(|this, _, _, cx| this.set_trim_exact(true, cx)),
-                ),
-            ])
-            .into_any_element(),
-        ))
+        )
 }
 
-fn render_actions(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoElement {
+fn render_actions(
+    app: &RetraceApp,
+    narrow: bool,
+    cx: &mut Context<RetraceApp>,
+) -> impl IntoElement {
     let selected = app.selected_clip.as_ref();
     let has_clip = selected.is_some();
     let can_trim = has_clip
@@ -690,10 +915,12 @@ fn render_actions(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoEl
         .child(
             div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .gap(px(theme::space_sm()))
                 .child(
                     main_key("trim-clip-btn", trim_label)
+                        .when(narrow, |button| button.w_full())
                         .off_when(!can_trim)
                         .on_click(cx.listener(|this, _, _, cx| this.start_trim(cx))),
                 )

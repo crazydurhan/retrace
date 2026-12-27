@@ -5999,6 +5999,8 @@ dependencies = [
  "retrace-gallery",
  "retrace-ipc",
  "retrace-media",
+ "serde",
+ "serde_json",
  "smallvec",
  "tempfile",
  "tokio",

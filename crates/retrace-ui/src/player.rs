@@ -28,11 +28,8 @@ pub const MIN_TRIM_WINDOW_MS: u64 = 500;
 /// Default target bitrate in kbps for single-track stereo AAC-LC audio downmix exports.
 pub const DEFAULT_DOWNMIX_BITRATE_KBPS: u32 = 192;
 
-/// Maximum preview frame width uploaded to GPUI's texture atlas.
-pub const MAX_PREVIEW_WIDTH: u32 = 1280;
-
-/// Maximum preview frame height uploaded to GPUI's texture atlas.
-pub const MAX_PREVIEW_HEIGHT: u32 = 720;
+/// Largest frame that is drawn. Larger ones take too long to upload 60 times a second.
+pub const MAX_FRAME_SIZE: (u32, u32) = (2560, 1440);
 
 /// Lag threshold past which frame sleeping is skipped to catch up gently.
 const FRAME_LATE_SKIP_SLEEP_US: i64 = 50_000;
@@ -431,72 +428,15 @@ impl PlayerSnapshot {
     }
 }
 
-/// Converts a tightly-packed RGBA8 buffer into BGRA8 bytes expected by GPUI's [`RenderImage`],
-/// downscaling aspect-preservingly when the source exceeds `max_w × max_h`.
-///
-/// Returns `None` if dimensions are zero, `max_w`/`max_h` are zero, or `rgba.len()` does not match
-/// `src_w * src_h * 4`.
-pub fn rgba_to_bgra_scaled(
-    rgba: &[u8],
-    src_w: u32,
-    src_h: u32,
-    max_w: u32,
-    max_h: u32,
-) -> Option<(u32, u32, Vec<u8>)> {
-    if src_w == 0 || src_h == 0 || max_w == 0 || max_h == 0 {
-        return None;
+/// Turns a decoded frame into an image GPUI can draw. Returns `None` if its size and pixels do not
+/// match.
+pub fn frame_to_render_image(frame: DecodedVideoFrame) -> Option<Arc<RenderImage>> {
+    let mut pixels = frame.rgba;
+    // GPUI expects BGRA.
+    for px in pixels.as_chunks_mut::<4>().0 {
+        px.swap(0, 2);
     }
-    let expected_len = (src_w as usize)
-        .checked_mul(src_h as usize)?
-        .checked_mul(4)?;
-    if rgba.len() != expected_len {
-        return None;
-    }
-
-    let (dst_w, dst_h) = if src_w <= max_w && src_h <= max_h {
-        (src_w, src_h)
-    } else {
-        let scale_w = max_w as f64 / src_w as f64;
-        let scale_h = max_h as f64 / src_h as f64;
-        let scale = scale_w.min(scale_h);
-        let w = ((src_w as f64 * scale).round() as u32).clamp(1, max_w);
-        let h = ((src_h as f64 * scale).round() as u32).clamp(1, max_h);
-        (w, h)
-    };
-
-    if dst_w == src_w && dst_h == src_h {
-        let mut bgra = Vec::with_capacity(expected_len);
-        for px in rgba.as_chunks::<4>().0 {
-            bgra.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
-        }
-        return Some((dst_w, dst_h, bgra));
-    }
-
-    let mut bgra = Vec::with_capacity((dst_w as usize) * (dst_h as usize) * 4);
-    let src_stride = (src_w as usize) * 4;
-    for dy in 0..dst_h {
-        let sy = ((dy as u64 * src_h as u64) / dst_h as u64) as usize;
-        let row = &rgba[sy * src_stride..(sy + 1) * src_stride];
-        for dx in 0..dst_w {
-            let sx = ((dx as u64 * src_w as u64) / dst_w as u64) as usize;
-            let i = sx * 4;
-            bgra.extend_from_slice(&[row[i + 2], row[i + 1], row[i], row[i + 3]]);
-        }
-    }
-    Some((dst_w, dst_h, bgra))
-}
-
-/// Converts a decoded RGBA8 video frame into a GPUI BGRA [`RenderImage`] bounded to
-/// [`MAX_PREVIEW_WIDTH`] × [`MAX_PREVIEW_HEIGHT`].
-pub fn decoded_frame_to_render_image(frame: &DecodedVideoFrame) -> Option<Arc<RenderImage>> {
-    let (w, h, bgra) = rgba_to_bgra_scaled(
-        &frame.rgba,
-        frame.width,
-        frame.height,
-        MAX_PREVIEW_WIDTH,
-        MAX_PREVIEW_HEIGHT,
-    )?;
-    let img = RgbaImage::from_raw(w, h, bgra)?;
+    let img = RgbaImage::from_raw(frame.width, frame.height, pixels)?;
     Some(Arc::new(RenderImage::new(smallvec![Frame::new(img)])))
 }
 
@@ -589,6 +529,8 @@ enum PlayerCommand {
     Play,
     Pause,
     SeekMs(u64),
+    /// Draws the frame on screen again after [`SharedPlayerState::frame_size`] changed.
+    Resize,
     SetVolume(f32),
     SetMuted(bool),
     ToggleAudioTrack(u8),
@@ -598,16 +540,31 @@ enum PlayerCommand {
     Shutdown,
 }
 
-/// Lightweight cloneable handle allowing background tasks (such as clip deletion) to
-/// synchronously stop the player and confirm the decoder file handle is released without
-/// blocking the GPUI main thread.
+/// Cloneable handle that lets background tasks (such as clip deletion) stop the player and confirm
+/// that its file is closed, and lets the layout report the size of the video.
 #[derive(Clone)]
-pub struct PlayerStopHandle {
+pub struct PlayerHandle {
     tx: Option<mpsc::Sender<PlayerCommand>>,
     shared: Arc<SharedPlayerState>,
 }
 
-impl PlayerStopHandle {
+impl PlayerHandle {
+    /// Sets how many pixels the video has on screen, so frames are decoded in that size.
+    pub fn set_frame_size(&self, width: u32, height: u32) {
+        let size = (
+            width.clamp(1, MAX_FRAME_SIZE.0),
+            height.clamp(1, MAX_FRAME_SIZE.1),
+        );
+        let changed = self
+            .shared
+            .frame_size
+            .lock()
+            .is_ok_and(|mut current| std::mem::replace(&mut *current, size) != size);
+        if changed && let Some(tx) = &self.tx {
+            let _ = tx.send(PlayerCommand::Resize);
+        }
+    }
+
     /// Enqueues `StopAndAck` synchronously on the caller's thread and returns a receiver that
     /// resolves strictly after `ClipDecoder` (and its OS file handle) has been dropped.
     pub fn enqueue_stop(&self) -> Option<mpsc::Receiver<()>> {
@@ -630,7 +587,8 @@ impl PlayerStopHandle {
 
 struct SharedPlayerState {
     snapshot: Mutex<PlayerSnapshot>,
-    latest_frame: Mutex<Option<DecodedVideoFrame>>,
+    latest_frame: Mutex<Option<Arc<RenderImage>>>,
+    frame_size: Mutex<(u32, u32)>,
     gain_bits: AtomicU32,
 }
 
@@ -639,6 +597,7 @@ impl SharedPlayerState {
         Self {
             snapshot: Mutex::new(PlayerSnapshot::idle()),
             latest_frame: Mutex::new(None),
+            frame_size: Mutex::new((1280, 720)),
             gain_bits: AtomicU32::new(1.0_f32.to_bits()),
         }
     }
@@ -658,13 +617,18 @@ impl SharedPlayerState {
             .unwrap_or_else(|_| PlayerSnapshot::idle())
     }
 
+    fn frame_size(&self) -> (u32, u32) {
+        self.frame_size.lock().map_or(MAX_FRAME_SIZE, |size| *size)
+    }
+
     fn store_frame(&self, frame: DecodedVideoFrame) {
+        let image = frame_to_render_image(frame);
         if let Ok(mut guard) = self.latest_frame.lock() {
-            *guard = Some(frame);
+            *guard = image;
         }
     }
 
-    fn take_frame(&self) -> Option<DecodedVideoFrame> {
+    fn take_frame(&self) -> Option<Arc<RenderImage>> {
         self.latest_frame.lock().ok().and_then(|mut g| g.take())
     }
 
@@ -797,7 +761,7 @@ impl ClipPlayerController {
     /// Enqueues `StopAndAck` synchronously on the caller's thread and returns a receiver that
     /// resolves strictly after `ClipDecoder` (and its OS file handle) has been dropped.
     pub fn enqueue_stop(&self) -> Option<mpsc::Receiver<()>> {
-        self.stop_handle().enqueue_stop()
+        self.handle().enqueue_stop()
     }
 
     /// Stops playback and blocks until the background worker has dropped `ClipDecoder` and
@@ -808,16 +772,16 @@ impl ClipPlayerController {
         }
     }
 
-    /// Returns a cloneable [`PlayerStopHandle`] for off-thread synchronous stop before deletion.
-    pub fn stop_handle(&self) -> PlayerStopHandle {
-        PlayerStopHandle {
+    /// Returns a cloneable [`PlayerHandle`] for background tasks and the layout.
+    pub fn handle(&self) -> PlayerHandle {
+        PlayerHandle {
             tx: self.tx.clone(),
             shared: Arc::clone(&self.shared),
         }
     }
 
     /// Takes the most recently decoded video frame if one is pending since the last call.
-    pub fn take_latest_frame(&self) -> Option<DecodedVideoFrame> {
+    pub fn take_latest_frame(&self) -> Option<Arc<RenderImage>> {
         self.shared.take_frame()
     }
 
@@ -857,6 +821,7 @@ fn pts_us_to_ms(pts_us: ClockUs) -> u64 {
 
 struct PlayerSession {
     decoder: ClipDecoder,
+    frame_size: (u32, u32),
     enabled_tracks: Vec<u8>,
     has_audio: bool,
     audio_eof: bool,
@@ -875,6 +840,32 @@ impl PlayerSession {
         self.origin = Instant::now();
         self.origin_pts_us = pts_us;
         self.last_pts_us = pts_us;
+    }
+
+    /// Applies the size of the video on screen and draws a still frame again in it.
+    fn resize(&mut self, shared: &SharedPlayerState) {
+        let size = shared.frame_size();
+        if self.frame_size == size {
+            return;
+        }
+        self.frame_size = size;
+        self.decoder.set_max_frame_size(size.0, size.1);
+        if self.playing && !self.ended {
+            return;
+        }
+        match self.decoder.last_video_frame() {
+            Ok(Some(frame)) => {
+                // The last decoded frame may have been waiting for its turn when playback paused.
+                if self.pending_frame.take().is_some() {
+                    self.last_pts_us = frame.pts_us.0.max(0);
+                    let pos_ms = pts_us_to_ms(frame.pts_us);
+                    shared.update_snapshot(|s| s.position_ms = pos_ms);
+                }
+                shared.store_frame(frame);
+            }
+            Ok(None) => {}
+            Err(err) => tracing::warn!(error = %err, "failed to redraw the frame in a new size"),
+        }
     }
 
     fn seek_and_preview(&mut self, target_ms: u64, shared: &SharedPlayerState) {
@@ -1020,7 +1011,9 @@ fn player_worker_loop(rx: mpsc::Receiver<PlayerCommand>, shared: Arc<SharedPlaye
                     });
 
                     match ClipDecoder::open(&path, true) {
-                        Ok(decoder) => {
+                        Ok(mut decoder) => {
+                            let frame_size = shared.frame_size();
+                            decoder.set_max_frame_size(frame_size.0, frame_size.1);
                             let info = decoder.probe_info();
                             let default_tracks: Vec<u8> =
                                 info.audio_tracks.iter().map(|t| t.track_index).collect();
@@ -1031,6 +1024,7 @@ fn player_worker_loop(rx: mpsc::Receiver<PlayerCommand>, shared: Arc<SharedPlaye
 
                             let mut new_session = PlayerSession {
                                 decoder,
+                                frame_size,
                                 enabled_tracks: default_tracks.clone(),
                                 has_audio,
                                 audio_eof: !has_audio,
@@ -1129,6 +1123,11 @@ fn player_worker_loop(rx: mpsc::Receiver<PlayerCommand>, shared: Arc<SharedPlaye
                             out.clear();
                         }
                         sess.seek_and_preview(ms, &shared);
+                    }
+                }
+                PlayerCommand::Resize => {
+                    if let Some(sess) = session.as_mut() {
+                        sess.resize(&shared);
                     }
                 }
                 PlayerCommand::SetVolume(vol) => {

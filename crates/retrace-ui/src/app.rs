@@ -13,17 +13,18 @@ use gpui_kit::component::select::{SelectEvent, SelectState};
 use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::{
     AppContext, Bounds, Context, Entity, FocusHandle, InteractiveElement, IntoElement,
-    KeyDownEvent, ParentElement, Pixels, Render, RenderImage, ScrollStrategy,
-    StatefulInteractiveElement, Styled, Subscription, Task, UniformListScrollHandle, Window, div,
-    px,
+    KeyDownEvent, ParentElement, Pixels, Point, Render, RenderImage, ScrollStrategy, Size,
+    StatefulInteractiveElement, Styled, Subscription, Task, UniformListScrollHandle, Window,
+    WindowBounds, div, px,
 };
 use retrace_gallery::ClipRecord;
 use retrace_ipc::{IpcRequest, IpcResponse};
 use retrace_ui::ipc_client::{IpcBridge, IpcIncoming};
+use retrace_ui::layout;
 use retrace_ui::player::{
     ClipPlayerController, ClipsFilterState, PlayerSnapshot, PlayerStatus, TrimRangeState,
-    copy_file_to_clipboard, decoded_frame_to_render_image, delete_clip_from_store,
-    load_gallery_snapshot, reveal_in_file_manager, set_clip_kept, trim_and_register_clip,
+    copy_file_to_clipboard, delete_clip_from_store, load_gallery_snapshot, reveal_in_file_manager,
+    set_clip_kept, trim_and_register_clip,
 };
 use retrace_ui::settings::{
     HardwareInventory, HotkeyAvailabilityState, HotkeyCaptureOutcome, HotkeyCaptureSlot,
@@ -34,8 +35,9 @@ use retrace_ui::state::{
     load_recent_clips_from_store,
 };
 use retrace_ui::theme;
+use retrace_ui::window_state::WindowState;
 
-use crate::views::clips::{AppChoices, app_choices, render_clips};
+use crate::views::clips::{AppChoices, app_choices, render_clips, render_fullscreen_player};
 use crate::views::dashboard::render_dashboard;
 use crate::views::settings::render_settings;
 use crate::views::widgets::mark;
@@ -48,6 +50,12 @@ const PLAYER_POLL_ACTIVE: Duration = Duration::from_millis(16);
 
 /// Relaxed idle poll cadence when paused or on another tab to keep CPU usage near zero.
 const PLAYER_POLL_IDLE: Duration = Duration::from_millis(120);
+
+/// How long the full-screen controls stay after the pointer stops.
+const CONTROLS_HIDE_DELAY: Duration = Duration::from_millis(2500);
+
+/// How long the window must stay in place before its place is saved.
+const WINDOW_SAVE_DELAY: Duration = Duration::from_millis(500);
 
 /// Part of the clip timeline being dragged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,6 +101,16 @@ pub struct RetraceApp {
     pub(crate) player_snapshot: PlayerSnapshot,
     pub(crate) player_frame: Option<Arc<RenderImage>>,
     pending_drop_images: Vec<Arc<RenderImage>>,
+    /// Whether the video fills the window.
+    pub(crate) player_fullscreen: bool,
+    /// Whether the controls are on the full-screen video. They hide during playback.
+    pub(crate) player_controls_shown: bool,
+    player_pointer: Point<Pixels>,
+    _controls_task: Option<Task<()>>,
+    /// Size of the window's content, updated before every render.
+    pub(crate) viewport: Size<Pixels>,
+    window_state: Option<WindowState>,
+    _window_state_task: Option<Task<()>>,
     pub(crate) clips_status_banner: Option<(bool, String)>,
     pub(crate) trim_in_flight: bool,
     pub(crate) delete_confirm_id: Option<i64>,
@@ -214,6 +232,15 @@ impl RetraceApp {
         let hotkey_focus_handle = cx.focus_handle();
 
         let mut subscriptions = vec![search_sub, app_select_sub, vol_sub];
+        subscriptions.push(cx.observe_window_bounds(window, |this, window, cx| {
+            this.remember_window(window, cx);
+        }));
+        let app = cx.weak_entity();
+        window.on_window_should_close(cx, move |_, cx| {
+            let _ = app.update(cx, |app, _| app.save_window_state());
+            true
+        });
+        hotkey_focus_handle.focus(window, cx);
         subscriptions.push(subscribe_setting_change(
             cx,
             &settings_output_dir_input,
@@ -293,6 +320,13 @@ impl RetraceApp {
             player_snapshot,
             player_frame: None,
             pending_drop_images: Vec::new(),
+            player_fullscreen: false,
+            player_controls_shown: true,
+            player_pointer: Point::default(),
+            _controls_task: None,
+            viewport: window.viewport_size(),
+            window_state: None,
+            _window_state_task: None,
             clips_status_banner: None,
             trim_in_flight: false,
             delete_confirm_id: None,
@@ -438,10 +472,8 @@ impl RetraceApp {
                             changed = true;
                         }
 
-                        if let Some(raw_frame) = app.player.take_latest_frame()
-                            && let Some(render_img) = decoded_frame_to_render_image(&raw_frame)
-                        {
-                            if let Some(old) = app.player_frame.replace(render_img) {
+                        if let Some(frame) = app.player.take_latest_frame() {
+                            if let Some(old) = app.player_frame.replace(frame) {
                                 // Cap pending drops in case window isn't actively repainting.
                                 if app.pending_drop_images.len() < 8 {
                                     app.pending_drop_images.push(old);
@@ -463,6 +495,127 @@ impl RetraceApp {
             }
         });
         self._player_poller = Some(task);
+    }
+
+    /// Notes the window's place and saves it once it stops changing.
+    fn remember_window(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let (bounds, maximized) = match window.window_bounds() {
+            _ if self.player_fullscreen => return,
+            WindowBounds::Windowed(bounds) => (bounds, false),
+            WindowBounds::Maximized(bounds) => (bounds, true),
+            WindowBounds::Fullscreen(_) => return,
+        };
+        self.window_state = Some(WindowState {
+            x: bounds.origin.x.into(),
+            y: bounds.origin.y.into(),
+            width: bounds.size.width.into(),
+            height: bounds.size.height.into(),
+            maximized,
+            display: window
+                .display(cx)
+                .and_then(|display| display.uuid().ok())
+                .map(|id| id.to_string()),
+        });
+        self._window_state_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(WINDOW_SAVE_DELAY).await;
+            let _ = this.update(cx, |app, _| app.save_window_state());
+        }));
+    }
+
+    fn save_window_state(&mut self) {
+        if let Some(state) = self.window_state.take()
+            && let Err(err) = state.save(&self.data_dir)
+        {
+            tracing::warn!(error = %err, "failed to save the window's place");
+        }
+    }
+
+    /// Proportions of the selected clip's video, 16:9 until they are known.
+    pub(crate) fn video_aspect(&self) -> f32 {
+        let snap = &self.player_snapshot;
+        let clip = self.selected_clip.as_ref();
+        [
+            (snap.width, snap.height),
+            clip.map_or((0, 0), |clip| (clip.width, clip.height)),
+        ]
+        .into_iter()
+        .find(|&(width, height)| width > 0 && height > 0)
+        .map_or(16.0 / 9.0, |(width, height)| width as f32 / height as f32)
+    }
+
+    pub(crate) fn toggle_playback(&mut self, cx: &mut Context<Self>) {
+        self.player.toggle_play_pause();
+        self.player_snapshot = self.player.snapshot();
+        if self.player_fullscreen {
+            self.show_player_controls(cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_player_fullscreen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.player_fullscreen && self.player_frame.is_none() {
+            return;
+        }
+        self.player_fullscreen = !self.player_fullscreen;
+        if window.is_fullscreen() != self.player_fullscreen {
+            window.toggle_fullscreen();
+        }
+        // The control that had the focus is gone, and the keys must keep working.
+        self.hotkey_focus_handle.focus(window, cx);
+        self.end_timeline_drag(cx);
+        self.show_player_controls(cx);
+    }
+
+    /// Shows the full-screen controls when the pointer moves.
+    pub(crate) fn player_pointer_moved(&mut self, to: Point<Pixels>, cx: &mut Context<Self>) {
+        // Windows also reports the pointer when only the content below it changed.
+        if self.player_pointer != to {
+            self.player_pointer = to;
+            self.show_player_controls(cx);
+        }
+    }
+
+    fn show_player_controls(&mut self, cx: &mut Context<Self>) {
+        self.player_controls_shown = true;
+        self._controls_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(CONTROLS_HIDE_DELAY).await;
+            let _ = this.update(cx, |app, cx| {
+                if app.player_snapshot.is_playing() && app.timeline_drag.is_none() {
+                    app.player_controls_shown = false;
+                    cx.notify();
+                }
+            });
+        }));
+        cx.notify();
+    }
+
+    /// Player keys: F for full screen, Esc to leave it, and Space to play or pause.
+    fn handle_player_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let typing = window
+            .context_stack()
+            .iter()
+            .any(|context| context.contains("Input"));
+        if self.state.active_tab != AppTab::Clips
+            || self.selected_clip.is_none()
+            || typing
+            || event.is_held
+            || event.keystroke.modifiers.modified()
+        {
+            return;
+        }
+        match event.keystroke.key.as_str() {
+            "f" => self.toggle_player_fullscreen(window, cx),
+            "escape" if self.player_fullscreen => self.toggle_player_fullscreen(window, cx),
+            // A focused button takes Space for itself.
+            "space" if self.hotkey_focus_handle.is_focused(window) => self.toggle_playback(cx),
+            _ => return,
+        }
+        cx.stop_propagation();
     }
 
     /// Length of the selected clip, preferring what the decoder reports.
@@ -1447,7 +1600,7 @@ impl RetraceApp {
             .flex_shrink_0()
             .items_center()
             .w_full()
-            .h(px(52.0))
+            .h(px(layout::NAV_HEIGHT))
             .px(px(theme::space_xl()))
             .bg(theme::bg_panel())
             .child(
@@ -1479,6 +1632,7 @@ impl RetraceApp {
 impl Render for RetraceApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         theme::apply_ui_config(&self.settings.draft.ui, cx);
+        self.viewport = window.viewport_size();
 
         for stale in self.pending_drop_images.drain(..) {
             let _ = window.drop_image(stale);
@@ -1495,7 +1649,19 @@ impl Render for RetraceApp {
             });
         }
 
+        // Anything that leaves the clip, such as a notification, also leaves full screen.
+        if self.player_fullscreen
+            && (self.state.active_tab != AppTab::Clips || self.selected_clip.is_none())
+        {
+            self.player_fullscreen = false;
+            if window.is_fullscreen() {
+                window.toggle_fullscreen();
+            }
+        }
+        let fullscreen = self.player_fullscreen;
+
         let content = match self.state.active_tab {
+            _ if fullscreen => render_fullscreen_player(self, cx).into_any_element(),
             AppTab::Dashboard => render_dashboard(self, cx).into_any_element(),
             AppTab::Clips => render_clips(self, cx).into_any_element(),
             AppTab::Settings => render_settings(self, cx).into_any_element(),
@@ -1504,8 +1670,12 @@ impl Render for RetraceApp {
         div()
             .id("retrace-root")
             .track_focus(&self.hotkey_focus_handle)
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                this.handle_hotkey_capture_key_down(event, cx);
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if this.active_hotkey_capture.is_some() {
+                    this.handle_hotkey_capture_key_down(event, cx);
+                } else {
+                    this.handle_player_key(event, window, cx);
+                }
             }))
             .flex()
             .flex_col()
@@ -1514,7 +1684,7 @@ impl Render for RetraceApp {
             .font_family(theme::FONT_BODY)
             .font_features(theme::tabular_digits())
             .text_color(theme::text_primary())
-            .child(self.render_top_nav(cx))
+            .children((!fullscreen).then(|| self.render_top_nav(cx)))
             .child(
                 div()
                     .flex()

@@ -12,7 +12,7 @@ use retrace_gallery::{ClipRecord, GalleryFilter, GalleryStore};
 use retrace_ipc::{EngineEvent, EngineTelemetry};
 
 /// Maximum number of recent clip thumbnail cards displayed on the Control Center dashboard.
-pub const MAX_RECENT_CLIPS: usize = 4;
+pub const MAX_RECENT_CLIPS: usize = 32;
 
 /// Preset replay lengths marked along the dashboard memory strip.
 const QUICK_DURATION_CHIPS: &[(u32, &str)] =
@@ -232,7 +232,7 @@ impl UiAppState {
         self.connection_status.is_connected() && self.config_loaded
     }
 
-    /// Updates the dashboard's recent clips list, capping it to [`MAX_RECENT_CLIPS`] (`4`).
+    /// Updates the dashboard's recent clips list, capping it to [`MAX_RECENT_CLIPS`].
     pub fn set_recent_clips(&mut self, mut clips: Vec<ClipRecord>) {
         clips.truncate(MAX_RECENT_CLIPS);
         self.recent_clips = clips;

@@ -11,6 +11,7 @@ use gpui_kit::{
 };
 use retrace_core::ReplayState;
 use retrace_gallery::ClipRecord;
+use retrace_ui::layout::{self, ClipGrid};
 use retrace_ui::settings::HotkeyCaptureSlot;
 use retrace_ui::state::{UiAppState, format_clip_subtitle};
 use retrace_ui::theme;
@@ -20,13 +21,17 @@ use crate::views::widgets::{
     KeyExt, NoticeKind, group_title, heading, key, main_key, note, notice, text_key,
 };
 
-const STRIP_HEIGHT_PX: f32 = 92.0;
 const FLYBACK: Duration = Duration::from_millis(420);
 
 /// Renders the dashboard.
 pub fn render_dashboard(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoElement {
     let state = &app.state;
     let ui = &app.settings.draft.ui;
+    let grid = layout::clip_grid(
+        app.viewport.width.into(),
+        app.viewport.height.into(),
+        theme::space_xl(),
+    );
 
     div()
         .id("dashboard-scroll")
@@ -39,11 +44,15 @@ pub fn render_dashboard(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl 
         .p(px(theme::space_xl()))
         .overflow_y_scrollbar()
         .children(render_notices(state, cx))
-        .child(render_recorder(state, cx))
+        .child(render_recorder(
+            state,
+            layout::strip_height(app.viewport.height.into()),
+            cx,
+        ))
         .child(render_facts(state, ui.show_telemetry_badges))
         .children(
             ui.show_recent_clips
-                .then(|| render_recent_clips(state, cx).into_any_element()),
+                .then(|| render_recent_clips(state, grid, cx).into_any_element()),
         )
 }
 
@@ -146,7 +155,11 @@ fn render_notices(state: &UiAppState, cx: &mut Context<RetraceApp>) -> Vec<AnyEl
     notices
 }
 
-fn render_recorder(state: &UiAppState, cx: &mut Context<RetraceApp>) -> impl IntoElement {
+fn render_recorder(
+    state: &UiAppState,
+    strip_height: f32,
+    cx: &mut Context<RetraceApp>,
+) -> impl IntoElement {
     let connected = state.connection_status.is_connected();
     let running = connected
         && matches!(
@@ -185,7 +198,7 @@ fn render_recorder(state: &UiAppState, cx: &mut Context<RetraceApp>) -> impl Int
                 ),
         )
         .child(render_strip_scale(state, cx).mt(px(theme::space_xl())))
-        .child(render_strip(state))
+        .child(render_strip(state, strip_height))
         .child(
             div()
                 .flex()
@@ -264,7 +277,7 @@ fn render_strip_scale(state: &UiAppState, cx: &mut Context<RetraceApp>) -> gpui_
 }
 
 /// Recording held in memory. The right edge is now, and older recording extends to the left.
-fn render_strip(state: &UiAppState) -> impl IntoElement {
+fn render_strip(state: &UiAppState, height: f32) -> impl IntoElement {
     let live = state.is_buffering();
     let held = if state.connection_status.is_connected() {
         state.buffered_secs()
@@ -295,7 +308,7 @@ fn render_strip(state: &UiAppState) -> impl IntoElement {
     let mut strip = div()
         .relative()
         .w_full()
-        .h(px(STRIP_HEIGHT_PX))
+        .h(px(height))
         .rounded(px(theme::radius()))
         .overflow_hidden()
         .bg(theme::bg_well())
@@ -378,7 +391,11 @@ fn render_facts(state: &UiAppState, show_pipeline: bool) -> impl IntoElement {
         }))
 }
 
-fn render_recent_clips(state: &UiAppState, cx: &mut Context<RetraceApp>) -> impl IntoElement {
+fn render_recent_clips(
+    state: &UiAppState,
+    grid: ClipGrid,
+    cx: &mut Context<RetraceApp>,
+) -> impl IntoElement {
     let header = div()
         .flex()
         .items_center()
@@ -398,20 +415,30 @@ fn render_recent_clips(state: &UiAppState, cx: &mut Context<RetraceApp>) -> impl
         .text_sm()
         .into_any_element()
     } else {
-        let mut cards = state
+        let rows = state
             .recent_clips
-            .iter()
-            .map(|clip| render_clip_card(clip, cx).into_any_element())
+            .chunks(grid.columns)
+            .take(grid.rows)
+            .map(|clips| {
+                // Keep thumbnails the same size in a row that is not full.
+                let empty = grid.columns - clips.len();
+                div()
+                    .flex()
+                    .w_full()
+                    .gap(px(layout::CARD_GAP))
+                    .children(
+                        clips
+                            .iter()
+                            .map(|clip| render_clip_card(clip, grid.thumbnail_height, cx)),
+                    )
+                    .children((0..empty).map(|_| div().flex_1()))
+            })
             .collect::<Vec<_>>();
-        // Keep thumbnails the same size when there are fewer than four.
-        while cards.len() < 4 {
-            cards.push(div().flex_1().into_any_element());
-        }
         div()
             .flex()
-            .w_full()
-            .gap(px(16.0))
-            .children(cards)
+            .flex_col()
+            .gap(px(layout::CARD_GAP))
+            .children(rows)
             .into_any_element()
     };
 
@@ -424,7 +451,11 @@ fn render_recent_clips(state: &UiAppState, cx: &mut Context<RetraceApp>) -> impl
         .child(body)
 }
 
-fn render_clip_card(clip: &ClipRecord, cx: &mut Context<RetraceApp>) -> impl IntoElement + use<> {
+fn render_clip_card(
+    clip: &ClipRecord,
+    thumbnail_height: f32,
+    cx: &mut Context<RetraceApp>,
+) -> impl IntoElement + use<> {
     let clip_id = clip.id;
 
     div()
@@ -441,7 +472,7 @@ fn render_clip_card(clip: &ClipRecord, cx: &mut Context<RetraceApp>) -> impl Int
         .child(
             div()
                 .w_full()
-                .h(px(134.0))
+                .h(px(thumbnail_height))
                 .rounded(px(theme::radius()))
                 .bg(theme::bg_well())
                 .overflow_hidden()

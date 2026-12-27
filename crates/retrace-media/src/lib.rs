@@ -763,13 +763,15 @@ pub(crate) mod ff {
             }
         }
 
-        /// Converts a software `AVFrame` into tightly-packed RGBA8 bytes (`dst_w * dst_h * 4`).
+        /// Scales a software `AVFrame` into tightly-packed RGBA8 bytes (`dst_w * dst_h * 4`).
         ///
         /// # Safety
         /// `frame` must be a valid CPU-resident decoded video `AVFrame`.
         pub(crate) unsafe fn scale_frame_to_rgba(
             &mut self,
             frame: *const ffi::AVFrame,
+            dst_w: i32,
+            dst_h: i32,
         ) -> Result<Vec<u8>, RetraceError> {
             unsafe {
                 let w = (*frame).width;
@@ -781,9 +783,9 @@ pub(crate) mod ff {
                     )));
                 }
                 let fmt: ffi::AVPixelFormat = std::mem::transmute(raw_fmt);
-                if w <= 0 || h <= 0 {
+                if w <= 0 || h <= 0 || dst_w <= 0 || dst_h <= 0 {
                     return Err(RetraceError::Media(format!(
-                        "decoded video frame has invalid dimensions {w}x{h}"
+                        "cannot scale a video frame from {w}x{h} to {dst_w}x{dst_h}"
                     )));
                 }
                 let dst_fmt = ffi::AVPixelFormat::AV_PIX_FMT_RGBA;
@@ -791,14 +793,14 @@ pub(crate) mod ff {
                     w,
                     h,
                     fmt,
-                    w,
-                    h,
+                    dst_w,
+                    dst_h,
                     dst_fmt,
                     ffmpeg_next::software::scaling::Flags::BILINEAR.bits(),
                 )?;
 
-                let stride = (w as usize) * 4;
-                let mut rgba = vec![0u8; stride * (h as usize)];
+                let stride = (dst_w as usize) * 4;
+                let mut rgba = vec![0u8; stride * (dst_h as usize)];
                 let dst_data = [
                     rgba.as_mut_ptr(),
                     ptr::null_mut(),

@@ -440,6 +440,15 @@ fn muxer_writes_crash_safe_fmp4_with_bframe_dts_and_multi_track_audio() {
         first_frame.pts_us
     );
 
+    // A frame can be asked for again in another size, but is never enlarged.
+    for (max, expected) in [((320, 320), (320, 180)), ((4000, 4000), (640, 360))] {
+        decoder.set_max_frame_size(max.0, max.1);
+        let again = decoder.last_video_frame().unwrap().expect("last frame");
+        assert_eq!((again.width, again.height), expected);
+        assert_eq!(again.rgba.len(), (expected.0 * expected.1 * 4) as usize);
+        assert_eq!(again.pts_us, first_frame.pts_us);
+    }
+
     // Crash-safety check: truncating the final 25% of the fMP4 (removing mfra & last fragment)
     // must still produce a decodable file.
     let truncated = dir.path().join("truncated.mp4");
@@ -760,7 +769,7 @@ fn trimmer_snaps_nonzero_start_to_keyframe_and_rebases_output() {
 
 #[test]
 fn exact_trim_starts_at_the_requested_frame() {
-    fn frames(path: &Path) -> Vec<(i64, std::sync::Arc<[u8]>)> {
+    fn frames(path: &Path) -> Vec<(i64, Vec<u8>)> {
         let mut decoder = ClipDecoder::open(path, false).unwrap();
         std::iter::from_fn(|| decoder.next_video_frame().unwrap())
             .map(|frame| (frame.pts_us.0, frame.rgba))
