@@ -13,16 +13,18 @@ use gpui_kit::{
     RenderImage, SpringAnimation, StatefulInteractiveElement, Styled, StyledImage, Window, canvas,
     div, img, px, relative,
 };
+use retrace_core::tr;
 use retrace_ui::layout;
 use retrace_ui::player::{PlayerStatus, format_timestamp_ms};
-use retrace_ui::state::{format_clip_subtitle, format_duration_ms, format_resolution};
+use retrace_ui::state::{format_clip_subtitle, format_duration_ms, format_resolution, track_label};
 use retrace_ui::theme;
 
 use crate::app::RetraceApp;
 use crate::views::library::{clip_source, render_list};
 use crate::views::motion::{self, PlaybackMark};
-use crate::views::notices::{NoticeKind, notice};
+use crate::views::notices::{NoticeKind, dismiss_key, notice, problem_notice};
 use crate::views::scroll::scroll_area;
+use crate::views::trimming::render_trim_progress;
 use crate::views::widgets::{
     KeyExt, group_title, key, main_key, note, option, option_group, text_key,
 };
@@ -136,31 +138,31 @@ fn render_main_pane(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> AnyElemen
 
 /// What happened with the clips, above the player or the grid.
 pub fn render_notices(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> Vec<AnyElement> {
-    let notices = app
-        .clips_status_banner
-        .iter()
-        .map(|(is_error, message)| {
-            let kind = if *is_error {
-                NoticeKind::Error
-            } else {
-                NoticeKind::Info
-            };
-            notice("clips-notice", kind, message).child(
-                text_key("clips-notice-dismiss", "Dismiss").on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.clips_status_banner = None;
-                        cx.notify();
-                    },
-                )),
-            )
-        })
-        .collect();
+    let mut notices = Vec::new();
+    // In the player, the message stands in place of the video.
+    let in_player = app.player_problem.as_ref().filter(|_| !app.library.grid);
+    if let Some(problem) = &app.folder_problem
+        && in_player != Some(problem)
+    {
+        let dismiss = |app: &mut RetraceApp| app.folder_problem = None;
+        notices.push(problem_notice("folder-problem", problem, dismiss, cx));
+    }
+    match &app.clips_notice {
+        Some(Ok(done)) => notices.push(notice("clips-notice", NoticeKind::Info, done).child(
+            dismiss_key("clips-notice-dismiss", |app| app.clips_notice = None, cx),
+        )),
+        Some(Err(problem)) => {
+            let dismiss = |app: &mut RetraceApp| app.clips_notice = None;
+            notices.push(problem_notice("clips-problem", problem, dismiss, cx));
+        }
+        None => {}
+    }
     app.clips_notices
         .render(notices, app.page_settled(), theme::space_md())
 }
 
 /// The video, or what stands in its place while there is none.
-fn video_content(app: &RetraceApp, corner_radius: f32) -> AnyElement {
+fn video_content(app: &RetraceApp, corner_radius: f32, cx: &mut Context<RetraceApp>) -> AnyElement {
     if let Some(flight) = app.flight() {
         // The clip's thumbnail is on the way here.
         let before = flight.replaces.clone();
@@ -194,23 +196,39 @@ fn video_content(app: &RetraceApp, corner_radius: f32) -> AnyElement {
     {
         return poster(thumbnail).into_any_element();
     }
-    let message = match (&app.selected_clip, &app.player_snapshot.status) {
-        (None, _) => "Select a clip to play and trim it.".to_string(),
-        (Some(_), PlayerStatus::Error(err)) => format!("Playback failed: {err}"),
-        (Some(_), PlayerStatus::Idle) => "Ready to play.".to_string(),
-        (Some(_), _) => "Loading clip".to_string(),
+    let remedy = app.player_problem.as_ref().and_then(|problem| {
+        let remedy = problem.remedy.clone()?;
+        let label = remedy.label();
+        Some(
+            key("player-remedy-btn", label).on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.apply_remedy(remedy.clone(), cx);
+            })),
+        )
+    });
+    let message = match (&app.selected_clip, &app.player_problem) {
+        (None, _) => tr(
+            "Select a clip to play and trim it.",
+            "Oynatmak ve kırpmak için bir klip seç.",
+        )
+        .to_string(),
+        (_, Some(problem)) => problem.text.clone(),
+        _ => tr("Loading clip", "Klip yükleniyor").to_string(),
     };
     div()
         .flex()
+        .flex_col()
         .items_center()
         .justify_center()
+        .gap(px(theme::space_md()))
         .size_full()
         .px(px(theme::space_lg()))
         .rounded(px(theme::radius()))
         .bg(theme::bg_well())
         .text_sm()
         .text_color(theme::text_secondary())
-        .child(div().min_w_0().text_center().child(message))
+        .child(div().max_w(px(460.0)).text_center().child(message))
+        .children(remedy)
         .into_any_element()
 }
 
@@ -302,7 +320,7 @@ fn render_video(
             div()
                 .absolute()
                 .size_full()
-                .child(video_content(app, theme::radius())),
+                .child(video_content(app, theme::radius(), cx)),
         )
         .children(app.playback_mark.and_then(PlaybackMark::render))
         .children(app.player_frame.is_some().then(|| {
@@ -313,8 +331,11 @@ fn render_video(
                 .invisible()
                 .group_hover("clip-video", |s| s.visible())
                 .child(
-                    key("player-fullscreen-btn", "Full screen")
-                        .tooltip("F, or double-click the video")
+                    key("player-fullscreen-btn", tr("Full screen", "Tam ekran"))
+                        .tooltip(tr(
+                            "F, or double-click the video",
+                            "F ya da videoya çift tıkla",
+                        ))
                         .on_click(cx.listener(|this, _, window, cx| {
                             cx.stop_propagation();
                             this.toggle_player_fullscreen(window, cx);
@@ -353,7 +374,7 @@ pub fn render_fullscreen_player(
                 .size_full()
                 .on_click(cx.listener(on_video_click))
                 .child(motion::fullscreen_opening(
-                    div().size_full().child(video_content(app, 0.0)),
+                    div().size_full().child(video_content(app, 0.0, cx)),
                 )),
         )
         .children(app.playback_mark.and_then(PlaybackMark::render))
@@ -383,11 +404,16 @@ pub fn render_fullscreen_player(
                         .justify_between()
                         .child(render_playback(app, cx))
                         .child(
-                            text_key("leave-fullscreen-btn", "Leave full screen")
-                                .tooltip("Esc")
-                                .on_click(cx.listener(|this, _, window, cx| {
+                            text_key(
+                                "leave-fullscreen-btn",
+                                tr("Leave full screen", "Tam ekrandan çık"),
+                            )
+                            .tooltip("Esc")
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
                                     this.toggle_player_fullscreen(window, cx);
-                                })),
+                                },
+                            )),
                         ),
                 )
                 .with_spring(
@@ -486,8 +512,17 @@ fn render_playback(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoE
         .scrub_preview_ms
         .unwrap_or(snap.position_ms)
         .min(duration_ms);
-    let play_label = if snap.is_playing() { "Pause" } else { "Play" };
     let silent = snap.muted || snap.effective_volume() <= 0.0;
+    let play_label = if snap.is_playing() {
+        tr("Pause", "Duraklat")
+    } else {
+        tr("Play", "Oynat")
+    };
+    let mute_label = if silent {
+        tr("Unmute", "Sesi aç")
+    } else {
+        tr("Mute", "Sesi kapat")
+    };
 
     div()
         .flex()
@@ -495,8 +530,8 @@ fn render_playback(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoE
         .gap(px(theme::space_sm()))
         .child(
             key("player-play-pause-btn", play_label)
-                .w(px(72.0))
-                .tooltip("Space")
+                .min_w(px(72.0))
+                .tooltip(tr("Space", "Boşluk"))
                 .off_when(
                     app.selected_clip.is_none() || matches!(snap.status, PlayerStatus::Error(_)),
                 )
@@ -508,8 +543,8 @@ fn render_playback(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoE
             format_duration_ms(duration_ms)
         )))
         .child(
-            text_key("player-mute-btn", if silent { "Unmute" } else { "Mute" })
-                .w(px(72.0))
+            text_key("player-mute-btn", mute_label)
+                .min_w(px(72.0))
                 .tooltip("M")
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_mute(cx))),
         )
@@ -535,8 +570,13 @@ fn render_transport(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl Into
                 .flex()
                 .items_center()
                 .gap(px(theme::space_md()))
-                .child(trim_bound("Start", trim.start_ms, true, cx))
-                .child(trim_bound("End", trim.end_ms, false, cx))
+                .child(trim_bound(
+                    tr("Start", "Başlangıç"),
+                    trim.start_ms,
+                    true,
+                    cx,
+                ))
+                .child(trim_bound(tr("End", "Bitiş"), trim.end_ms, false, cx))
         }))
 }
 
@@ -566,9 +606,15 @@ fn trim_bound(
                 .h(px(30.0))
                 .px(px(6.0))
                 .tooltip(if is_start {
-                    "Start the clip at the current position (I)"
+                    tr(
+                        "Start the clip at the current position (I)",
+                        "Klibi bulunduğun yerden başlat (I)",
+                    )
                 } else {
-                    "End the clip at the current position (O)"
+                    tr(
+                        "End the clip at the current position (O)",
+                        "Klibi bulunduğun yerde bitir (O)",
+                    )
                 })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.set_trim_bound_to_playhead(is_start, cx);
@@ -581,7 +627,7 @@ fn trim_bound(
                 .p(px(3.0))
                 .rounded(px(theme::radius()))
                 .bg(theme::bg_well())
-                .child(nudge(0, "−1 s", -TRIM_STEP_MS))
+                .child(nudge(0, tr("−1 s", "−1 sn"), -TRIM_STEP_MS))
                 .child(
                     div()
                         .w(px(62.0))
@@ -591,7 +637,7 @@ fn trim_bound(
                         .font_weight(FontWeight::MEDIUM)
                         .child(format_timestamp_ms(value_ms)),
                 )
-                .child(nudge(1, "+1 s", TRIM_STEP_MS)),
+                .child(nudge(1, tr("+1 s", "+1 sn"), TRIM_STEP_MS)),
         )
 }
 
@@ -624,18 +670,18 @@ fn render_export_options(
     };
     let snap = &app.player_snapshot;
     let source = (snap.width > 0 && snap.height > 0).then(|| {
-        format!(
-            "{} {}, decoded on the {}",
-            format_resolution(snap.width, snap.height),
-            snap.codec_name.to_ascii_uppercase(),
-            if snap.hw_accel_active { "GPU" } else { "CPU" }
+        let resolution = format_resolution(snap.width, snap.height);
+        let codec = snap.codec_name.to_ascii_uppercase();
+        let processor = if snap.hw_accel_active { "GPU" } else { "CPU" };
+        tr!(
+            "{resolution} {codec}, decoded on the {processor}",
+            "{resolution} {codec}, {processor} çözüyor",
         )
     });
-    let has_audio = !trim.enabled_track_indices().is_empty();
     let downmix = trim.downmix_to_stereo;
 
     let tracks = if trim.track_names.is_empty() {
-        note("This clip has no audio.").into_any_element()
+        note(tr("This clip has no audio.", "Bu klipte ses yok.")).into_any_element()
     } else {
         div()
             .flex()
@@ -643,7 +689,7 @@ fn render_export_options(
             .gap(px(18.0))
             .children(trim.track_names.iter().enumerate().map(|(idx, name)| {
                 Checkbox::new(("audio-track-cb", idx))
-                    .label(name.clone())
+                    .label(track_label(name))
                     .checked(trim.is_track_enabled(idx))
                     .on_click(cx.listener(move |this, next: &bool, _, cx| {
                         this.set_clip_track_enabled(idx, *next, cx);
@@ -652,38 +698,51 @@ fn render_export_options(
             .into_any_element()
     };
 
-    let export = if has_audio {
-        option_group([
-            option(
-                "export-downmix",
-                "One track",
-                downmix,
-                cx.listener(|this, _, _, cx| this.set_trim_downmix(true, cx)),
-            ),
-            option(
-                "export-separate",
-                "Separate tracks",
-                !downmix,
-                cx.listener(|this, _, _, cx| this.set_trim_downmix(false, cx)),
-            ),
-        ])
-        .into_any_element()
-    } else {
-        note("The trimmed clip will have no audio.").into_any_element()
+    let export_label = tr("Export as", "Dışa aktarma");
+    let export = match trim.enabled_track_indices().len() {
+        0 if trim.track_names.is_empty() => None,
+        0 => {
+            let silent = note(tr(
+                "The trimmed clip will have no audio.",
+                "Kırpılan klipte ses olmayacak.",
+            ));
+            Some(row(export_label, silent.into_any_element()))
+        }
+        1 => None,
+        _ => {
+            let options = option_group([
+                option(
+                    "export-downmix",
+                    tr("One track", "Tek parça"),
+                    downmix,
+                    cx.listener(|this, _, _, cx| this.set_trim_downmix(true, cx)),
+                ),
+                option(
+                    "export-separate",
+                    tr("Separate tracks", "Ayrı parçalar"),
+                    !downmix,
+                    cx.listener(|this, _, _, cx| this.set_trim_downmix(false, cx)),
+                ),
+            ]);
+            Some(row(export_label, options.into_any_element()))
+        }
     };
 
     let start = row(
-        "Start at",
+        tr("Start at", "Başlangıç yeri"),
         option_group([
             option(
                 "trim-keyframe",
-                "Nearest keyframe, no quality loss",
+                tr(
+                    "Nearest keyframe, no quality loss",
+                    "En yakın anahtar kare, kayıpsız",
+                ),
                 !trim.exact,
                 cx.listener(|this, _, _, cx| this.set_trim_exact(false, cx)),
             ),
             option(
                 "trim-exact",
-                "Exact frame, re-encoded",
+                tr("Exact frame, re-encoded", "Tam kare, yeniden kodlanır"),
                 trim.exact,
                 cx.listener(|this, _, _, cx| this.set_trim_exact(true, cx)),
             ),
@@ -694,9 +753,9 @@ fn render_export_options(
     if narrow {
         return options
             .gap(px(theme::space_md()))
-            .children(source.map(|text| row("Video", note(text).into_any_element())))
-            .child(row("Audio tracks", tracks))
-            .child(row("Export as", export))
+            .children(source.map(|text| row(tr("Video", "Video"), note(text).into_any_element())))
+            .child(row(tr("Audio tracks", "Ses parçaları"), tracks))
+            .children(export)
             .child(start);
     }
     // Two rows leave the height to the video.
@@ -712,8 +771,8 @@ fn render_export_options(
         .gap(px(2.0))
         .child(
             pair()
-                .child(row("Audio tracks", tracks))
-                .child(row("Export as", export)),
+                .child(row(tr("Audio tracks", "Ses parçaları"), tracks))
+                .children(export),
         )
         .child(
             pair()
@@ -735,20 +794,26 @@ fn render_actions(
     let selected = app.selected_clip.as_ref();
     let has_clip = selected.is_some();
     let can_trim = has_clip
-        && !app.trim_in_flight
+        && app.trim_job.is_none()
+        && app.player_problem.is_none()
         && app.trim_state.as_ref().is_some_and(|t| t.duration_ms > 0);
     let trim_label = match app.trim_state.as_ref() {
-        _ if app.trim_in_flight => "Trimming".to_string(),
         Some(trim) if trim.duration_ms > 0 => {
-            format!(
-                "Trim to {}",
-                format_duration_ms(trim.selected_duration_ms())
-            )
+            let length = format_duration_ms(trim.selected_duration_ms());
+            tr!("Trim to {length}", "{length} olarak kırp")
         }
-        _ => "Trim".to_string(),
+        _ => tr("Trim", "Kırp").to_string(),
+    };
+    let trim = match render_trim_progress(app, cx) {
+        Some(progress) => progress.into_any_element(),
+        None => main_key("trim-clip-btn", trim_label)
+            .when(narrow, |button| button.w_full())
+            .off_when(!can_trim)
+            .on_click(cx.listener(|this, _, _, cx| this.start_trim(cx)))
+            .into_any_element(),
     };
 
-    let delete = text_key("delete-clip-btn", "Delete")
+    let delete = text_key("delete-clip-btn", tr("Delete", "Sil"))
         .disabled(!has_clip)
         .tooltip("Del")
         .on_click(cx.listener(|this, _, _, cx| {
@@ -771,16 +836,14 @@ fn render_actions(
                 .flex_wrap()
                 .items_center()
                 .gap(px(theme::space_sm()))
+                .child(trim)
                 .child(
-                    main_key("trim-clip-btn", trim_label)
-                        .when(narrow, |button| button.w_full())
-                        .off_when(!can_trim)
-                        .on_click(cx.listener(|this, _, _, cx| this.start_trim(cx))),
-                )
-                .child(
-                    key("copy-clip-btn", "Copy file")
+                    key("copy-clip-btn", tr("Copy file", "Dosyayı kopyala"))
                         .off_when(!has_clip)
-                        .tooltip("Ctrl+C. You can also drag the clip into another app.")
+                        .tooltip(tr(
+                            "Ctrl+C. You can also drag the clip into another app.",
+                            "Ctrl+C. Klibi başka bir uygulamaya da sürükleyebilirsin.",
+                        ))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.copy_clips(
                                 this.selected_clip.iter().map(|clip| clip.id).collect(),
@@ -789,15 +852,15 @@ fn render_actions(
                         })),
                 )
                 .child(
-                    text_key("reveal-clip-btn", "Show in folder")
+                    text_key("reveal-clip-btn", tr("Show in folder", "Klasörde göster"))
                         .disabled(!has_clip)
                         .on_click(cx.listener(|this, _, _, cx| this.reveal_selected_clip(cx))),
                 )
                 .children(selected.filter(|clip| app.can_keep(clip)).map(|clip| {
                     let label = if clip.kept {
-                        "Stop keeping"
+                        tr("Stop keeping", "Saklama")
                     } else {
-                        "Always keep"
+                        tr("Always keep", "Hep sakla")
                     };
                     let id = clip.id;
                     text_key("keep-clip-btn", label)

@@ -7,6 +7,7 @@ use std::{fs, io};
 
 use chrono::{DateTime, Datelike, Local, NaiveDate, NaiveDateTime};
 use gpui_kit::{Point, point};
+use retrace_core::{Language, language, tr};
 use retrace_gallery::{ClipRecord, parse_timestamp_from_filename};
 use serde::{Deserialize, Serialize};
 
@@ -31,10 +32,10 @@ impl ClipSort {
     /// Name of the order.
     pub fn label(self) -> &'static str {
         match self {
-            Self::Newest => "Newest",
-            Self::Oldest => "Oldest",
-            Self::Longest => "Longest",
-            Self::Largest => "Largest",
+            Self::Newest => tr("Newest", "En yeni"),
+            Self::Oldest => tr("Oldest", "En eski"),
+            Self::Longest => tr("Longest", "En uzun"),
+            Self::Largest => tr("Largest", "En büyük"),
         }
     }
 
@@ -68,26 +69,66 @@ pub fn recorded_at(clip: &ClipRecord) -> NaiveDateTime {
     }
 }
 
+const TURKISH_WEEKDAYS: [&str; 7] = [
+    "Pazartesi",
+    "Salı",
+    "Çarşamba",
+    "Perşembe",
+    "Cuma",
+    "Cumartesi",
+    "Pazar",
+];
+const TURKISH_MONTHS: [&str; 12] = [
+    "Ocak", "Şubat", "Mart", "Nisan", "Mayıs", "Haziran", "Temmuz", "Ağustos", "Eylül", "Ekim",
+    "Kasım", "Aralık",
+];
+
 /// Names a day the way people do, seen from `today`.
 pub fn day_label(day: NaiveDate, today: NaiveDate) -> String {
-    let format = match (today - day).num_days() {
-        0 => return "Today".to_string(),
-        1 => return "Yesterday".to_string(),
-        2..=6 => "%A",
-        _ if day.year() == today.year() => "%-d %B",
-        _ => "%-d %B %Y",
+    match (today - day).num_days() {
+        0 => return tr("Today", "Bugün").to_string(),
+        1 => return tr("Yesterday", "Dün").to_string(),
+        2..=6 => {
+            return match language() {
+                Language::English => day.format("%A").to_string(),
+                Language::Turkish => {
+                    TURKISH_WEEKDAYS[day.weekday().num_days_from_monday() as usize].to_string()
+                }
+            };
+        }
+        _ => {}
+    }
+    let month = match language() {
+        Language::English => day.format("%B").to_string(),
+        Language::Turkish => TURKISH_MONTHS[day.month0() as usize].to_string(),
     };
-    day.format(format).to_string()
+    dated(day, &month, today)
+}
+
+/// Day and month, with the year if it is not the current one.
+fn dated(day: NaiveDate, month: &str, today: NaiveDate) -> String {
+    let (number, year) = (day.day(), day.year());
+    if year == today.year() {
+        format!("{number} {month}")
+    } else {
+        format!("{number} {month} {year}")
+    }
 }
 
 /// Date and time for a clip that is not under the heading of its day.
 pub fn moment_label(at: NaiveDateTime, today: NaiveDate) -> String {
-    let format = if at.year() == today.year() {
-        "%-d %b, %H:%M"
-    } else {
-        "%-d %b %Y, %H:%M"
+    let month = match language() {
+        Language::English => at.format("%b").to_string(),
+        Language::Turkish => TURKISH_MONTHS[at.month0() as usize]
+            .chars()
+            .take(3)
+            .collect(),
     };
-    at.format(format).to_string()
+    format!(
+        "{}, {}",
+        dated(at.date(), &month, today),
+        at.format("%H:%M")
+    )
 }
 
 /// Something with a place on the page.

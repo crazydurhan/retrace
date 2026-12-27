@@ -2,7 +2,7 @@ use std::fmt;
 use std::path::PathBuf;
 
 use retrace_core::{
-    AudioCodec, CaptureTarget, ContainerFormat, EncoderBackendKind, RateControl, VideoCodec,
+    AudioCodec, CaptureTarget, ContainerFormat, EncoderBackendKind, RateControl, VideoCodec, tr,
 };
 use serde::{Deserialize, Serialize};
 
@@ -26,8 +26,8 @@ pub enum SettingsMode {
 impl fmt::Display for SettingsMode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Simple => write!(f, "Simple"),
-            Self::Advanced => write!(f, "Advanced"),
+            Self::Simple => f.write_str(tr("Simple", "Basit")),
+            Self::Advanced => f.write_str(tr("Advanced", "Gelişmiş")),
         }
     }
 }
@@ -91,6 +91,14 @@ pub struct GeneralConfig {
     pub check_for_updates: bool,
     /// Preferred UI language code (`"auto"`, `"tr"`, `"en"`).
     pub language: String,
+    /// Whether the window has shown its first setup. A file without this value comes from a
+    /// version before there was one, so its owner has long set Retrace up.
+    #[serde(default = "already_set_up")]
+    pub setup_done: bool,
+}
+
+const fn already_set_up() -> bool {
+    true
 }
 
 impl Default for GeneralConfig {
@@ -102,6 +110,7 @@ impl Default for GeneralConfig {
             start_minimized: true,
             check_for_updates: true,
             language: "auto".to_string(),
+            setup_done: false,
         }
     }
 }
@@ -123,9 +132,9 @@ pub enum ThemePreset {
 impl fmt::Display for ThemePreset {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Obsidian => write!(f, "Studio"),
-            Self::MidnightOled => write!(f, "Black"),
-            Self::SlateDark => write!(f, "Slate"),
+            Self::Obsidian => f.write_str(tr("Studio", "Stüdyo")),
+            Self::MidnightOled => f.write_str(tr("Black", "Siyah")),
+            Self::SlateDark => f.write_str(tr("Slate", "Gri")),
         }
     }
 }
@@ -148,11 +157,11 @@ pub enum AccentColor {
 impl fmt::Display for AccentColor {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Signal => write!(f, "Yellow"),
-            Self::Emerald => write!(f, "Green"),
-            Self::Sky => write!(f, "Blue"),
-            Self::Coral => write!(f, "Orange"),
-            Self::Rose => write!(f, "Pink"),
+            Self::Signal => f.write_str(tr("Yellow", "Sarı")),
+            Self::Emerald => f.write_str(tr("Green", "Yeşil")),
+            Self::Sky => f.write_str(tr("Blue", "Mavi")),
+            Self::Coral => f.write_str(tr("Orange", "Turuncu")),
+            Self::Rose => f.write_str(tr("Pink", "Pembe")),
         }
     }
 }
@@ -169,8 +178,8 @@ pub enum UiDensity {
 impl fmt::Display for UiDensity {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Comfortable => write!(f, "Comfortable"),
-            Self::Compact => write!(f, "Compact"),
+            Self::Comfortable => f.write_str(tr("Comfortable", "Rahat")),
+            Self::Compact => f.write_str(tr("Compact", "Sıkı")),
         }
     }
 }
@@ -188,9 +197,9 @@ pub enum CornerRadiusStyle {
 impl fmt::Display for CornerRadiusStyle {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Sharp => write!(f, "Sharp"),
-            Self::Standard => write!(f, "Standard"),
-            Self::Rounded => write!(f, "Rounded"),
+            Self::Sharp => f.write_str(tr("Sharp", "Keskin")),
+            Self::Standard => f.write_str(tr("Standard", "Standart")),
+            Self::Rounded => f.write_str(tr("Rounded", "Yuvarlak")),
         }
     }
 }
@@ -209,8 +218,8 @@ pub enum ClipsLayout {
 impl fmt::Display for ClipsLayout {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Grid => write!(f, "Grid"),
-            Self::List => write!(f, "List"),
+            Self::Grid => f.write_str(tr("Grid", "Izgara")),
+            Self::List => f.write_str(tr("List", "Liste")),
         }
     }
 }

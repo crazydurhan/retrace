@@ -748,6 +748,39 @@ fn ui_config_roundtrips_and_defaults_on_legacy_toml() {
 }
 
 #[test]
+fn reading_settings_changes_nothing_on_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    assert_eq!(ConfigStore::read(&path), None);
+    assert!(!path.exists());
+
+    let mut config = RetraceConfig::default();
+    config.replay.duration_secs = 90;
+    ConfigStore::save_atomic(&path, &config).unwrap();
+    assert_eq!(ConfigStore::read(&path), Some(config));
+
+    for broken in ["[replay", "[replay]\nduration_secs = 1\n"] {
+        std::fs::write(&path, broken).unwrap();
+        assert_eq!(ConfigStore::read(&path), None);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+}
+
+#[test]
+fn only_a_new_installation_needs_the_first_setup() {
+    assert!(!RetraceConfig::default().general.setup_done);
+    let written = toml::to_string_pretty(&RetraceConfig::default()).unwrap();
+    let parsed: RetraceConfig = toml::from_str(&written).unwrap();
+    assert!(!parsed.general.setup_done);
+
+    // Versions without a setup did not write the value.
+    let older = "[general]\nstart_minimized = false\n";
+    let parsed: RetraceConfig = toml::from_str(older).unwrap();
+    assert!(parsed.general.setup_done);
+}
+
+#[test]
 fn retired_accent_colors_load_as_signal() {
     use retrace_config::AccentColor;
 

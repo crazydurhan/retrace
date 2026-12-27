@@ -44,7 +44,13 @@ pub enum ConfigError {
 
 impl From<ConfigError> for RetraceError {
     fn from(err: ConfigError) -> Self {
-        Self::Config(err.to_string())
+        match err {
+            ConfigError::Io { path, source } => Self::Io(io::Error::new(
+                source.kind(),
+                format!("{}: {source}", path.display()),
+            )),
+            err => Self::Config(err.to_string()),
+        }
     }
 }
 
@@ -117,6 +123,13 @@ impl ConfigStore {
                 Ok((default_cfg, ConfigLoadStatus::RecoveredFromCorrupt))
             }
         }
+    }
+
+    /// Reads the settings at `path` without changing anything there, unless they are missing or
+    /// not valid.
+    pub fn read(path: &Path) -> Option<RetraceConfig> {
+        let cfg = toml::from_str(&fs::read_to_string(path).ok()?).ok()?;
+        validate_config(&cfg).is_ok().then_some(cfg)
     }
 
     /// Validates `cfg` and atomically writes it to `path` via a synced same-directory

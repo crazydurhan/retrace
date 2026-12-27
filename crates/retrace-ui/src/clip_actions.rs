@@ -7,6 +7,7 @@ use gpui_kit::{
     AsyncApp, Context, KeyDownEvent, Modifiers, MouseMoveEvent, Task, WeakEntity, Window,
 };
 use retrace_config::ClipsLayout;
+use retrace_core::tr;
 use retrace_gallery::ClipRecord;
 use retrace_ui::drag::drag_files;
 use retrace_ui::library::{ClipSort, Direction, Library};
@@ -15,11 +16,12 @@ use retrace_ui::player::{
     reveal_in_file_manager, set_clips_kept,
 };
 use retrace_ui::state::{AppTab, load_recent_clips_from_store};
+use retrace_ui::trouble::Problem;
 
 use crate::app::RetraceApp;
 use crate::views::motion::Shift;
 
-/// How long a deleted clip can come back.
+/// How long deleted clips and replaced settings can come back.
 pub const UNDO_TIME: Duration = Duration::from_secs(8);
 /// Movement that turns a press on a clip into a drag.
 const DRAG_START_PX: f64 = 6.0;
@@ -33,6 +35,15 @@ pub struct Trash {
     clips: Vec<ClipRecord>,
     pub seq: usize,
     _timer: Task<()>,
+}
+
+/// What the user can take back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Undo {
+    /// Deleting this many clips.
+    Clips(usize),
+    /// Changing settings.
+    Settings,
 }
 
 impl RetraceApp {
@@ -92,14 +103,28 @@ impl RetraceApp {
         cx.notify();
 
         let task = cx.spawn(async move |this, cx| {
-            let result = cx
+            let (result, folder_problem) = cx
                 .background_executor()
-                .spawn(
-                    async move { load_gallery_snapshot(&data_dir, &filter, output_dir.as_deref()) },
-                )
+                .spawn(async move {
+                    let result = load_gallery_snapshot(&data_dir, &filter, output_dir.as_deref());
+                    // A new folder is not there before the first clip.
+                    let used = |folder: &PathBuf| {
+                        let clips = result.iter().flat_map(|snapshot| &snapshot.clips);
+                        clips
+                            .into_iter()
+                            .any(|clip| clip.file_path.starts_with(folder))
+                    };
+                    let problem = output_dir
+                        .filter(used)
+                        .and_then(|folder| Problem::missing_folder(&folder));
+                    (result, problem)
+                })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.clips_loading = false;
+                if sync_dir {
+                    app.folder_problem = folder_problem;
+                }
                 match result {
                     Ok(snapshot) => {
                         let mut apps = snapshot.apps;
@@ -115,8 +140,8 @@ impl RetraceApp {
                         app.select_after_load(cx);
                     }
                     Err(err) => {
-                        tracing::debug!(error = %err, "failed to load clips gallery");
-                        app.report_error(format!("Could not load the gallery: {err}"));
+                        tracing::warn!(error = %err, "failed to load clips gallery");
+                        app.report(Problem::new(err.explain()));
                     }
                 }
                 cx.notify();
@@ -129,7 +154,11 @@ impl RetraceApp {
         let wanted = self.pending_select_clip_id.take();
         if let Some(clip) = wanted.and_then(|id| self.library.clips().get(id)).cloned() {
             self.select_gallery_clip(clip, cx);
-        } else if wanted.is_none() && self.selected_clip.is_none() && !self.library.grid {
+        } else if wanted.is_none()
+            && self.selected_clip.is_none()
+            && self.state.active_tab == AppTab::Clips
+            && !self.library.grid
+        {
             // The player is empty only if there is nothing to play.
             if let Some(first) = self.library.clips().clips().first().cloned() {
                 self.select_gallery_clip(first, cx);
@@ -208,6 +237,7 @@ impl RetraceApp {
             }
             self.player.load(path);
             self.player_snapshot = self.player.snapshot();
+            self.explain_playback();
         }
         cx.notify();
     }
@@ -360,8 +390,8 @@ impl RetraceApp {
             .collect()
     }
 
-    pub(crate) fn report_error(&mut self, message: String) {
-        self.clips_status_banner = Some((true, message));
+    pub(crate) fn report(&mut self, problem: Problem) {
+        self.clips_notice = Some(Err(problem));
     }
 
     pub(crate) fn copy_clips(&mut self, ids: Vec<i64>, cx: &mut Context<Self>) {
@@ -370,15 +400,28 @@ impl RetraceApp {
         let copied = match clips.as_slice() {
             [] => return,
             [clip] => clip.file_name.clone(),
-            clips => format!("{} clips", clips.len()),
-        };
-        match copy_files_to_clipboard(&paths) {
-            Ok(()) => {
-                let message = format!("Copied {copied}. Paste it anywhere with Ctrl+V.");
-                self.clips_status_banner = Some((false, message));
+            clips => {
+                let count = clips.len();
+                tr!("{count} clips", "{count} klip")
             }
-            Err(err) => self.report_error(err.to_string()),
-        }
+        };
+        self.clips_notice = Some(match Problem::missing_files(&clips) {
+            Some(problem) => Err(problem),
+            None => copy_files_to_clipboard(&paths)
+                .map(|()| {
+                    tr!(
+                        "Copied {copied}. Paste it anywhere with Ctrl+V.",
+                        "{copied} kopyalandı. İstediğin yere Ctrl+V ile yapıştır.",
+                    )
+                })
+                .map_err(|err| {
+                    tracing::warn!(error = %err, "failed to copy clips");
+                    Problem::new(tr(
+                        "The clipboard is busy, so nothing was copied. Try again.",
+                        "Pano meşgul, hiçbir şey kopyalanmadı. Yeniden dene.",
+                    ))
+                }),
+        });
         cx.notify();
     }
 
@@ -386,8 +429,16 @@ impl RetraceApp {
         let Some(clip) = &self.selected_clip else {
             return;
         };
-        if let Err(err) = reveal_in_file_manager(&clip.file_path) {
-            self.report_error(err.to_string());
+        let problem = Problem::missing_files([clip]).or_else(|| {
+            let err = reveal_in_file_manager(&clip.file_path).err()?;
+            tracing::warn!(error = %err, "failed to show a clip in its folder");
+            Some(Problem::new(tr(
+                "The folder could not be opened. Try again.",
+                "Klasör açılamadı. Yeniden dene.",
+            )))
+        });
+        if let Some(problem) = problem {
+            self.report(problem);
             cx.notify();
         }
     }
@@ -425,7 +476,7 @@ impl RetraceApp {
                     }
                 }
             }
-            Err(err) => self.report_error(format!("Could not keep the clip: {err}")),
+            Err(err) => self.report(Problem::new(err.explain())),
         }
         cx.notify();
     }
@@ -453,10 +504,24 @@ impl RetraceApp {
         apps.retain(|(_, clips)| *clips > 0);
     }
 
-    /// How many clips can still come back.
-    pub(crate) fn undoable(&self) -> Option<(usize, usize)> {
-        let trash = self.trash.as_ref()?;
-        Some((trash.clips.len(), trash.seq))
+    /// The last thing that can still be undone, with its motion.
+    pub(crate) fn undoable(&self) -> Option<(Undo, usize)> {
+        let clips = self.trash.as_ref();
+        let clips = clips.map(|trash| (Undo::Clips(trash.clips.len()), trash.seq));
+        let settings = self.replaced_settings.as_ref();
+        let settings = settings.map(|replaced| (Undo::Settings, replaced.seq));
+        clips
+            .into_iter()
+            .chain(settings)
+            .max_by_key(|&(_, seq)| seq)
+    }
+
+    pub(crate) fn undo(&mut self, cx: &mut Context<Self>) {
+        match self.undoable() {
+            Some((Undo::Clips(_), _)) => self.undo_delete(cx),
+            Some((Undo::Settings, _)) => self.undo_settings(cx),
+            None => {}
+        }
     }
 
     /// Takes clips off every page. Their files go to the Recycle Bin when [`UNDO_TIME`] is over.
@@ -485,6 +550,13 @@ impl RetraceApp {
         self.show_recent_clips(recent);
 
         self.library.cursor = next.as_ref().map(|clip| clip.id);
+        self.leave_clip(&ids, next, cx);
+        // The number of clips of each app changed.
+        self.refresh_gallery(false, cx);
+    }
+
+    /// Opens `next` if the player has one of the clips with these IDs, which are gone.
+    fn leave_clip(&mut self, ids: &[i64], next: Option<ClipRecord>, cx: &mut Context<Self>) {
         let selected = self.selected_clip.as_ref().map(|clip| clip.id);
         if selected.is_some_and(|id| ids.contains(&id)) {
             match next {
@@ -492,8 +564,12 @@ impl RetraceApp {
                 _ => self.close_clip(),
             }
         }
-        // The number of clips of each app changed.
-        self.refresh_gallery(false, cx);
+    }
+
+    /// Goes on without clips that are not in the gallery any more.
+    pub(crate) fn leave_clips(&mut self, ids: &[i64], cx: &mut Context<Self>) {
+        let next = self.library.clips().neighbor(ids).cloned();
+        self.leave_clip(ids, next, cx);
     }
 
     /// Leaves the player empty and closes its file.
@@ -504,6 +580,7 @@ impl RetraceApp {
         self.scrub_preview_ms = None;
         self.selected_clip = None;
         self.trim_state = None;
+        self.player_problem = None;
         self.state.selected_clip_id = None;
         self.player.stop();
     }
@@ -542,7 +619,11 @@ impl RetraceApp {
             let _ = this.update(cx, |app, cx| {
                 app.deleting.retain(|clip| !ids.contains(&clip.id));
                 if let Err(err) = result {
-                    app.report_error(format!("Could not delete every clip: {err}"));
+                    tracing::warn!(error = %err, "failed to delete clips");
+                    app.report(Problem::new(tr(
+                        "Not every clip was deleted. Close other programs that use them and try again.",
+                        "Bazı klipler silinemedi. Onları kullanan programları kapatıp yeniden dene.",
+                    )));
                 }
                 app.refresh_gallery(false, cx);
                 app.refresh_recent_clips(cx);
@@ -573,18 +654,29 @@ impl RetraceApp {
         let Some(drag) = self.drag_out.take_if(far) else {
             return;
         };
-        let paths: Vec<PathBuf> = if self.library.marks.contains(drag.id) {
+        let marked = self.library.marks.contains(drag.id);
+        let paths: Vec<PathBuf> = if marked {
             self.marked_clips()
                 .map(|clip| clip.file_path.clone())
                 .collect()
         } else {
             vec![drag.path]
         };
+        let ids = if marked {
+            self.chosen_clips()
+        } else {
+            vec![drag.id]
+        };
+        if let Some(problem) = Problem::missing_files(&self.clip_records(&ids)) {
+            self.report(problem);
+            cx.notify();
+            return;
+        }
         // It runs between two updates, because Windows runs the whole window until the drop.
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             if let Err(err) = drag_files(&paths) {
                 let _ = this.update(cx, |app, cx| {
-                    app.report_error(format!("Could not drag the clip: {err}"));
+                    app.report(Problem::new(err.explain()));
                     cx.notify();
                 });
             }
@@ -647,7 +739,7 @@ impl RetraceApp {
         }
     }
 
-    /// Keys on the Clips page, and the way back after deleting on every page. They are listed
+    /// Keys on the Clips page, and the way back on every page. They are listed
     /// for the user in the settings.
     pub(crate) fn handle_clips_key(
         &mut self,
@@ -655,6 +747,9 @@ impl RetraceApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.closing {
+            return;
+        }
         let key = event.keystroke.key.as_str();
         let keys = event.keystroke.modifiers;
         let contexts = window.context_stack();
@@ -669,12 +764,12 @@ impl RetraceApp {
         if keys.alt || keys.platform || keys.function {
             return;
         }
-        if keys.control && !keys.shift && key == "z" && self.trash.is_some() {
-            self.undo_delete(cx);
+        if keys.control && !keys.shift && key == "z" && self.undoable().is_some() {
+            self.undo(cx);
             cx.stop_propagation();
             return;
         }
-        if self.state.active_tab != AppTab::Clips || inside("Select") {
+        if self.state.active_tab != AppTab::Clips || self.setup_open || inside("Select") {
             return;
         }
         let handled = if keys.control {

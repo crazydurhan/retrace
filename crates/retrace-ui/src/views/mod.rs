@@ -7,4 +7,6 @@ pub mod motion;
 pub mod notices;
 pub mod scroll;
 pub mod settings;
+pub mod setup;
+pub mod trimming;
 pub mod widgets;

@@ -8,6 +8,8 @@
 
 mod app;
 mod clip_actions;
+mod settings_actions;
+mod trimming;
 mod views;
 
 use std::rc::Rc;
@@ -16,7 +18,8 @@ use gpui_kit::{
     App, AppContext, Bounds, DisplayId, Pixels, PlatformDisplay, SharedString, Size, TaskExt,
     TitlebarOptions, WindowBounds, WindowOptions, point, px, size,
 };
-use retrace_core::{LOG_DIR_NAME, init_logging};
+use retrace_config::{ConfigStore, default_config_path};
+use retrace_core::{LOG_DIR_NAME, Language, init_logging, set_language};
 use retrace_ui::state::default_data_dir;
 use retrace_ui::theme;
 use retrace_ui::window_state::WindowState;
@@ -254,9 +257,13 @@ fn main() {
         }
     };
 
+    let config = ConfigStore::read(&default_config_path());
+    let language = config.as_ref().map_or("auto", |c| &c.general.language);
+    set_language(Language::from_setting(language));
+
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
-        .run(|cx| {
+        .run(move |cx| {
             gpui_kit::init(cx);
             theme::init(cx);
 
@@ -282,7 +289,7 @@ fn main() {
             };
 
             gpui_kit::open_window(options, cx, |window, cx| {
-                cx.new(|cx| RetraceApp::new(window, cx))
+                cx.new(|cx| RetraceApp::new(config, window, cx))
             })
             .detach_and_log_err(cx);
         });

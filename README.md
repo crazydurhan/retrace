@@ -7,7 +7,7 @@
   <a href="https://github.com/crazydurhan/retrace/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/crazydurhan/retrace/ci.yml?branch=main&style=flat-square&label=build&labelColor=1f2625" alt="Build status" /></a>
 </p>
 
-**Retrace** keeps the last moments of your screen and audio in memory and saves them as a clip when you press a hotkey. It is written in **Rust**, with a GPU-accelerated interface built on **GPUI**.
+**Retrace** keeps the last moments of your screen and audio in memory and saves them as a clip when you press a shortcut. It is written in **Rust**, with a GPU-accelerated interface built on **GPUI**.
 
 <p align="center">
   <img src="docs/assets/dashboard.png" alt="Dashboard with the memory strip, the save button, and recent clips" width="100%" />
@@ -21,7 +21,7 @@ The yellow strip is the recording held in memory, with the present at the right 
 
 - Captures the monitor you choose, in a game, a browser, or on the desktop.
 - Can record only while a game runs.
-- Has separate hotkeys for the last 30 seconds, minute, and 5 minutes.
+- Has separate shortcuts for the last 30 seconds, minute, and 5 minutes.
 - Keeps video and audio in memory. Nothing is written to disk until you save a clip.
 - Encodes on the graphics card in H.264, HEVC, or AV1, depending on what the card supports.
 - Works on laptops that combine integrated and dedicated graphics.
@@ -31,18 +31,25 @@ The yellow strip is the recording held in memory, with the present at the right 
 **Clips**
 
 - Browse clips by day as a list or a grid, sort them, and find them by app or name.
-- Play and trim clips in the app. Trimming keeps the original quality, or re-encodes the video to start at the exact frame.
+- Play and trim clips in the app. Trimming keeps the original quality, or re-encodes the video to start at the exact frame. It shows its progress, and closing the window does not lose it.
 - Choose which audio tracks to export, combined or separate.
 - Drag clips into a chat, or copy and paste them.
 - Select several clips to copy, keep, or delete together. For 8 seconds you can bring deleted clips back, and after that they are in the Recycle Bin.
-- Work with the keyboard. The keys are listed in the settings under Hotkeys.
+- Work with the keyboard. The keys are listed in the settings under Shortcuts.
 - Set a space limit, and the oldest clips are deleted as new ones arrive. It is off by default, and clips you keep are never deleted.
+
+**Everyday use**
+
+- Opens with a short setup the first time: your shortcut, the folder for clips, and a test clip.
+- Saves settings as you change them, and you can undo each change.
+- Says what to do when a file is missing, the drive is full, or the engine is off.
+- Speaks English and Turkish, in the window, the tray, and the notifications.
 
 **Background use**
 
 - Closing the window ends the interface. A separate engine keeps recording from the system tray.
 - Uses Windows capture APIs. It does not inject code into games or hook their memory.
-- Checks your hotkeys for conflicts with other apps.
+- Checks your shortcuts for conflicts with other apps.
 - Tells you about new versions. It asks GitHub when you open the window, and you can turn that off.
 
 ## Screenshots
@@ -66,7 +73,7 @@ The yellow strip is the recording held in memory, with the present at the right 
 1. Download the installer from the [latest release](https://github.com/crazydurhan/retrace/releases/latest).
 2. Run it. Administrator rights are not required.
 3. Open **Retrace** from the Start menu or system tray.
-4. Press the save hotkey to save a clip. The default is `Ctrl+Alt+R` (`Alt+F10` in v0.1.0), and you can change it in the settings.
+4. Press the save shortcut to save a clip. The default is `Ctrl+Alt+R` (`Alt+F10` in v0.1.0), and you can change it in the settings.
 
 Uninstalling Retrace does not delete your saved clips.
 

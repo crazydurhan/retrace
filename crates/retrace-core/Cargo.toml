@@ -8,6 +8,7 @@ description = "Platform-independent core types, clock primitives, packet structu
 
 [dependencies]
 serde.workspace = true
+sys-locale = "0.3"
 thiserror.workspace = true
 tracing.workspace = true
 tracing-appender = "0.2"

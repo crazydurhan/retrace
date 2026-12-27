@@ -52,7 +52,7 @@ fn sample_clip(id: i64, app_name: &str, duration_ms: u64, size_bytes: u64) -> Cl
 
 #[test]
 fn dashboard_state_reflects_telemetry_fallback_and_hotkey_conflict() {
-    let mut st = UiAppState::new_disconnected();
+    let mut st = UiAppState::new();
     st.apply_event(EngineEvent::TelemetryTick(sample_rtx5060_telemetry(
         true,
         Some("Alt+F10"),
@@ -63,13 +63,13 @@ fn dashboard_state_reflects_telemetry_fallback_and_hotkey_conflict() {
 }
 
 #[test]
-fn disconnected_defaults_and_tab_switching() {
-    let mut st = UiAppState::new_disconnected();
+fn a_new_window_waits_for_the_engine() {
+    let mut st = UiAppState::new();
     assert_eq!(st.active_tab, AppTab::Dashboard);
-    assert_eq!(st.connection_status, ConnectionStatus::Disconnected);
-    assert_eq!(st.status_headline(), "Waiting for the engine");
+    assert_eq!(st.connection_status, ConnectionStatus::Connecting);
+    assert_eq!(st.status_headline(), "Starting the engine");
     assert!(!st.config_loaded);
-    assert!(!st.can_edit_quick_settings());
+    assert!(!st.can_save_settings());
     assert!(!st.is_buffering());
     assert!(!st.show_hdr_tonemap_badge());
     assert!(!st.show_optimus_bridge_badge());
@@ -85,7 +85,7 @@ fn disconnected_defaults_and_tab_switching() {
 
 #[test]
 fn encoder_fallback_and_optimus_badge_and_dismiss() {
-    let mut st = UiAppState::new_disconnected();
+    let mut st = UiAppState::new();
     let mut tel = sample_rtx5060_telemetry(false, None);
     tel.optimus_bridge_active = true;
     st.apply_event(EngineEvent::TelemetryTick(tel));
@@ -100,9 +100,7 @@ fn encoder_fallback_and_optimus_badge_and_dismiss() {
     let banner = st
         .encoder_fallback_banner()
         .expect("fallback banner should be visible");
-    assert!(banner.contains("NVENC"));
-    assert!(banner.contains("HMFT"));
-    assert!(banner.contains("nvEncodeAPI64.dll unavailable"));
+    assert!(banner.starts_with("NVENC is not available, so HMFT encodes the video."));
 
     st.dismiss_encoder_fallback();
     assert!(st.encoder_fallback_banner().is_none());
@@ -110,7 +108,7 @@ fn encoder_fallback_and_optimus_badge_and_dismiss() {
 
 #[test]
 fn hotkey_conflict_event_and_telemetry_clearing() {
-    let mut st = UiAppState::new_disconnected();
+    let mut st = UiAppState::new();
     st.apply_event(EngineEvent::HotkeyConflict {
         hotkey: "Alt+F10".to_string(),
         reason: "held by NVIDIA App".to_string(),
@@ -119,7 +117,7 @@ fn hotkey_conflict_event_and_telemetry_clearing() {
         .hotkey_conflict_banner()
         .expect("conflict banner should be set");
     assert!(banner.contains("Alt+F10"));
-    assert!(banner.contains("NVIDIA App"));
+    assert!(banner.contains("Choose another shortcut."));
 
     st.apply_event(EngineEvent::TelemetryTick(sample_rtx5060_telemetry(
         false, None,
@@ -129,14 +127,14 @@ fn hotkey_conflict_event_and_telemetry_clearing() {
 
 #[test]
 fn recovery_state_changed_updates_headline_and_clears_toggle_flag() {
-    let mut st = UiAppState::new_disconnected();
+    let mut st = UiAppState::new();
     st.set_connection_status(ConnectionStatus::Connected);
     st.begin_buffer_toggle(ReplayState::Buffering);
     st.apply_event(EngineEvent::RecoveryStateChanged {
         state: ReplayState::Recovering,
         detail: Some("DXGI_ERROR_ACCESS_LOST".to_string()),
     });
-    assert_eq!(st.status_headline(), "Recovering capture");
+    assert_eq!(st.status_headline(), "Recording interrupted");
     assert!(st.buffer_toggle_in_flight);
     assert_eq!(
         st.last_recovery_detail.as_deref(),
@@ -159,49 +157,54 @@ fn recovery_state_changed_updates_headline_and_clears_toggle_flag() {
 }
 
 #[test]
-fn config_loaded_gates_quick_settings_and_resets_on_disconnect() {
-    let mut st = UiAppState::new_disconnected();
-    assert!(!st.config_loaded);
-    assert!(!st.can_edit_quick_settings());
+fn settings_can_be_saved_with_a_known_engine_or_without_one() {
+    let mut st = UiAppState::new();
 
-    // Connected before GetConfig resolves: must still refuse quick edits.
-    st.set_connection_status(ConnectionStatus::Connected);
-    assert!(!st.config_loaded);
-    assert!(!st.can_edit_quick_settings());
-
-    // After GetConfig hydrates: quick edits allowed.
+    // Known from its file, but the engine may have another one.
     st.apply_config(RetraceConfig::default());
     assert!(st.config_loaded);
-    assert!(st.can_edit_quick_settings());
+    assert!(!st.can_save_settings());
+    st.set_connection_status(ConnectionStatus::Connected);
+    assert!(!st.can_save_settings());
 
-    // Disconnect resets config_loaded so reconnect re-waits for fresh GetConfig.
-    st.set_connection_status(ConnectionStatus::Disconnected);
-    assert!(!st.config_loaded);
-    assert!(!st.can_edit_quick_settings());
+    st.config_synced = true;
+    assert!(st.can_save_settings());
+
+    // Without the engine, they go to the file it reads when it starts.
+    st.set_connection_status(ConnectionStatus::Off);
+    assert!(st.can_save_settings());
+    st.set_connection_status(ConnectionStatus::Connected);
+    assert!(!st.can_save_settings(), "the engine has not sent them yet");
 }
 
 #[test]
-fn disconnected_status_hides_stale_active_buffering_pill() {
-    let mut st = UiAppState::new_disconnected();
+fn an_engine_that_is_gone_neither_records_nor_answers() {
+    let mut st = UiAppState::new();
     st.set_connection_status(ConnectionStatus::Connected);
     st.apply_event(EngineEvent::TelemetryTick(sample_rtx5060_telemetry(
         false, None,
     )));
+    st.save_in_flight = true;
+    st.begin_buffer_toggle(ReplayState::Stopped);
     assert!(st.is_buffering());
     assert_eq!(st.status_headline(), "Recording to memory");
+    assert_eq!(st.status_word(), "Recording");
 
-    st.set_connection_status(ConnectionStatus::Disconnected);
+    st.set_connection_status(ConnectionStatus::Off);
     assert!(!st.is_buffering());
-    assert_eq!(st.status_headline(), "Waiting for the engine");
+    assert!(!st.save_in_flight);
+    assert!(!st.buffer_toggle_in_flight);
+    assert_eq!(st.status_headline(), "The engine is off");
+    assert_eq!(st.status_word(), "Engine off");
 
     st.set_connection_status(ConnectionStatus::Connecting);
     assert!(!st.is_buffering());
-    assert_eq!(st.status_headline(), "Waiting for the engine");
+    assert_eq!(st.status_headline(), "Starting the engine");
 }
 
 #[test]
 fn stale_telemetry_tick_preserves_buffer_toggle_in_flight() {
-    let mut st = UiAppState::new_disconnected();
+    let mut st = UiAppState::new();
     st.set_connection_status(ConnectionStatus::Connected);
 
     // StopBuffer requested while Buffering: stale Buffering tick must keep flag set.
@@ -216,7 +219,7 @@ fn stale_telemetry_tick_preserves_buffer_toggle_in_flight() {
     stopped_tel.state = ReplayState::Stopped;
     st.apply_event(EngineEvent::TelemetryTick(stopped_tel.clone()));
     assert!(!st.buffer_toggle_in_flight);
-    assert_eq!(st.status_headline(), "Recording stopped");
+    assert_eq!(st.status_headline(), "Recording is off");
 
     // StartBuffer requested while Stopped: stale Stopped tick must keep flag set.
     st.begin_buffer_toggle(ReplayState::Buffering);
@@ -231,7 +234,7 @@ fn stale_telemetry_tick_preserves_buffer_toggle_in_flight() {
 
 #[test]
 fn recent_clips_are_capped_and_selection_opens_clips_tab() {
-    let mut st = UiAppState::new_disconnected();
+    let mut st = UiAppState::new();
     let mut clips = vec![
         sample_clip(1, "Valorant", 60_000, 42 * 1024 * 1024),
         sample_clip(2, "CS2", 60_000, 39 * 1024 * 1024),
@@ -253,7 +256,7 @@ fn recent_clips_are_capped_and_selection_opens_clips_tab() {
 
 #[test]
 fn clip_saved_event_increments_seq_and_sets_notice() {
-    let mut st = UiAppState::new_disconnected();
+    let mut st = UiAppState::new();
     st.save_in_flight = true;
     assert_eq!(st.last_saved_seq, 0);
 
@@ -265,18 +268,13 @@ fn clip_saved_event_increments_seq_and_sets_notice() {
     });
     assert_eq!(st.last_saved_seq, 1);
     assert!(!st.save_in_flight);
-    let notice = st
-        .last_saved_clip_notice
-        .as_deref()
-        .expect("saved clip notice should be populated");
-    assert!(notice.contains("Valorant"));
-    assert!(notice.contains("01:00"));
-    assert!(notice.contains("38.4 MB"));
+    let clip = st.last_saved_clip.expect("the clip is kept for a notice");
+    assert_eq!(clip.describe(), "Valorant, 01:00, 38.4 MB");
 }
 
 #[test]
 fn telemetry_facts_and_held_length_tolerate_bad_readings() {
-    let mut st = UiAppState::new_disconnected();
+    let mut st = UiAppState::new();
     assert_eq!(st.buffered_secs(), 0);
     assert_eq!(st.save_label(), "Save clip");
 
@@ -326,8 +324,9 @@ fn telemetry_facts_and_held_length_tolerate_bad_readings() {
 
 #[test]
 fn status_detail_describes_filling_ready_and_stopped() {
-    let mut st = UiAppState::new_disconnected();
-    assert!(st.status_detail().contains("not reachable"));
+    let mut st = UiAppState::new();
+    st.set_connection_status(ConnectionStatus::Off);
+    assert!(st.status_detail().contains("until it runs"));
     st.set_connection_status(ConnectionStatus::Connected);
     assert_eq!(st.status_detail(), "Start recording to save clips.");
     st.config.general.record_in_games = true;
@@ -347,7 +346,7 @@ fn status_detail_describes_filling_ready_and_stopped() {
 
 #[test]
 fn memory_strip_stops_follow_the_configured_length() {
-    let mut st = UiAppState::new_disconnected();
+    let mut st = UiAppState::new();
     let stops = |st: &UiAppState| -> Vec<u32> {
         st.strip_stops().into_iter().map(|(secs, _)| secs).collect()
     };
@@ -377,7 +376,7 @@ fn memory_strip_stops_follow_the_configured_length() {
 
 #[test]
 fn config_and_formatting_helpers() {
-    let mut st = UiAppState::new_disconnected();
+    let mut st = UiAppState::new();
     let mut cfg = RetraceConfig::default();
     cfg.hotkeys.save_replay = "Ctrl+Shift+R".to_string();
     cfg.replay.duration_secs = 120;
@@ -420,7 +419,7 @@ fn config_and_formatting_helpers() {
 
 #[test]
 fn memory_limit_notice_suggests_enough_memory_for_the_target() {
-    let mut st = UiAppState::new_disconnected();
+    let mut st = UiAppState::new();
     st.set_connection_status(ConnectionStatus::Connected);
     let mut cfg = RetraceConfig::default();
     cfg.replay.duration_secs = 600;

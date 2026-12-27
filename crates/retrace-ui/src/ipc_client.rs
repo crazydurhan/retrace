@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use retrace_ipc::{
     EngineEvent, IpcClient, IpcEndpoint, IpcMessage, IpcRequest, IpcResponse, default_endpoint,
@@ -24,10 +24,14 @@ const INITIAL_BACKOFF: Duration = Duration::from_millis(250);
 /// Maximum delay between consecutive IPC reconnect attempts.
 const MAX_BACKOFF: Duration = Duration::from_secs(2);
 
+/// How long an engine that was just started gets to answer before it counts as off.
+const START_TIME: Duration = Duration::from_secs(5);
+
 /// Outgoing commands sent from the GPUI thread to the background IPC worker.
 #[derive(Debug)]
 enum UiIpcCommand {
     Request(Box<IpcRequest>),
+    StartEngine,
     Shutdown,
 }
 
@@ -45,13 +49,10 @@ pub enum IpcIncoming {
         /// Payload returned by `retrace-engine`.
         response: Box<IpcResponse>,
     },
-    /// Transport-level failure while sending or waiting for a request.
-    RequestFailed {
-        /// Original request that could not be completed.
-        request: Box<IpcRequest>,
-        /// Human-readable diagnostic error message.
-        error: String,
-    },
+    /// The connection was lost before the engine answered this request.
+    RequestFailed { request: Box<IpcRequest> },
+    /// The engine could not be started because its program is missing or was blocked.
+    LaunchFailed,
 }
 
 /// Handle to the background IPC worker thread owned by the GPUI root view.
@@ -71,8 +72,8 @@ impl IpcBridge {
 
     /// Spawns the background Tokio IPC worker targeting an explicit `endpoint`.
     ///
-    /// When `auto_launch_engine` is `true` on Windows, the worker attempts to spawn sibling
-    /// `retrace-engine.exe` (`CREATE_NO_WINDOW`) once if the IPC pipe is not listening yet.
+    /// With `auto_launch_engine`, the worker starts the engine if it is not running yet. An engine
+    /// that ends later stays off until [`Self::start_engine`], because the user may have quit it.
     pub fn spawn(endpoint: IpcEndpoint, auto_launch_engine: bool) -> io::Result<Self> {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (incoming_tx, incoming_rx) = mpsc::channel(INCOMING_CHANNEL_CAPACITY);
@@ -87,9 +88,8 @@ impl IpcBridge {
                 {
                     Ok(rt) => rt,
                     Err(err) => {
-                        let _ = incoming_tx.try_send(IpcIncoming::Status(ConnectionStatus::Error(
-                            format!("Failed to start the Tokio runtime: {err}"),
-                        )));
+                        tracing::error!(error = %err, "failed to start the IPC runtime");
+                        let _ = incoming_tx.try_send(IpcIncoming::Status(ConnectionStatus::Off));
                         return;
                     }
                 };
@@ -115,6 +115,28 @@ impl IpcBridge {
         self.cmd_tx
             .send(UiIpcCommand::Request(Box::new(request)))
             .is_ok()
+    }
+
+    /// Starts the engine if it is not running.
+    pub fn start_engine(&self) {
+        let _ = self.cmd_tx.send(UiIpcCommand::StartEngine);
+    }
+
+    /// Ends the connection once the engine has everything it was sent, but waits no longer than
+    /// `patience`.
+    pub fn close(&mut self, patience: Duration) {
+        let _ = self.cmd_tx.send(UiIpcCommand::Shutdown);
+        let deadline = Instant::now() + patience;
+        while self
+            .worker
+            .as_ref()
+            .is_some_and(|worker| !worker.is_finished())
+            && Instant::now() < deadline
+        {
+            // The worker must not wait for room for what it received.
+            while self.try_recv().is_some() {}
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 
     /// Non-blockingly receives the next queued [`IpcIncoming`] message from the worker.
@@ -169,21 +191,15 @@ async fn emit(tx: &mpsc::Sender<IpcIncoming>, msg: IpcIncoming) -> bool {
     tx.send(msg).await.is_ok()
 }
 
-fn drain_disconnected_commands(
-    cmd_rx: &mut mpsc::UnboundedReceiver<UiIpcCommand>,
-    incoming_tx: &mpsc::Sender<IpcIncoming>,
-) -> bool {
-    while let Ok(cmd) = cmd_rx.try_recv() {
-        match cmd {
-            UiIpcCommand::Shutdown => return true,
-            UiIpcCommand::Request(req) => {
-                let _ = incoming_tx.try_send(IpcIncoming::RequestFailed {
-                    request: req,
-                    error: "Could not connect to the engine".to_string(),
-                });
-            }
-        }
-    }
+/// Starts the engine for a user who waits for it.
+async fn launch_engine(tx: &mpsc::Sender<IpcIncoming>) -> bool {
+    let error = match ensure_engine_running() {
+        Ok(true) => return emit(tx, IpcIncoming::Status(ConnectionStatus::Connecting)).await,
+        Ok(false) => "retrace-engine.exe is missing".to_string(),
+        Err(err) => err.to_string(),
+    };
+    tracing::warn!(error, "the engine could not be started");
+    emit(tx, IpcIncoming::LaunchFailed).await;
     false
 }
 
@@ -194,99 +210,88 @@ async fn worker_loop(
     incoming_tx: mpsc::Sender<IpcIncoming>,
 ) {
     let mut backoff = INITIAL_BACKOFF;
-    let mut tried_launch = false;
+    let mut launches = auto_launch_engine;
+    // Until then, an engine that does not answer may still be starting.
+    let mut starting_until = Some(Instant::now() + START_TIME);
+    if !emit(
+        &incoming_tx,
+        IpcIncoming::Status(ConnectionStatus::Connecting),
+    )
+    .await
+    {
+        return;
+    }
 
     loop {
-        if drain_disconnected_commands(&mut cmd_rx, &incoming_tx) {
-            break;
-        }
-        if !emit(
-            &incoming_tx,
-            IpcIncoming::Status(ConnectionStatus::Connecting),
-        )
-        .await
-        {
-            break;
-        }
-
         match IpcClient::connect(&endpoint).await {
             Ok(client) => {
-                backoff = INITIAL_BACKOFF;
                 if !emit(
                     &incoming_tx,
                     IpcIncoming::Status(ConnectionStatus::Connected),
                 )
                 .await
+                    || run_session(client, &mut cmd_rx, &incoming_tx).await
+                    || !emit(&incoming_tx, IpcIncoming::Status(ConnectionStatus::Off)).await
                 {
-                    break;
+                    return;
                 }
-
-                let shutdown = run_session(client, &mut cmd_rx, &incoming_tx).await;
-                if shutdown {
-                    break;
-                }
-
-                let _ = emit(
-                    &incoming_tx,
-                    IpcIncoming::Status(ConnectionStatus::Disconnected),
-                )
-                .await;
+                backoff = INITIAL_BACKOFF;
+                launches = false;
+                starting_until = None;
             }
             Err(err) => {
-                if auto_launch_engine && !tried_launch {
-                    tried_launch = true;
-                    match ensure_engine_running() {
-                        Ok(true) => {
-                            // Give the freshly launched engine a brief head start before retrying.
-                            tokio::time::sleep(Duration::from_millis(300)).await;
-                            continue;
-                        }
-                        Ok(false) => {}
-                        Err(spawn_err) => {
-                            tracing::warn!(
-                                error = %spawn_err,
-                                "failed to auto-launch retrace-engine.exe"
-                            );
-                        }
-                    }
-                }
-
                 tracing::debug!(
                     endpoint = %endpoint,
                     error = %err,
                     retry_ms = backoff.as_millis() as u64,
                     "IPC connection failed; retrying"
                 );
-                if !emit(
-                    &incoming_tx,
-                    IpcIncoming::Status(ConnectionStatus::Error(err.to_string())),
-                )
-                .await
-                {
-                    break;
+                if std::mem::take(&mut launches) {
+                    match ensure_engine_running() {
+                        Ok(true) => starting_until = Some(Instant::now() + START_TIME),
+                        Ok(false) => starting_until = Some(Instant::now()),
+                        Err(err) => {
+                            tracing::warn!(error = %err, "failed to start the engine");
+                            starting_until = Some(Instant::now());
+                        }
+                    }
+                }
+                if starting_until.is_some_and(|until| Instant::now() >= until) {
+                    starting_until = None;
+                    if !emit(&incoming_tx, IpcIncoming::Status(ConnectionStatus::Off)).await {
+                        return;
+                    }
                 }
             }
         }
 
-        tokio::select! {
-            _ = tokio::time::sleep(backoff) => {
-                backoff = (backoff * 2).min(MAX_BACKOFF);
-            }
-            cmd = cmd_rx.recv() => {
-                match cmd {
-                    Some(UiIpcCommand::Shutdown) | None => break,
-                    Some(UiIpcCommand::Request(req)) => {
-                        let _ = incoming_tx.try_send(IpcIncoming::RequestFailed {
-                            request: req,
-                            error: "The engine is not connected yet".to_string(),
-                        });
-                    }
+        let retry = tokio::time::sleep(backoff);
+        tokio::pin!(retry);
+        loop {
+            tokio::select! {
+                () = &mut retry => {
+                    backoff = (backoff * 2).min(MAX_BACKOFF);
+                    break;
                 }
+                cmd = cmd_rx.recv() => match cmd {
+                    Some(UiIpcCommand::Shutdown) | None => return,
+                    Some(UiIpcCommand::StartEngine) => {
+                        if launch_engine(&incoming_tx).await {
+                            starting_until = Some(Instant::now() + START_TIME);
+                            backoff = INITIAL_BACKOFF;
+                            break;
+                        }
+                    }
+                    Some(UiIpcCommand::Request(request)) => {
+                        let _ = incoming_tx.try_send(IpcIncoming::RequestFailed { request });
+                    }
+                },
             }
         }
     }
 }
 
+/// Talks to the engine. Returns whether the window closed, rather than the connection.
 async fn run_session(
     client: IpcClient,
     cmd_rx: &mut mpsc::UnboundedReceiver<UiIpcCommand>,
@@ -305,20 +310,24 @@ async fn run_session(
             body: initial_req.clone(),
         };
         if let Err(err) = writer.send(msg).await {
-            let _ = incoming_tx.try_send(IpcIncoming::RequestFailed {
-                request: Box::new(initial_req),
-                error: err.to_string(),
-            });
+            tracing::debug!(error = %err, "IPC session closed");
             return false;
         }
         pending.insert(id, initial_req);
     }
 
+    let mut closing = false;
     loop {
+        // Settings that were just changed must not get lost with the window.
+        let saves = |request: &IpcRequest| matches!(request, IpcRequest::UpdateConfig(_));
+        if closing && !pending.values().any(saves) {
+            return true;
+        }
         tokio::select! {
-            cmd = cmd_rx.recv() => {
+            cmd = cmd_rx.recv(), if !closing => {
                 match cmd {
-                    Some(UiIpcCommand::Shutdown) | None => return true,
+                    Some(UiIpcCommand::Shutdown) | None => closing = true,
+                    Some(UiIpcCommand::StartEngine) => {}
                     Some(UiIpcCommand::Request(req)) => {
                         let id = next_id;
                         next_id = next_id.wrapping_add(1).max(1);
@@ -327,11 +336,9 @@ async fn run_session(
                             body: (*req).clone(),
                         };
                         if let Err(err) = writer.send(msg).await {
-                            let _ = incoming_tx.try_send(IpcIncoming::RequestFailed {
-                                request: req,
-                                error: err.to_string(),
-                            });
-                            fail_pending(&mut pending, incoming_tx, "Connection lost");
+                            tracing::debug!(error = %err, "IPC session closed");
+                            pending.insert(id, *req);
+                            fail_pending(&mut pending, incoming_tx);
                             return false;
                         }
                         pending.insert(id, *req);
@@ -364,7 +371,7 @@ async fn run_session(
                     }
                     Err(err) => {
                         tracing::debug!(error = %err, "IPC session closed");
-                        fail_pending(&mut pending, incoming_tx, &err.to_string());
+                        fail_pending(&mut pending, incoming_tx);
                         return false;
                     }
                 }
@@ -373,23 +380,16 @@ async fn run_session(
     }
 }
 
-fn fail_pending(
-    pending: &mut HashMap<u64, IpcRequest>,
-    incoming_tx: &mpsc::Sender<IpcIncoming>,
-    error: &str,
-) {
+fn fail_pending(pending: &mut HashMap<u64, IpcRequest>, incoming_tx: &mpsc::Sender<IpcIncoming>) {
     for (_, request) in pending.drain() {
-        let _ = incoming_tx.try_send(IpcIncoming::RequestFailed {
-            request: Box::new(request),
-            error: error.to_string(),
-        });
+        let request = Box::new(request);
+        let _ = incoming_tx.try_send(IpcIncoming::RequestFailed { request });
     }
 }
 
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
-    use std::time::{Duration, Instant};
 
     use retrace_config::RetraceConfig;
     use retrace_ipc::{EngineTelemetry, IpcServer};
@@ -546,5 +546,68 @@ mod tests {
 
         drop(bridge);
         server_thread.join().expect("server thread finished");
+    }
+
+    #[test]
+    fn closing_the_window_keeps_settings_that_were_just_changed() {
+        let endpoint = IpcEndpoint::unique_temp("retrace-ui-closing");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build tokio runtime");
+        let server = rt
+            .block_on(IpcServer::bind(&endpoint))
+            .expect("bind mock IPC server");
+        let server_thread = thread::spawn(move || {
+            rt.block_on(async move {
+                let mut conn = server.accept().await.expect("accept client");
+                loop {
+                    if let IpcMessage::Request {
+                        id,
+                        body: IpcRequest::UpdateConfig(config),
+                    } = conn.recv().await.expect("the settings arrive")
+                    {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        let body = IpcResponse::Ok;
+                        conn.send(IpcMessage::Response { id, body })
+                            .await
+                            .expect("the window still listens");
+                        return config;
+                    }
+                }
+            })
+        });
+
+        let mut bridge = IpcBridge::spawn(endpoint, false).expect("spawn IpcBridge");
+        recv_until(&mut bridge, Duration::from_secs(3), |m| {
+            matches!(m, IpcIncoming::Status(ConnectionStatus::Connected))
+        })
+        .expect("bridge should connect");
+        let mut config = RetraceConfig::default();
+        config.replay.duration_secs = 90;
+        assert!(bridge.send_request(IpcRequest::UpdateConfig(config.clone())));
+        bridge.close(Duration::from_secs(3));
+        assert_eq!(server_thread.join().expect("server finished"), config);
+    }
+
+    #[test]
+    fn an_engine_that_cannot_start_is_reported() {
+        let endpoint = IpcEndpoint::unique_temp("retrace-ui-off");
+        let mut bridge = IpcBridge::spawn(endpoint, true).expect("spawn IpcBridge");
+        recv_until(&mut bridge, Duration::from_secs(3), |m| {
+            matches!(m, IpcIncoming::Status(ConnectionStatus::Off))
+        })
+        .expect("there is no engine next to the tests");
+
+        assert!(bridge.send_request(IpcRequest::StartBuffer));
+        recv_until(&mut bridge, Duration::from_secs(3), |m| {
+            matches!(m, IpcIncoming::RequestFailed { .. })
+        })
+        .expect("the request fails");
+        bridge.start_engine();
+        recv_until(&mut bridge, Duration::from_secs(3), |m| {
+            matches!(m, IpcIncoming::LaunchFailed)
+        })
+        .expect("the window hears that nothing was started");
     }
 }

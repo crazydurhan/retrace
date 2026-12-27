@@ -7,17 +7,18 @@ use gpui_kit::{
     Animation, AnimationExt, AnyElement, Context, Div, FontWeight, InteractiveElement, IntoElement,
     ParentElement, SpringAnimation, StatefulInteractiveElement, Styled, div, point, px, relative,
 };
-use retrace_core::ReplayState;
+use retrace_core::{ReplayState, tr};
 use retrace_gallery::ClipRecord;
 use retrace_ui::layout::{self, ClipGrid};
 use retrace_ui::settings::HotkeyCaptureSlot;
-use retrace_ui::state::{UiAppState, format_clip_subtitle, strip_share};
+use retrace_ui::state::{ConnectionStatus, UiAppState, format_clip_subtitle, strip_share};
 use retrace_ui::theme;
+use retrace_ui::trouble::Remedy;
 
 use crate::app::RetraceApp;
 use crate::views::library::clip_source;
 use crate::views::motion::{self, arrival, thumbnail};
-use crate::views::notices::{Notice, NoticeKind, notice};
+use crate::views::notices::{Notice, NoticeKind, dismiss_key, notice, problem_notices};
 use crate::views::scroll::scroll_area;
 use crate::views::widgets::{KeyExt, group_title, heading, key, main_key, note, text_key};
 
@@ -45,7 +46,7 @@ pub fn render_dashboard(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl 
             .gap(px(theme::space_xl()))
             .p(px(theme::space_xl()))
             .children(app.dashboard_notices.render(
-                notices(state, cx),
+                notices(app, cx),
                 app.page_settled(),
                 theme::space_xl(),
             ))
@@ -62,41 +63,31 @@ pub fn render_dashboard(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl 
     )
 }
 
-fn notices(state: &UiAppState, cx: &mut Context<RetraceApp>) -> Vec<Notice> {
-    let mut notices = Vec::new();
-
-    if let Some(err) = state.last_error_banner.as_deref() {
-        notices.push(notice("error-notice", NoticeKind::Error, err).child(
-            text_key("dismiss-error", "Dismiss").on_click(cx.listener(|this, _, _, cx| {
-                this.state.dismiss_error();
-                cx.notify();
-            })),
-        ));
-    }
+fn notices(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> Vec<Notice> {
+    let state = &app.state;
+    let mut notices = problem_notices(app, cx);
 
     if let Some(conflict) = state.hotkey_conflict_banner() {
         notices.push(
-            notice(
-                "hotkey-conflict-notice",
-                NoticeKind::Warning,
-                format!("Another app uses this hotkey. {conflict}"),
-            )
-            .child(key("rebind-conflict-hotkey-btn", "Change hotkey").on_click(
-                cx.listener(|this, _, window, cx| {
+            notice("hotkey-conflict-notice", NoticeKind::Warning, conflict).child(
+                key(
+                    "rebind-conflict-hotkey-btn",
+                    tr("Change shortcut", "Kısayolu değiştir"),
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
                     this.open_hotkeys_and_capture(HotkeyCaptureSlot::SaveReplay, window, cx);
-                }),
-            )),
+                })),
+            ),
         );
     }
 
     if let Some(fallback) = state.encoder_fallback_banner() {
         notices.push(
-            notice("encoder-fallback-notice", NoticeKind::Warning, fallback).child(
-                text_key("dismiss-fallback", "Dismiss").on_click(cx.listener(|this, _, _, cx| {
-                    this.state.dismiss_encoder_fallback();
-                    cx.notify();
-                })),
-            ),
+            notice("encoder-fallback-notice", NoticeKind::Warning, fallback).child(dismiss_key(
+                "dismiss-fallback",
+                |app| app.state.dismiss_encoder_fallback(),
+                cx,
+            )),
         );
     }
 
@@ -104,39 +95,44 @@ fn notices(state: &UiAppState, cx: &mut Context<RetraceApp>) -> Vec<Notice> {
         notices.push(
             notice("memory-limit-notice", NoticeKind::Warning, limit.message).children(
                 limit.suggested_mb.map(|mb| {
-                    key("raise-memory-limit-btn", format!("Allow {mb} MB"))
+                    let label = tr!("Allow {mb} MB", "{mb} MB'a çıkar");
+                    key("raise-memory-limit-btn", label)
                         .on_click(cx.listener(move |this, _, _, cx| this.set_memory_limit(mb, cx)))
                 }),
             ),
         );
     }
 
-    if let Some(saved) = state.last_saved_clip_notice.as_deref() {
-        notices.push(notice("clip-saved-notice", NoticeKind::Info, saved).child(
-            text_key("dismiss-saved", "Dismiss").on_click(cx.listener(|this, _, _, cx| {
-                this.state.dismiss_saved_notice();
-                cx.notify();
-            })),
-        ));
+    if let Some(clip) = state.last_saved_clip.as_ref().map(|clip| clip.describe()) {
+        let text = tr!("Saved {clip}", "Kaydedildi: {clip}");
+        notices.push(
+            notice("clip-saved-notice", NoticeKind::Info, text).child(dismiss_key(
+                "dismiss-saved",
+                |app| app.state.dismiss_saved_notice(),
+                cx,
+            )),
+        );
     }
 
     if let Some(version) = state.available_update.as_deref() {
+        let text = tr!(
+            "Retrace {version} is available.",
+            "Retrace {version} çıktı.",
+        );
         notices.push(
-            notice(
-                "update-notice",
-                NoticeKind::Info,
-                format!("Retrace {version} is available."),
-            )
-            .child(
-                key("open-release-btn", "Open download page")
+            notice("update-notice", NoticeKind::Info, text)
+                .child(
+                    key(
+                        "open-release-btn",
+                        tr("Open download page", "İndirme sayfasını aç"),
+                    )
                     .on_click(|_, _, cx| cx.open_url(retrace_ui::updates::RELEASE_PAGE)),
-            )
-            .child(text_key("dismiss-update", "Dismiss").on_click(cx.listener(
-                |this, _, _, cx| {
-                    this.state.available_update = None;
-                    cx.notify();
-                },
-            ))),
+                )
+                .child(dismiss_key(
+                    "dismiss-update",
+                    |app| app.state.available_update = None,
+                    cx,
+                )),
         );
     }
 
@@ -155,10 +151,18 @@ fn render_recorder(
             ReplayState::Buffering | ReplayState::Recovering
         );
     let can_save = connected && !state.save_in_flight && state.buffered_secs() > 0;
-    let toggle_label = if running {
-        "Stop recording"
+    let action = if state.connection_status == ConnectionStatus::Off {
+        main_key("start-engine-btn", Remedy::StartEngine.label())
+            .on_click(cx.listener(|this, _, _, cx| this.start_engine(cx)))
     } else {
-        "Start recording"
+        let label = if running {
+            tr("Stop recording", "Kaydı durdur")
+        } else {
+            Remedy::StartRecording.label()
+        };
+        key("toggle-buffer-btn", label)
+            .off_when(!connected || state.buffer_toggle_in_flight)
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_buffer(cx)))
     };
 
     div()
@@ -179,11 +183,7 @@ fn render_recorder(
                         .child(heading(state.status_headline()))
                         .child(note(state.status_detail()).text_sm()),
                 )
-                .child(
-                    key("toggle-buffer-btn", toggle_label)
-                        .off_when(!connected || state.buffer_toggle_in_flight)
-                        .on_click(cx.listener(|this, _, _, cx| this.toggle_buffer(cx))),
-                ),
+                .child(action),
         )
         .child(render_strip_scale(state, cx).mt(px(theme::space_xl())))
         .child(render_strip(state, strip_height, !cx.reduce_motion()))
@@ -208,7 +208,7 @@ fn render_recorder(
                         .on_click(cx.listener(|this, _, _, cx| this.save_replay(cx))),
                 )
                 .child(
-                    text_key("open-clips-folder-btn", "Open folder")
+                    text_key("open-clips-folder-btn", tr("Open folder", "Klasörü aç"))
                         .disabled(!connected)
                         .on_click(cx.listener(|this, _, _, cx| this.open_clips_folder(cx))),
                 ),
@@ -218,7 +218,7 @@ fn render_recorder(
 /// Selectable lengths, each placed where that much recording ends on the strip below.
 fn render_strip_scale(state: &UiAppState, cx: &mut Context<RetraceApp>) -> gpui_kit::Div {
     const LABEL_WIDTH: f32 = 84.0;
-    let editable = state.can_edit_quick_settings();
+    let editable = state.can_save_settings();
     let current = state.config.replay.duration_secs;
 
     let stops = state.strip_stops().into_iter().map(|(secs, label)| {
@@ -260,12 +260,12 @@ fn render_strip_scale(state: &UiAppState, cx: &mut Context<RetraceApp>) -> gpui_
                 .bottom(px(2.0))
                 .text_sm()
                 .text_color(theme::text_secondary())
-                .child("now"),
+                .child(tr("now", "şimdi")),
         )
 }
 
 /// Recording held in memory. The right edge is now, and older recording extends to the left.
-fn render_strip(state: &UiAppState, height: f32, moves: bool) -> impl IntoElement {
+pub fn render_strip(state: &UiAppState, height: f32, moves: bool) -> impl IntoElement {
     let live = state.is_buffering();
     let held = if state.connection_status.is_connected() {
         state.buffered_secs()
@@ -400,10 +400,16 @@ fn render_facts(state: &UiAppState, show_pipeline: bool) -> impl IntoElement {
         Vec::new()
     };
     if show_pipeline && state.show_hdr_tonemap_badge() {
-        facts.push(("HDR".to_string(), "converted to SDR".to_string()));
+        facts.push((
+            "HDR".to_string(),
+            tr("converted to SDR", "SDR'ye çevriliyor").to_string(),
+        ));
     }
     if show_pipeline && state.show_optimus_bridge_badge() {
-        facts.push(("Hybrid GPU".to_string(), "in use".to_string()));
+        facts.push((
+            tr("Hybrid GPU", "Hibrit GPU").to_string(),
+            tr("in use", "kullanımda").to_string(),
+        ));
     }
 
     div()
@@ -435,17 +441,17 @@ fn render_recent_clips(
         .flex()
         .items_center()
         .justify_between()
-        .child(group_title("Recent clips"))
+        .child(group_title(tr("Recent clips", "Son klipler")))
         .child(
-            text_key("see-all-clips-btn", "View all").on_click(cx.listener(|this, _, _, cx| {
-                this.open_clips_tab(None, cx);
-            })),
+            text_key("see-all-clips-btn", tr("View all", "Hepsini gör"))
+                .on_click(cx.listener(|this, _, _, cx| this.open_clips_tab(None, cx))),
         );
 
     let body = if state.recent_clips.is_empty() {
-        note(format!(
-            "No clips yet. Press {} at any time to save what just happened.",
-            state.save_hotkey()
+        let hotkey = state.save_hotkey();
+        note(tr!(
+            "No clips yet. Press {hotkey} at any time to save what just happened.",
+            "Henüz klip yok. Az önce olanı kaydetmek için istediğin an {hotkey} tuşlarına bas.",
         ))
         .text_sm()
         .into_any_element()

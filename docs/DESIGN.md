@@ -46,8 +46,9 @@ Shared controls are in `crates/retrace-ui/src/views/widgets.rs`.
 - **Key:** grey, for other actions. Both kinds have a two-pixel lower edge that moves to the top while pressed.
 - **Text key:** no background, for minor actions.
 - **Option group:** a recessed row in which the selected option is bone.
-- **Settings row:** label and description on the left, control on the right, separated by a line. No cards.
-
+- **Settings row:** label and description on the left, control on the right, separated by a line. No cards. There is no save button: a change applies at once, and Undo stays in the top bar for a few seconds.
+- **Notice:** what happened, what to do, and the key that does it. It leaves by itself once the problem is gone.
+- **Progress:** a line that fills in place of the key that started the work, with Cancel next to it.
 - **Selecting:** a box on each clip, shown under the pointer and on all clips once one is selected. The bar for selected clips has the actions.
 
 Deleting does not ask first. The clip disappears at once, and Undo stays in the top bar for 8 seconds while its line runs out.
@@ -84,6 +85,10 @@ Sizes follow the window. The rules are in `crates/retrace-ui/src/layout.rs`.
 - Settings stay at most 1080 pixels wide, so a label is never far from its control.
 - Check changes at 920×620, 1120×740, 1920×1040, and 2560×1400, and with 21:9 and 4:3 clips.
 
+## Setup
+
+The first window shows three things on one page: the shortcut, the folder, and a test clip. The memory strip above them is already recording. Nothing has to be filled in, and the settings can open the page again.
+
 ## Notification
 
 The corner notification has the logo in a dark cell, a title, and one line of detail, up to three for errors. It is drawn at the display's scale in `crates/retrace-engine/src/toast_art.rs`. This command plays it without Windows:
@@ -100,3 +105,7 @@ Three struck notes, G, D, and G: the melody goes back and returns to where it st
 ## Writing
 
 Sentence case, plain verbs, and short sentences. Buttons name what happens and how much: "Save last 60 s", "Trim to 00:15". Do not use emoji, symbols as icons, or uppercase labels.
+
+A message about a problem says what to do about it. Technical details go to the log.
+
+Text is in English and Turkish. The Turkish text speaks to the user informally and is written for its place, not translated word for word. Check both at 920×620, because Turkish labels are often longer.

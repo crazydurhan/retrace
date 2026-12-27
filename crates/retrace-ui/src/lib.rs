@@ -13,5 +13,6 @@ pub mod player;
 pub mod settings;
 pub mod state;
 pub mod theme;
+pub mod trouble;
 pub mod updates;
 pub mod window_state;

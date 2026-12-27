@@ -1,24 +1,30 @@
+use std::time::{Duration, Instant};
+
 use retrace_config::{AudioMode, AudioSourceConfig, RetraceConfig, SettingsMode};
 use retrace_core::{
     AudioDeviceInfo, EncoderBackendKind, EncoderCapability, GpuAdapterInfo, GpuVendor, MonitorInfo,
     VideoCodec,
 };
 use retrace_ui::settings::{
-    HardwareInventory, PROCESS_LOOPBACK_MIN_OS_TOOLTIP, SettingsEditorState, SettingsSection,
+    HardwareInventory, SettingsEditorState, SettingsSection, process_loopback_needs,
 };
+use retrace_ui::trouble::Problem;
 
 #[test]
 fn settings_editor_gates_process_loopback_and_blocks_invalid_config() {
     let mut editor = SettingsEditorState::new(RetraceConfig::default(), false /* old Win10 */);
     assert!(!editor.can_add_process_loopback());
     editor.draft.replay.duration_secs = 0;
-    assert!(editor.validate_before_apply().is_err());
-    assert!(editor.field_error("replay.duration_secs").is_some());
+    editor.changed();
+    assert_eq!(
+        editor.field_error("replay.duration_secs").as_deref(),
+        Some("Enter 15 to 600 seconds.")
+    );
     assert_eq!(editor.section_error_count(SettingsSection::ReplayBuffer), 1);
 }
 
 #[test]
-fn section_labels_match_retrace_turkish_spec() {
+fn sections_have_their_labels() {
     let labels: Vec<&str> = SettingsSection::ALL.iter().map(|s| s.label()).collect();
     assert_eq!(
         labels,
@@ -28,8 +34,8 @@ fn section_labels_match_retrace_turkish_spec() {
             "Video",
             "Encoder",
             "Audio",
-            "Replay buffer",
-            "Hotkeys",
+            "Clips",
+            "Shortcuts",
             "Notifications",
         ]
     );
@@ -105,7 +111,7 @@ fn process_loopback_include_and_exclude_are_strictly_os_gated() {
         .process_loopback_tooltip()
         .expect("old Win10 must report tooltip");
     assert!(tooltip.contains("20348"));
-    assert_eq!(tooltip, PROCESS_LOOPBACK_MIN_OS_TOOLTIP);
+    assert_eq!(tooltip, process_loopback_needs());
 
     let err_inc = old_win10
         .add_app_process_include("VoiceApp.exe".to_string())
@@ -206,7 +212,7 @@ fn encoder_backend_labels_show_v1_1_roadmap_for_amd_and_intel() {
             EncoderBackendKind::NvencNative,
             GpuVendor::Nvidia
         ),
-        "NVENC (Native)"
+        "NVENC"
     );
     assert!(
         SettingsEditorState::encoder_backend_label(
@@ -358,68 +364,151 @@ fn six_track_routing_matrix_toggles_and_bounds_checks() {
     assert!(editor.draft.audio.sources[0].tracks()[2]);
 }
 
+/// What is saved once the user has stopped changing things.
+fn saved_later(editor: &mut SettingsEditorState) -> Option<RetraceConfig> {
+    editor.due(Instant::now() + Duration::from_secs(10))
+}
+
 #[test]
-fn dirty_tracking_reset_hydration_and_connection_gate() {
-    let mut saved = RetraceConfig::default();
-    saved.replay.duration_secs = 60;
-    let mut editor = SettingsEditorState::new(saved.clone(), true);
+fn changes_are_saved_without_a_button() {
+    let mut editor = SettingsEditorState::new(RetraceConfig::default(), true);
+    assert_eq!(saved_later(&mut editor), None, "nothing has changed yet");
 
-    assert!(!editor.dirty);
-    // Save button must be gated on connected && config_loaded (never overwrite defaults!).
-    assert!(!editor.can_save_to_engine(false, false));
-    assert!(!editor.can_save_to_engine(true, false));
-    assert!(!editor.can_save_to_engine(false, true));
-    assert!(editor.can_save_to_engine(true, true));
-    assert!(!editor.can_apply(true, true)); // clean draft has nothing to apply
-
-    editor.draft.replay.duration_secs = 120;
-    editor.refresh_validation();
-    assert!(editor.dirty);
-    assert!(!editor.can_apply(false, true));
-    assert!(!editor.can_apply(true, false));
-    assert!(editor.can_apply(true, true));
-
-    // Background config tick must NOT clobber user's dirty draft.
-    let mut bg = saved.clone();
-    bg.replay.duration_secs = 90;
-    editor.hydrate_from_engine(bg.clone());
-    assert_eq!(editor.saved.replay.duration_secs, 90);
-    assert_eq!(editor.draft.replay.duration_secs, 120);
-    assert!(editor.dirty);
-
-    // Reverting restores the latest saved snapshot.
-    editor.reset_draft();
-    assert_eq!(editor.draft.replay.duration_secs, 90);
-    assert!(!editor.dirty);
-
-    // When clean, hydration updates both saved and draft.
-    let mut next_bg = bg;
-    next_bg.replay.duration_secs = 30;
-    editor.hydrate_from_engine(next_bg.clone());
-    assert_eq!(editor.draft.replay.duration_secs, 30);
-    assert_eq!(editor.saved.replay.duration_secs, 30);
-    assert!(!editor.dirty);
-
-    // Save completion clears dirty when draft matches sent config, keeps dirty on mid-flight edit.
-    editor.draft.replay.duration_secs = 180;
-    editor.sync_dirty();
-    let sent = editor.draft.clone();
-    editor.save_in_flight = true;
-    editor.mark_saved(sent);
-    assert!(!editor.save_in_flight);
-    assert!(!editor.dirty);
-
-    editor.draft.replay.duration_secs = 240;
-    editor.sync_dirty();
-    let sent2 = editor.draft.clone();
-    editor.save_in_flight = true;
     editor.draft.video.fps = 120;
-    editor.sync_dirty();
-    editor.mark_saved(sent2);
-    assert!(!editor.save_in_flight);
+    editor.changed();
+    assert_eq!(editor.due(Instant::now()), None, "more may follow");
+    let sent = saved_later(&mut editor).expect("the change is due");
+    assert_eq!(sent.video.fps, 120);
+
+    // One request at a time, with what the user changes meanwhile in the next one.
+    editor.save_in_flight = true;
+    editor.draft.video.fps = 144;
+    editor.changed();
+    editor.save_now();
+    assert_eq!(editor.due(Instant::now()), None);
+    let before = editor.mark_saved(sent);
+    assert_eq!(before, RetraceConfig::default());
     assert!(editor.dirty);
-    assert_eq!(editor.saved.replay.duration_secs, 240);
-    assert_eq!(editor.draft.video.fps, 120);
+    let sent = editor.due(Instant::now()).expect("the newer change is due");
+    assert_eq!(sent.video.fps, 144);
+    editor.mark_saved(sent);
+    assert!(!editor.dirty);
+    assert_eq!(saved_later(&mut editor), None);
+
+    // Typing takes longer than a click.
+    editor.draft.replay.duration_secs = 45;
+    editor.typed();
+    assert_eq!(editor.due(Instant::now() + Duration::from_secs(1)), None);
+    assert!(saved_later(&mut editor).is_some());
+}
+
+#[test]
+fn values_that_are_not_valid_yet_keep_nothing_else_from_being_saved() {
+    let mut editor = SettingsEditorState::new(RetraceConfig::default(), true);
+    editor.draft.replay.duration_secs = 5;
+    editor.draft.video.output_width = Some(1920);
+    editor.draft.video.fps = 120;
+    editor.typed();
+
+    let sent = saved_later(&mut editor).expect("the frame rate is valid");
+    let default = RetraceConfig::default();
+    assert_eq!(sent.video.fps, 120);
+    assert_eq!(sent.replay.duration_secs, default.replay.duration_secs);
+    assert_eq!(sent.video.output_width, None, "it has no height yet");
+    editor.mark_saved(sent);
+
+    // The user still sees what they typed, and what is wrong with it.
+    assert_eq!(editor.draft.replay.duration_secs, 5);
+    assert!(editor.field_error("replay.duration_secs").is_some());
+    editor.changed();
+    assert_eq!(saved_later(&mut editor), None);
+
+    editor.drop_invalid();
+    assert!(!editor.dirty);
+    assert!(editor.validation_errors.is_empty());
+
+    // Values that are only wrong together.
+    editor.draft.hotkeys.toggle_buffer = Some(editor.saved.hotkeys.save_replay.clone());
+    editor.draft.encoder.max_bitrate_kbps = Some(20_000);
+    editor.draft.encoder.bitrate_kbps = 30_000;
+    editor.draft.video.fps = 30;
+    editor.changed();
+    let sent = saved_later(&mut editor).expect("the frame rate is valid");
+    assert_eq!(sent.video.fps, 30);
+    assert_eq!(sent.encoder, editor.saved.encoder);
+    assert_eq!(sent.hotkeys, editor.saved.hotkeys);
+}
+
+#[test]
+fn settings_that_were_not_taken_are_not_sent_again() {
+    let mut editor = SettingsEditorState::new(RetraceConfig::default(), true);
+    editor.draft.video.fps = 120;
+    editor.changed();
+    let sent = saved_later(&mut editor).expect("the change is due");
+    editor.save_in_flight = true;
+    editor.mark_save_rejected(sent, Problem::new("The disk is full."));
+    assert!(editor.dirty);
+    assert_eq!(
+        editor.problem.as_ref().map(|problem| problem.text.as_str()),
+        Some("The disk is full.")
+    );
+    editor.save_now();
+    assert_eq!(saved_later(&mut editor), None);
+
+    // The next change tries again and takes the message away.
+    editor.draft.video.fps = 144;
+    editor.changed();
+    assert_eq!(editor.problem, None);
+    assert!(saved_later(&mut editor).is_some());
+
+    // Nobody knows whether these arrived.
+    editor.save_in_flight = true;
+    editor.mark_save_lost();
+    assert!(editor.due(Instant::now()).is_some());
+}
+
+#[test]
+fn settings_from_the_engine_keep_what_the_user_changed_since() {
+    let mut editor = SettingsEditorState::new(RetraceConfig::default(), true);
+    editor.draft.replay.duration_secs = 120;
+    editor.changed();
+
+    let mut engine = RetraceConfig::default();
+    engine.replay.duration_secs = 90;
+    engine.general.record_in_games = !engine.general.record_in_games;
+    editor.hydrate_from_engine(engine.clone());
+    assert_eq!(editor.saved, engine);
+    assert_eq!(editor.draft.replay.duration_secs, 120);
+    assert_eq!(
+        editor.draft.general.record_in_games, engine.general.record_in_games,
+        "settings that the user left alone come from the engine"
+    );
+    assert!(editor.dirty);
+
+    editor.draft = engine.clone();
+    editor.refresh_validation();
+    engine.replay.duration_secs = 30;
+    editor.hydrate_from_engine(engine);
+    assert_eq!(editor.draft.replay.duration_secs, 30);
+    assert!(!editor.dirty);
+}
+
+#[test]
+fn undoing_a_change_keeps_newer_ones() {
+    let mut editor = SettingsEditorState::new(RetraceConfig::default(), true);
+    editor.draft.video.fps = 144;
+    editor.changed();
+    let sent = saved_later(&mut editor).expect("the change is due");
+    let before = editor.mark_saved(sent);
+
+    editor.draft.notifications.chime_volume = 0.25;
+    editor.typed();
+    editor.restore(before.clone());
+    let sent = editor
+        .due(Instant::now())
+        .expect("an undo is saved at once");
+    assert_eq!(sent.video.fps, before.video.fps);
+    assert_eq!(sent.notifications.chime_volume, 0.25);
 }
 
 #[test]
@@ -431,10 +520,8 @@ fn validation_reports_multiple_section_errors_and_exact_field_boundaries() {
     editor.draft.hotkeys.toggle_buffer = Some("alt + f10".to_string());
     editor.draft.notifications.chime_volume = 1.5;
 
-    let errs = editor
-        .validate_before_apply()
-        .expect_err("multiple invalid fields should fail validation");
-    assert!(errs.len() >= 4);
+    editor.refresh_validation();
+    assert!(editor.validation_errors.len() >= 4);
     assert!(editor.field_error("video.output_width").is_some());
     assert!(editor.field_error("video.output").is_none()); // boundary safe
     assert!(editor.field_error("encoder.cqp").is_some());

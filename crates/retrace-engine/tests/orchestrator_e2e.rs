@@ -873,37 +873,40 @@ async fn start_stop_buffer_list_hardware_open_folder_and_shutdown_over_ipc() {
 }
 
 #[tokio::test]
-async fn save_replay_without_keyframe_returns_no_keyframe_error_and_notifies() {
+async fn save_replay_with_nothing_recorded_says_why_and_notifies() {
     let mut env = TestEngineHarness::start_with_mock_h264_aac_stream().await;
-    let resp = env
-        .client
-        .request(IpcRequest::SaveReplay {
-            duration_override_secs: None,
-        })
-        .await
-        .unwrap();
+    let save = IpcRequest::SaveReplay {
+        duration_override_secs: None,
+    };
+    let resp = env.client.request(save.clone()).await.unwrap();
     assert!(
         matches!(resp, IpcResponse::Error { ref code, .. } if code == "NO_KEYFRAME"),
         "expected NO_KEYFRAME error, got {resp:?}"
     );
+    env.client.request(IpcRequest::StopBuffer).await.unwrap();
+    let resp = env.client.request(save).await.unwrap();
+    assert!(
+        matches!(resp, IpcResponse::Error { ref code, .. } if code == "NOT_RECORDING"),
+        "expected NOT_RECORDING error, got {resp:?}"
+    );
     let errors = env.notifier.error_notifications();
     assert_eq!(
         errors.len(),
-        1,
+        2,
         "failed IPC SaveReplay must invoke Notifier::notify_error"
     );
     assert!(
-        errors[0].1.to_ascii_lowercase().contains("keyframe"),
-        "expected error notification to describe missing keyframe, got {:?}",
-        errors[0]
+        errors[0].1.starts_with("Nothing is recorded yet"),
+        "{errors:?}"
     );
+    assert!(errors[1].1.starts_with("Recording is off"), "{errors:?}");
 
     // Direct handle trigger (used by global hotkey & system tray) must also notify on failure.
     let direct_err = env.handle.trigger_save_replay(None).await;
     assert!(direct_err.is_err());
     assert_eq!(
         env.notifier.error_notifications().len(),
-        2,
+        3,
         "failed hotkey/tray trigger_save_replay must invoke Notifier::notify_error"
     );
     env.shutdown().await;

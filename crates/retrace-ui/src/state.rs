@@ -7,16 +7,17 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use retrace_config::{AudioMode, MAX_MEMORY_MB_RANGE, RetraceConfig};
-use retrace_core::{CaptureTarget, EncoderBackendKind, ReplayState, RetraceError};
+use retrace_core::{CaptureTarget, EncoderBackendKind, ReplayState, RetraceError, decimal, tr};
 use retrace_gallery::{ClipRecord, GalleryFilter, GalleryStore};
 use retrace_ipc::{EngineEvent, EngineTelemetry};
+
+use crate::trouble::Problem;
 
 /// Maximum number of recent clip thumbnail cards displayed on the Control Center dashboard.
 pub const MAX_RECENT_CLIPS: usize = 32;
 
 /// Preset replay lengths marked along the dashboard memory strip.
-const QUICK_DURATION_CHIPS: &[(u32, &str)] =
-    &[(30, "30 s"), (60, "60 s"), (120, "2 min"), (300, "5 min")];
+const QUICK_DURATIONS: [u32; 4] = [30, 60, 120, 300];
 
 /// Top-level navigation tabs in the Retrace desktop window.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
@@ -31,46 +32,57 @@ pub enum AppTab {
 }
 
 impl AppTab {
-    /// Localized Turkish navigation label displayed in the top bar.
-    #[inline]
-    pub const fn label(self) -> &'static str {
+    /// Name in the bar at the top.
+    pub fn label(self) -> &'static str {
         match self {
-            Self::Dashboard => "Dashboard",
-            Self::Clips => "Clips",
-            Self::Settings => "Settings",
+            Self::Dashboard => tr("Dashboard", "Ana sayfa"),
+            Self::Clips => tr("Clips", "Klipler"),
+            Self::Settings => tr("Settings", "Ayarlar"),
         }
     }
 }
 
-/// Live IPC transport connectivity status between `retrace-ui` and `retrace-engine`.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+/// Whether this window talks to `retrace-engine`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectionStatus {
-    /// Not currently connected to `retrace-engine`.
+    /// The engine was just started or has not answered yet.
     #[default]
-    Disconnected,
-    /// Attempting to connect or reconnect to the local IPC endpoint.
     Connecting,
-    /// Active full-duplex IPC session established.
     Connected,
-    /// Last connection attempt failed with a diagnostic message.
-    Error(String),
+    /// The engine is not running, or stopped answering.
+    Off,
 }
 
 impl ConnectionStatus {
     /// Returns `true` when actively connected to `retrace-engine`.
     #[inline]
-    pub const fn is_connected(&self) -> bool {
+    pub const fn is_connected(self) -> bool {
         matches!(self, Self::Connected)
     }
+}
 
-    /// Returns a concise Turkish status label for the top bar indicator.
-    pub fn label(&self) -> &str {
-        match self {
-            Self::Disconnected => "Disconnected",
-            Self::Connecting => "Connecting…",
-            Self::Connected => "Connected",
-            Self::Error(_) => "Connection error",
-        }
+/// A clip that was just saved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedClip {
+    pub path: PathBuf,
+    pub app_name: String,
+    pub duration_ms: u64,
+    pub size_bytes: u64,
+}
+
+impl SavedClip {
+    /// App, length, and size.
+    pub fn describe(&self) -> String {
+        let name = match self.app_name.trim() {
+            "" => self.path.file_stem().and_then(|name| name.to_str()),
+            name => Some(name),
+        };
+        format!(
+            "{}, {}, {}",
+            name.unwrap_or("Retrace"),
+            format_duration_ms(self.duration_ms),
+            format_bytes(self.size_bytes)
+        )
     }
 }
 
@@ -83,26 +95,28 @@ pub struct UiAppState {
     pub connection_status: ConnectionStatus,
     /// Latest live telemetry snapshot reported by the engine.
     pub telemetry: EngineTelemetry,
-    /// Active configuration synchronized from the engine.
+    /// The saved settings.
     pub config: RetraceConfig,
-    /// Whether the active configuration snapshot has been hydrated from `retrace-engine`.
+    /// Whether [`Self::config`] is known, from the engine or from its file.
     pub config_loaded: bool,
+    /// Whether [`Self::config`] came from the engine since it was last connected.
+    pub config_synced: bool,
     /// Up to [`MAX_RECENT_CLIPS`] newest indexed clips for the dashboard grid.
     pub recent_clips: Vec<ClipRecord>,
     /// Clip selected from the dashboard (handed off to the Clips tab).
     pub selected_clip_id: Option<i64>,
     /// Active global hotkey conflict banner message, if any.
     pub hotkey_conflict: Option<String>,
-    /// Active encoder fallback banner message, if any.
-    pub encoder_fallback: Option<String>,
+    /// The encoder that is not available and the one that took its place.
+    pub encoder_fallback: Option<(EncoderBackendKind, EncoderBackendKind)>,
     /// Optional diagnostic detail accompanying the latest recovery state change.
     pub last_recovery_detail: Option<String>,
-    /// Confirmation notice text for the most recently saved clip.
-    pub last_saved_clip_notice: Option<String>,
+    /// The clip saved last, until the user dismisses the notice about it.
+    pub last_saved_clip: Option<SavedClip>,
     /// Newer version that can be downloaded, until the user dismisses it.
     pub available_update: Option<String>,
-    /// Last command or IPC error banner shown to the user.
-    pub last_error_banner: Option<String>,
+    /// What the engine could not do for the user.
+    pub problem: Option<Problem>,
     /// When the latest clip was saved, used to run the strip's flyback animation once.
     pub last_saved_at: Option<Instant>,
     /// Monotonic counter incremented on every [`EngineEvent::ClipSaved`] notification.
@@ -121,22 +135,23 @@ pub fn strip_share(secs: f32, scale: f32) -> f32 {
 }
 
 impl UiAppState {
-    /// Creates an initial disconnected view-model with default configuration and empty telemetry.
-    pub fn new_disconnected() -> Self {
+    /// State before the engine has answered.
+    pub fn new() -> Self {
         Self {
             active_tab: AppTab::Dashboard,
-            connection_status: ConnectionStatus::Disconnected,
+            connection_status: ConnectionStatus::default(),
             telemetry: EngineTelemetry::default(),
             config: RetraceConfig::default(),
             config_loaded: false,
+            config_synced: false,
             recent_clips: Vec::new(),
             selected_clip_id: None,
             hotkey_conflict: None,
             encoder_fallback: None,
             last_recovery_detail: None,
-            last_saved_clip_notice: None,
+            last_saved_clip: None,
             available_update: None,
-            last_error_banner: None,
+            problem: None,
             last_saved_at: None,
             last_saved_seq: 0,
             save_in_flight: false,
@@ -166,19 +181,12 @@ impl UiAppState {
                 self.last_saved_seq = self.last_saved_seq.wrapping_add(1);
                 self.last_saved_at = Some(Instant::now());
                 self.save_in_flight = false;
-                let label = if app_name.trim().is_empty() {
-                    path.file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("Clip")
-                        .to_string()
-                } else {
-                    app_name.trim().to_string()
-                };
-                self.last_saved_clip_notice = Some(format!(
-                    "{label} clip saved, {}, {}",
-                    format_duration_ms(duration_ms),
-                    format_bytes(size_bytes)
-                ));
+                self.last_saved_clip = Some(SavedClip {
+                    path,
+                    app_name,
+                    duration_ms,
+                    size_bytes,
+                });
             }
             EngineEvent::HotkeyConflict { hotkey, reason } => {
                 let message = format!("{hotkey}: {reason}");
@@ -190,11 +198,8 @@ impl UiAppState {
                 active,
                 reason,
             } => {
-                let req = short_backend_label(requested);
-                let act = short_backend_label(active);
-                self.encoder_fallback = Some(format!(
-                    "{req} is unavailable, so {act} is encoding instead ({reason})."
-                ));
+                tracing::warn!(?requested, ?active, reason, "encoder fallback");
+                self.encoder_fallback = Some((requested, active));
             }
             EngineEvent::RecoveryStateChanged { state, detail } => {
                 self.telemetry.state = state;
@@ -213,7 +218,7 @@ impl UiAppState {
         }
     }
 
-    /// Replaces the active configuration snapshot received from `retrace-engine`.
+    /// Takes over the saved settings.
     pub fn apply_config(&mut self, cfg: RetraceConfig) {
         self.config = cfg;
         self.config_loaded = true;
@@ -231,10 +236,14 @@ impl UiAppState {
         self.pending_buffer_target = None;
     }
 
-    /// Returns `true` when quick config edits are safe (connected and engine config hydrated).
-    #[inline]
-    pub fn can_edit_quick_settings(&self) -> bool {
-        self.connection_status.is_connected() && self.config_loaded
+    /// Whether a changed setting can be saved right away.
+    pub fn can_save_settings(&self) -> bool {
+        match self.connection_status {
+            ConnectionStatus::Connecting => false,
+            ConnectionStatus::Connected => self.config_synced,
+            // The engine reads them from their file when it starts.
+            ConnectionStatus::Off => true,
+        }
     }
 
     /// Updates the dashboard's recent clips list, capping it to [`MAX_RECENT_CLIPS`].
@@ -254,10 +263,10 @@ impl UiAppState {
         self.active_tab = AppTab::Clips;
     }
 
-    /// Updates the IPC connection status, resetting hydration and transient in-flight flags on disconnect.
+    /// Updates the IPC connection status. What waited for an engine that is gone is over.
     pub fn set_connection_status(&mut self, status: ConnectionStatus) {
         if !status.is_connected() {
-            self.config_loaded = false;
+            self.config_synced = false;
             self.save_in_flight = false;
             self.finish_buffer_toggle();
         }
@@ -271,12 +280,12 @@ impl UiAppState {
 
     /// Dismisses the active error banner.
     pub fn dismiss_error(&mut self) {
-        self.last_error_banner = None;
+        self.problem = None;
     }
 
     /// Dismisses the saved clip confirmation notice.
     pub fn dismiss_saved_notice(&mut self) {
-        self.last_saved_clip_notice = None;
+        self.last_saved_clip = None;
     }
 
     /// Returns `true` when the HDR-to-SDR tone-mapping pass is active.
@@ -291,16 +300,24 @@ impl UiAppState {
         self.telemetry.optimus_bridge_active
     }
 
-    /// Returns the active global hotkey conflict diagnostic text, if any.
-    #[inline]
-    pub fn hotkey_conflict_banner(&self) -> Option<&str> {
-        self.hotkey_conflict.as_deref()
+    /// Which shortcut another program holds, if any, and what to do about it.
+    pub fn hotkey_conflict_banner(&self) -> Option<String> {
+        let conflict = self.hotkey_conflict.as_deref()?;
+        let hotkey = conflict.split_once(':').map_or(conflict, |(key, _)| key);
+        Some(tr!(
+            "Another program uses {hotkey}, so it may not save clips. Choose another shortcut.",
+            "{hotkey} başka bir programda da kullanılıyor, klip kaydetmeyebilir. Başka bir kısayol seç.",
+        ))
     }
 
-    /// Returns the active hardware encoder fallback diagnostic text, if any.
-    #[inline]
-    pub fn encoder_fallback_banner(&self) -> Option<&str> {
-        self.encoder_fallback.as_deref()
+    /// Says that another encoder took over, if one did.
+    pub fn encoder_fallback_banner(&self) -> Option<String> {
+        let (requested, active) = self.encoder_fallback?;
+        let (requested, active) = (short_backend_label(requested), short_backend_label(active));
+        Some(tr!(
+            "{requested} is not available, so {active} encodes the video. Clips are saved as usual.",
+            "{requested} kullanılamıyor, videoyu {active} kodluyor. Klipler her zamanki gibi kaydedilir.",
+        ))
     }
 
     /// Returns `true` when connected and the background replay buffer is actively capturing.
@@ -310,52 +327,95 @@ impl UiAppState {
             && matches!(self.telemetry.state, ReplayState::Buffering)
     }
 
-    /// Returns the dashboard headline describing what the engine is doing.
-    #[inline]
+    /// What the engine is doing, as a heading.
     pub fn status_headline(&self) -> &'static str {
-        if !self.connection_status.is_connected() {
-            return "Waiting for the engine";
+        match (self.connection_status, self.telemetry.state) {
+            (ConnectionStatus::Connecting, _) => tr("Starting the engine", "Motor başlatılıyor"),
+            (ConnectionStatus::Off, _) => tr("The engine is off", "Kayıt motoru kapalı"),
+            (_, ReplayState::Buffering) => tr("Recording to memory", "Belleğe kaydediliyor"),
+            (_, ReplayState::Recovering) => tr("Recording interrupted", "Kayıt kesildi"),
+            (_, ReplayState::Error) => tr("Recording failed", "Kayıt başlatılamadı"),
+            (_, ReplayState::Stopped) => tr("Recording is off", "Kayıt kapalı"),
         }
-        match self.telemetry.state {
-            ReplayState::Buffering => "Recording to memory",
-            ReplayState::Recovering => "Recovering capture",
-            ReplayState::Error => "Recording failed",
-            ReplayState::Stopped => "Recording stopped",
+    }
+
+    /// The same in a word or two, for the bar at the top.
+    pub fn status_word(&self) -> &'static str {
+        match (self.connection_status, self.telemetry.state) {
+            (ConnectionStatus::Connecting, _) => tr("Starting", "Başlatılıyor"),
+            (ConnectionStatus::Off, _) => tr("Engine off", "Motor kapalı"),
+            (_, ReplayState::Buffering) => tr("Recording", "Kayıtta"),
+            (_, ReplayState::Recovering) => tr("Interrupted", "Kesildi"),
+            (_, ReplayState::Error) => tr("Recording failed", "Kayıt hatası"),
+            (_, ReplayState::Stopped) => tr("Recording off", "Kayıt kapalı"),
         }
     }
 
     /// Returns the sentence shown under [`Self::status_headline`].
     pub fn status_detail(&self) -> String {
-        if !self.connection_status.is_connected() {
-            return format!(
-                "The background engine is not reachable ({}).",
-                self.connection_status.label()
-            );
+        match self.connection_status {
+            ConnectionStatus::Connected => {}
+            ConnectionStatus::Connecting => {
+                return tr(
+                    "It records in the background, also when this window is closed.",
+                    "Bu pencere kapalıyken de arka planda kaydeder.",
+                )
+                .to_string();
+            }
+            ConnectionStatus::Off => {
+                return tr(
+                    "Nothing is recorded and the shortcuts do nothing until it runs.",
+                    "Motor çalışmadan kayıt yapılmaz, kısayollar da işlemez.",
+                )
+                .to_string();
+            }
         }
-        if let Some(detail) = self.last_recovery_detail.as_deref() {
-            return detail.to_string();
-        }
-        if !self.is_buffering() {
-            return if self.config.general.record_in_games
-                && self.telemetry.state == ReplayState::Stopped
-            {
-                "Recording starts when a game opens.".to_string()
-            } else {
-                "Start recording to save clips.".to_string()
-            };
+        let engine_says = |otherwise: &str| {
+            let detail = self.last_recovery_detail.as_deref();
+            detail.unwrap_or(otherwise).to_string()
+        };
+        match self.telemetry.state {
+            ReplayState::Buffering => {}
+            ReplayState::Recovering => {
+                return engine_says(tr(
+                    "The screen changed or was locked. Recording goes on by itself.",
+                    "Ekran değişti ya da kilitlendi. Kayıt kendiliğinden sürecek.",
+                ));
+            }
+            ReplayState::Error => {
+                return engine_says(tr(
+                    "Start recording to try again.",
+                    "Yeniden denemek için kaydı başlat.",
+                ));
+            }
+            ReplayState::Stopped if self.config.general.record_in_games => {
+                return tr(
+                    "Recording starts when a game opens.",
+                    "Kayıt, bir oyun açılınca başlar.",
+                )
+                .to_string();
+            }
+            ReplayState::Stopped => {
+                return tr(
+                    "Start recording to save clips.",
+                    "Klip kaydetmek için kaydı başlat.",
+                )
+                .to_string();
+            }
         }
         let target = self.telemetry.target_secs;
         let held = self.buffered_secs();
         if self.telemetry.memory_limited {
-            format!("The last {} are ready to save.", format_span(held))
+            ready_to_save(held)
         } else if held < target {
-            format!(
-                "Filling up, {} of {} held.",
-                format_duration_ms(u64::from(held) * 1000),
-                format_duration_ms(u64::from(target) * 1000)
+            let held = format_duration_ms(u64::from(held) * 1000);
+            let target = format_duration_ms(u64::from(target) * 1000);
+            tr!(
+                "Filling up, {held} of {target} held.",
+                "Doluyor, {target} sürenin {held} kadarı hazır.",
             )
         } else {
-            format!("The last {} are ready to save.", format_span(target))
+            ready_to_save(target)
         }
     }
 
@@ -379,11 +439,12 @@ impl UiAppState {
             .saturating_mul(STEP_MB)
             .min(highest);
 
+        let held = format_span(self.buffered_secs());
+        let target = format_span(tel.target_secs);
         Some(MemoryLimitNotice {
-            message: format!(
-                "The {limit} MB memory limit holds {} of {}.",
-                format_span(self.buffered_secs()),
-                format_span(tel.target_secs)
+            message: tr!(
+                "The {limit} MB memory limit holds {held} of {target}.",
+                "{limit} MB bellek sınırına {target} yerine {held} sığıyor.",
             ),
             suggested_mb: (limit < highest).then_some(suggested),
         })
@@ -397,15 +458,19 @@ impl UiAppState {
 
     /// Label of the save button, naming exactly how much will be saved.
     pub fn save_label(&self) -> String {
-        match self.buffered_secs() {
-            0 => "Save clip".to_string(),
-            held => format!("Save last {}", format_span(held)),
+        let held = self.buffered_secs();
+        if held == 0 {
+            return tr("Save clip", "Klibi kaydet").to_string();
         }
+        let span = format_span(held);
+        // The ending agrees with the word that the unit is short for.
+        let ending = if span.ends_with("dk") { "yı" } else { "yi" };
+        tr!("Save last {span}", "Son {span}'{ending} kaydet")
     }
 
     /// Length in seconds covered by the full width of the memory strip.
     pub fn strip_scale_secs(&self) -> u32 {
-        let longest = QUICK_DURATION_CHIPS.last().map_or(300, |&(secs, _)| secs);
+        let [.., longest] = QUICK_DURATIONS;
         longest.max(self.config.replay.duration_secs)
     }
 
@@ -422,19 +487,21 @@ impl UiAppState {
     pub fn strip_stops(&self) -> Vec<(u32, String)> {
         const MIN_GAP: f32 = 0.05;
         let current = self.config.replay.duration_secs;
-        let mut stops: Vec<(u32, String)> = QUICK_DURATION_CHIPS
-            .iter()
-            .filter(|&&(secs, _)| {
+        let mut stops: Vec<u32> = QUICK_DURATIONS
+            .into_iter()
+            .filter(|&secs| {
                 secs == current
                     || (self.strip_position(secs) - self.strip_position(current)).abs() >= MIN_GAP
             })
-            .map(|&(secs, label)| (secs, label.to_string()))
             .collect();
-        if stops.iter().all(|&(secs, _)| secs != current) {
-            stops.push((current, format_span(current)));
-            stops.sort_by_key(|&(secs, _)| secs);
+        if !stops.contains(&current) {
+            stops.push(current);
+            stops.sort_unstable();
         }
         stops
+            .into_iter()
+            .map(|secs| (secs, format_span(secs)))
+            .collect()
     }
 
     /// Telemetry shown under the memory strip as `(value, description)` pairs.
@@ -443,11 +510,9 @@ impl UiAppState {
         let mut facts = Vec::new();
         if let Some(codec) = tel.active_codec {
             let detail = if tel.width > 0 && tel.height > 0 && tel.fps > 0 {
-                format!(
-                    "{} at {} fps",
-                    format_resolution(tel.width, tel.height),
-                    tel.fps
-                )
+                let resolution = format_resolution(tel.width, tel.height);
+                let fps = tel.fps;
+                tr!("{resolution} at {fps} fps", "{resolution}, {fps} fps")
             } else {
                 "video".to_string()
             };
@@ -455,16 +520,23 @@ impl UiAppState {
         }
         if let Some(gpu) = tel.active_gpu_name.as_deref() {
             let detail = tel.active_backend.map_or_else(String::new, |backend| {
-                format!("with {}", short_backend_label(backend))
+                let backend = short_backend_label(backend);
+                tr!("with {backend}", "{backend} ile")
             });
             facts.push((gpu.to_string(), detail));
         }
         facts.push((
             format!("{} MB", rounded_non_negative_u64(tel.buffer_ram_mb)),
-            "of memory".to_string(),
+            tr("of memory", "bellek").to_string(),
         ));
-        facts.push((tel.dropped_frames.to_string(), "dropped frames".to_string()));
-        facts.push((self.audio_mode_label().to_string(), "audio".to_string()));
+        facts.push((
+            tel.dropped_frames.to_string(),
+            tr("dropped frames", "atlanan kare").to_string(),
+        ));
+        facts.push((
+            self.audio_mode_label().to_string(),
+            tr("audio", "ses").to_string(),
+        ));
         facts.push((self.active_monitor_label(), String::new()));
         facts
     }
@@ -479,19 +551,32 @@ impl UiAppState {
     #[inline]
     pub fn audio_mode_label(&self) -> &'static str {
         match self.telemetry.audio_mode {
-            AudioMode::SingleMix => "Single track",
-            AudioMode::MultiTrack => "Six-track",
+            AudioMode::SingleMix => tr("Single track", "Tek parça"),
+            AudioMode::MultiTrack => tr("Six-track", "Altı parça"),
         }
     }
 
     /// Returns a concise display label for the currently configured capture monitor.
     pub fn active_monitor_label(&self) -> String {
         match &self.config.video.capture_target {
-            CaptureTarget::PrimaryMonitor => "Monitor 1".to_string(),
-            CaptureTarget::MonitorId(id) if id.trim().is_empty() => "Monitor 1".to_string(),
-            CaptureTarget::MonitorId(id) => id.clone(),
+            CaptureTarget::MonitorId(id) if !id.trim().is_empty() => id.clone(),
+            _ => tr("Monitor 1", "Monitör 1").to_string(),
         }
     }
+}
+
+impl Default for UiAppState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn ready_to_save(secs: u32) -> String {
+    let span = format_span(secs);
+    tr!(
+        "The last {span} are ready to save.",
+        "Son {span} kaydedilmeye hazır.",
+    )
 }
 
 /// Converts a non-negative floating-point reading to a rounded integer, guarding against `NaN`/`Inf`.
@@ -507,9 +592,9 @@ fn rounded_non_negative_u64(value: f32) -> u64 {
 /// Formats a replay length for labels: `45 s`, `60 s`, `2 min`, or `2 min 30 s`.
 pub fn format_span(secs: u32) -> String {
     match (secs / 60, secs % 60) {
-        (0 | 1, _) if secs <= 90 => format!("{secs} s"),
-        (mins, 0) => format!("{mins} min"),
-        (mins, rest) => format!("{mins} min {rest} s"),
+        (0 | 1, _) if secs <= 90 => tr!("{secs} s", "{secs} sn"),
+        (mins, 0) => tr!("{mins} min", "{mins} dk"),
+        (mins, rest) => tr!("{mins} min {rest} s", "{mins} dk {rest} sn"),
     }
 }
 
@@ -520,6 +605,14 @@ pub struct MemoryLimitNotice {
     pub message: String,
     /// Limit in MB expected to fit the configured length, unless it is already at its maximum.
     pub suggested_mb: Option<u32>,
+}
+
+/// The name of an audio track as shown. The names that Retrace gives are in the file in English.
+pub fn track_label(name: &str) -> String {
+    match name.strip_prefix("Track ").map(str::parse::<usize>) {
+        Some(Ok(number)) => tr!("Track {number}", "Parça {number}"),
+        _ => name.to_string(),
+    }
 }
 
 /// Formats a millisecond duration as `MM:SS` or `HH:MM:SS` when at least one hour long.
@@ -551,17 +644,17 @@ pub fn format_bytes(bytes: u64) -> String {
         if (mb - mb.round()).abs() < 0.05 {
             format!("{:.0} MB", mb.round())
         } else {
-            format!("{mb:.1} MB")
+            format!("{} MB", decimal(mb, 1))
         }
     } else {
-        format!("{:.1} GB", b / GB)
+        format!("{} GB", decimal(b / GB, 1))
     }
 }
 
 /// Formats video pixel dimensions into standard shorthand (`720p`, `1080p`, `1440p`, `2160p`) or `W×H`.
 pub fn format_resolution(width: u32, height: u32) -> String {
     match (width, height) {
-        (0, _) | (_, 0) => "Unknown".to_string(),
+        (0, _) | (_, 0) => tr("Unknown", "Bilinmiyor").to_string(),
         (1280, 720) => "720p".to_string(),
         (1920, 1080) => "1080p".to_string(),
         (2560, 1440) => "1440p".to_string(),
@@ -587,7 +680,11 @@ pub fn format_clip_subtitle(clip: &ClipRecord) -> String {
         "{}, {}{}",
         format_duration_ms(clip.duration_ms),
         format_bytes(clip.size_bytes),
-        if clip.kept { ", kept" } else { "" }
+        if clip.kept {
+            tr(", kept", ", korunuyor")
+        } else {
+            ""
+        }
     )
 }
 

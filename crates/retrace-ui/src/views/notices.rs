@@ -5,12 +5,16 @@ use std::cell::RefCell;
 use std::time::Instant;
 
 use gpui_kit::{
-    AnyElement, App, InteractiveElement, IntoElement, ParentElement, RenderOnce, Styled, Window,
-    div, px,
+    AnyElement, App, Context, InteractiveElement, IntoElement, ParentElement, RenderOnce, Styled,
+    Window, div, px,
 };
+use retrace_core::tr;
 use retrace_ui::theme;
+use retrace_ui::trouble::Problem;
 
+use crate::app::RetraceApp;
 use crate::views::motion::{self, notice_arrival, notice_departure};
+use crate::views::widgets::{key, text_key};
 
 /// What a [`notice`] reports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,6 +55,48 @@ pub fn notice(id: &'static str, kind: NoticeKind, text: impl Into<String>) -> No
         text: text.into(),
         actions: Vec::new(),
     }
+}
+
+/// Takes a notice away.
+pub fn dismiss_key(
+    id: &'static str,
+    dismiss: fn(&mut RetraceApp),
+    cx: &mut Context<RetraceApp>,
+) -> impl IntoElement + use<> {
+    text_key(id, tr("Dismiss", "Kapat")).on_click(cx.listener(move |this, _, _, cx| {
+        dismiss(this);
+        cx.notify();
+    }))
+}
+
+/// Says what went wrong and offers the step that helps.
+pub fn problem_notice(
+    id: &'static str,
+    problem: &Problem,
+    dismiss: fn(&mut RetraceApp),
+    cx: &mut Context<RetraceApp>,
+) -> Notice {
+    let remedy = problem.remedy.clone().map(|remedy| {
+        key((id, 0usize), remedy.label())
+            .on_click(cx.listener(move |this, _, _, cx| this.apply_remedy(remedy.clone(), cx)))
+    });
+    notice(id, NoticeKind::Error, &problem.text)
+        .children(remedy)
+        .child(dismiss_key("dismiss-problem", dismiss, cx))
+}
+
+/// What went wrong with the recording and with the settings.
+pub fn problem_notices(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> Vec<Notice> {
+    let mut notices = Vec::new();
+    if let Some(problem) = &app.state.problem {
+        let dismiss = |app: &mut RetraceApp| app.state.problem = None;
+        notices.push(problem_notice("engine-problem", problem, dismiss, cx));
+    }
+    if let Some(problem) = &app.settings.problem {
+        let dismiss = |app: &mut RetraceApp| app.settings.problem = None;
+        notices.push(problem_notice("settings-problem", problem, dismiss, cx));
+    }
+    notices
 }
 
 impl ParentElement for Notice {

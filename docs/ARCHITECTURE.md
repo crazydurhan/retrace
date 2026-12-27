@@ -39,11 +39,21 @@ If the encoder keeps rejecting frames for a second, or produces nothing for five
 
 Both processes write daily log files to `%AppData%\Retrace\logs`.
 
+## Settings and language
+
+The interface writes the settings file as soon as something changes, then tells the engine to load it. A value that is not valid is left out and explained, and the other changes are still saved.
+
+Every text for the user is written next to its Turkish translation, with `tr("Undo", "Geri al")` or the `tr!` macro for text with values. The language comes from Windows unless the user chooses one. Logs are always in English, so that they can be read in a report.
+
+## Trimming
+
+The interface trims in the background and writes to a temporary file, which gets its name when it is complete. Cancelling deletes it. Closing the window during a trim keeps it open until the clip is complete, unless the user discards the clip.
+
 ## Workspace
 
 | Crate | Responsibility |
 | :--- | :--- |
-| `retrace-core` | Shared types, clocks, traits, and errors |
+| `retrace-core` | Shared types, clocks, traits, errors, and translation |
 | `retrace-config` | Settings schema, validation, and storage |
 | `retrace-buffer` | RAM ring buffer and snapshots |
 | `retrace-ipc` | Communication between the engine and interface |

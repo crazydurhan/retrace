@@ -25,7 +25,7 @@ pub mod trimmer;
 pub use decoder::{ClipDecoder, ClipProbeInfo, DecodedVideoFrame, ProbedAudioTrack};
 pub use muxer::{ClipMuxer, SavedClipMeta};
 pub use thumbnail::Thumbnailer;
-pub use trimmer::{AudioExportMode, LosslessTrimmer, TrimResult};
+pub use trimmer::{AudioExportMode, LosslessTrimmer, TrimProgress, TrimResult};
 
 /// Temporary filename suffix used during atomic write-then-rename operations.
 ///
@@ -169,6 +169,7 @@ pub(crate) fn ffmpeg_disabled_error(operation: &str) -> RetraceError {
 #[cfg(feature = "ffmpeg")]
 pub(crate) mod ff {
     use std::ffi::{CStr, CString};
+    use std::io::{self, ErrorKind};
     use std::path::Path;
     use std::ptr;
     use std::sync::OnceLock;
@@ -205,7 +206,8 @@ pub(crate) mod ff {
         }
     }
 
-    /// Formats a negative FFmpeg `AVERROR` status code into a [`RetraceError::Media`].
+    /// Turns a negative FFmpeg `AVERROR` status code into an error. A full disk, a missing file,
+    /// and a denied access keep their kind, because people can do something about them.
     pub(crate) fn av_err(code: i32, context: &str) -> RetraceError {
         let mut buf = [0u8; 256];
         let msg = unsafe {
@@ -214,7 +216,15 @@ pub(crate) mod ff {
                 .to_string_lossy()
                 .into_owned()
         };
-        RetraceError::Media(format!("{context}: {msg} (AVERROR={code})"))
+        let text = format!("{context}: {msg} (AVERROR={code})");
+        // FFmpeg passes on the numbers of the C library, which are the same on every system.
+        let kind = match -code {
+            2 => ErrorKind::NotFound,
+            13 => ErrorKind::PermissionDenied,
+            28 => ErrorKind::StorageFull,
+            _ => return RetraceError::Media(text),
+        };
+        RetraceError::Io(io::Error::new(kind, text))
     }
 
     /// Rescales a timestamp from `tb` into microseconds.

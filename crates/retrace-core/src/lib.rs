@@ -3,12 +3,14 @@
 
 pub mod clock;
 pub mod error;
+pub mod i18n;
 pub mod logging;
 pub mod packet;
 pub mod traits;
 
 pub use clock::ClockUs;
 pub use error::{RetraceError, RetraceResult};
+pub use i18n::{Language, decimal, file_size, language, percent, set_language, tr};
 pub use logging::{LOG_DIR_NAME, init_logging};
 pub use packet::{
     AudioCodec, AudioDeviceInfo, AudioTrackMetadata, CaptureTarget, CodecExtradata,

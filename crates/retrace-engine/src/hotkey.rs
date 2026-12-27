@@ -258,7 +258,7 @@ mod win_impl {
     use std::time::{Duration, Instant};
 
     use retrace_config::HotkeyConfig;
-    use retrace_core::RetraceError;
+    use retrace_core::{RetraceError, tr};
     use tokio::sync::mpsc;
     use windows::Win32::Foundation::{
         ERROR_HOTKEY_ALREADY_REGISTERED, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM,
@@ -853,10 +853,20 @@ mod win_impl {
                 if is_conflict {
                     (
                         false,
-                        Some("This hotkey is already used by another application.".to_string()),
+                        Some(
+                            tr(
+                                "Another program already uses this shortcut.",
+                                "Bu kısayolu zaten başka bir program kullanıyor.",
+                            )
+                            .to_string(),
+                        ),
                     )
                 } else {
-                    (false, Some(format!("Could not check the hotkey: {err}")))
+                    let reason = tr!(
+                        "The shortcut cannot be checked: {err}",
+                        "Kısayol denetlenemiyor: {err}",
+                    );
+                    (false, Some(reason))
                 }
             }
         }

@@ -16,6 +16,7 @@ use gpui_kit::{
     ScrollHandle, SharedString, SpringAnimation, StatefulInteractiveElement, Styled, Window, div,
     point, px,
 };
+use retrace_core::tr;
 use retrace_gallery::ClipRecord;
 use retrace_ui::layout;
 use retrace_ui::library::{
@@ -56,7 +57,10 @@ impl SelectItem for AppChoice {
     type Value = Option<String>;
 
     fn title(&self) -> SharedString {
-        self.app.clone().unwrap_or("All apps".to_string()).into()
+        match &self.app {
+            Some(app) => app.clone().into(),
+            None => tr("All apps", "Tüm uygulamalar").into(),
+        }
     }
 
     fn render(&self, _: &mut Window, _: &mut App) -> impl IntoElement {
@@ -190,6 +194,15 @@ impl Browser {
         })
     }
 
+    /// Names the orders in the current language.
+    pub fn follow_language(&self, window: &mut Window, cx: &mut Context<RetraceApp>) {
+        let sort = self.view.sort;
+        self.sort_select.update(cx, |select, cx| {
+            select.set_items(ClipSort::ALL.map(SortChoice).to_vec(), window, cx);
+            select.set_selected_value(&sort, window, cx);
+        });
+    }
+
     pub fn clips(&self) -> &Library {
         &self.clips
     }
@@ -313,7 +326,7 @@ pub fn render_list(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoE
                         .pl(px(6.0))
                         .child(clip_count(app).truncate())
                         .children(app.library.back_to_grid.then(|| {
-                            text_key("clips-back-btn", "Back")
+                            text_key("clips-back-btn", tr("Back", "Geri"))
                                 .tooltip("Esc")
                                 .on_click(cx.listener(|this, _, _, cx| this.back_to_grid(cx)))
                         })),
@@ -387,11 +400,11 @@ fn clip_count(app: &RetraceApp) -> Div {
     let shown = app.library.clips.clips().len();
     let all: u64 = app.clips_apps.iter().map(|(_, clips)| clips).sum();
     group_title(if app.clips_filter.is_active() {
-        format!("{shown} of {all} clips")
+        tr!("{shown} of {all} clips", "{all} klipten {shown}")
     } else if shown == 1 {
-        "1 clip".to_string()
+        tr("1 clip", "1 klip").to_string()
     } else {
-        format!("{shown} clips")
+        tr!("{shown} clips", "{shown} klip")
     })
 }
 
@@ -399,16 +412,18 @@ fn clip_count(app: &RetraceApp) -> Div {
 fn app_filter(app: &RetraceApp) -> Option<impl IntoElement + use<>> {
     (app.clips_apps.len() > 1).then(|| {
         Select::new(&app.clips_app_select)
-            .accessibility_label("App")
-            .search_placeholder("Search apps")
+            .accessibility_label(tr("App", "Uygulama"))
+            .search_placeholder(tr("Search apps", "Uygulama ara"))
             .menu_width(px(320.0))
-            .empty(|_, _| note("No app with this name.").p(px(theme::space_md())))
+            .empty(|_, _| {
+                note(tr("No app with this name.", "Bu adda uygulama yok.")).p(px(theme::space_md()))
+            })
     })
 }
 
 fn sort_filter(app: &RetraceApp) -> impl IntoElement + use<> {
     Select::new(&app.library.sort_select)
-        .accessibility_label("Order")
+        .accessibility_label(tr("Order", "Sıralama"))
         .menu_width(px(150.0))
 }
 
@@ -424,11 +439,14 @@ fn render_shelf(
     let pane = browser.pane();
     if browser.clips.clips().is_empty() {
         let text = if app.clips_loading {
-            "Loading clips"
+            tr("Loading clips", "Klipler yükleniyor")
         } else if app.clips_filter.is_active() {
-            "No clips match your search."
+            tr("No clips match your search.", "Aramana uyan klip yok.")
         } else {
-            "No clips yet. Saved clips appear here."
+            tr(
+                "No clips yet. Saved clips appear here.",
+                "Henüz klip yok. Kaydettiğin klipler burada görünür.",
+            )
         };
         let left = if browser.grid {
             left + CARD_INSET_PX
@@ -559,7 +577,11 @@ fn render_heading(
     };
     let select = text_key(
         (if pinned { "pinned-day" } else { "day" }, day),
-        if all_marked { "Deselect" } else { "Select" },
+        if all_marked {
+            tr("Deselect", "Seçimi kaldır")
+        } else {
+            tr("Select", "Seç")
+        },
     )
     .h(px(28.0))
     .on_click(cx.listener(move |this, _, _, cx| this.toggle_day_marks(day, cx)));
@@ -805,30 +827,34 @@ fn render_marks_bar(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl Into
         .flex()
         .items_center()
         .gap(px(theme::space_sm()))
-        .child(group_title(format!("{count} selected")))
+        .child(group_title(tr!("{count} selected", "{count} seçili")))
         .child(note(format_bytes(size)));
-    let clear = text_key("clear-marks-btn", "Clear")
+    let clear = text_key("clear-marks-btn", tr("Clear", "Bırak"))
         .tooltip("Esc")
         .on_click(cx.listener(|this, _, _, cx| this.clear_marks(cx)));
-    let all = text_key("mark-all-btn", "Select all")
+    let all = text_key("mark-all-btn", tr("Select all", "Hepsini seç"))
         .tooltip("Ctrl+A")
         .on_click(cx.listener(|this, _, _, cx| this.mark_all(cx)));
     let copy = key(
         "copy-marked-btn",
-        if browser.grid { "Copy files" } else { "Copy" },
+        if browser.grid {
+            tr("Copy files", "Dosyaları kopyala")
+        } else {
+            tr("Copy", "Kopyala")
+        },
     )
     .tooltip("Ctrl+C")
     .on_click(cx.listener(|this, _, _, cx| this.copy_clips(this.chosen_clips(), cx)));
     let keep = keep.map(|(_, keep)| {
         let label = match (keep, browser.grid) {
-            (false, _) => "Stop keeping",
-            (true, true) => "Always keep",
-            (true, false) => "Keep",
+            (false, _) => tr("Stop keeping", "Saklama"),
+            (true, true) => tr("Always keep", "Hep sakla"),
+            (true, false) => tr("Keep", "Sakla"),
         };
         key("keep-marked-btn", label)
             .on_click(cx.listener(|this, _, _, cx| this.toggle_keep(this.chosen_clips(), cx)))
     });
-    let delete = key("delete-marked-btn", "Delete")
+    let delete = key("delete-marked-btn", tr("Delete", "Sil"))
         .tooltip("Del")
         .on_click(cx.listener(|this, _, _, cx| this.delete_clips(this.chosen_clips(), cx)));
 

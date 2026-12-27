@@ -1,6 +1,6 @@
 //! System tray icon status model, RGBA badge generator, and Windows `tray-icon` controller.
 
-use retrace_core::ReplayState;
+use retrace_core::{ReplayState, decimal, tr};
 use retrace_ipc::EngineTelemetry;
 
 use crate::brand;
@@ -63,13 +63,25 @@ pub enum TrayAction {
 /// Formats a concise tooltip reflecting current engine state.
 pub fn format_tray_tooltip(telemetry: &EngineTelemetry) -> String {
     match TrayStatus::from_telemetry(telemetry) {
-        TrayStatus::Buffering => format!(
-            "Retrace is recording, {:.0} s in {:.1} MB",
-            telemetry.buffered_secs, telemetry.buffer_ram_mb
-        ),
-        TrayStatus::Recovering => "Retrace is recovering capture".to_string(),
-        TrayStatus::HotkeyConflict => "Retrace is recording, but its hotkey is taken".to_string(),
-        TrayStatus::Stopped => "Retrace is not recording".to_string(),
+        TrayStatus::Buffering => {
+            let secs = telemetry.buffered_secs.round();
+            let mb = decimal(f64::from(telemetry.buffer_ram_mb), 1);
+            tr!(
+                "Retrace is recording, {secs} s in {mb} MB",
+                "Retrace kaydediyor, {mb} MB'ta {secs} sn",
+            )
+        }
+        TrayStatus::Recovering => tr(
+            "Retrace is getting the recording back",
+            "Retrace kaydı geri getiriyor",
+        )
+        .to_string(),
+        TrayStatus::HotkeyConflict => tr(
+            "Retrace is recording, but another program uses its shortcut",
+            "Retrace kaydediyor ama kısayolunu başka bir program kullanıyor",
+        )
+        .to_string(),
+        TrayStatus::Stopped => tr("Retrace is not recording", "Retrace kaydetmiyor").to_string(),
     }
 }
 
@@ -107,7 +119,7 @@ mod win_impl {
     use std::sync::{Arc, Mutex, mpsc as std_mpsc};
     use std::thread::{self, JoinHandle};
 
-    use retrace_core::RetraceError;
+    use retrace_core::{RetraceError, tr};
     use tokio::sync::mpsc;
     use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
     use tray_icon::{Icon, MouseButton, TrayIconBuilder, TrayIconEvent};
@@ -317,6 +329,21 @@ mod win_impl {
         }
     }
 
+    /// Texts of the menu from top to bottom.
+    fn menu_texts(save_hotkey: &str, recording: bool) -> [String; 5] {
+        [
+            tr("Open Retrace", "Retrace'i aç").to_string(),
+            tr!("Save clip ({save_hotkey})", "Klip kaydet ({save_hotkey})"),
+            if recording {
+                tr("Stop recording", "Kaydı durdur").to_string()
+            } else {
+                tr("Start recording", "Kaydı başlat").to_string()
+            },
+            tr("Open clips folder", "Klip klasörünü aç").to_string(),
+            tr("Exit", "Çıkış").to_string(),
+        ]
+    }
+
     fn run_tray_thread(
         initial_status: TrayStatus,
         initial_hotkey: String,
@@ -327,16 +354,9 @@ mod win_impl {
         let _com = ComStaGuard::enter();
         let thread_id = unsafe { GetCurrentThreadId() };
 
-        let item_open_ui = MenuItem::new("Open Retrace", true, None);
-        let item_save = MenuItem::new(format!("Save clip ({initial_hotkey})"), true, None);
-        let toggle_label = if initial_status == TrayStatus::Stopped {
-            "Start recording"
-        } else {
-            "Stop recording"
-        };
-        let item_toggle = MenuItem::new(toggle_label, true, None);
-        let item_folder = MenuItem::new("Open clips folder", true, None);
-        let item_exit = MenuItem::new("Exit", true, None);
+        let texts = menu_texts(&initial_hotkey, initial_status != TrayStatus::Stopped);
+        let [item_open_ui, item_save, item_toggle, item_folder, item_exit] =
+            texts.map(|text| MenuItem::new(text, true, None));
 
         let menu = Menu::new();
         let sep1 = PredefinedMenuItem::separator();
@@ -411,12 +431,20 @@ mod win_impl {
                         current_status = upd.status;
                     }
                     let _ = tray.set_tooltip(Some(upd.tooltip));
-                    item_save.set_text(format!("Save clip ({})", upd.save_hotkey));
-                    item_toggle.set_text(if upd.is_buffering {
-                        "Stop recording"
-                    } else {
-                        "Start recording"
-                    });
+                    let items = [
+                        &item_open_ui,
+                        &item_save,
+                        &item_toggle,
+                        &item_folder,
+                        &item_exit,
+                    ];
+                    let texts = menu_texts(&upd.save_hotkey, upd.is_buffering);
+                    for (item, text) in items.into_iter().zip(texts) {
+                        // The menu flickers when an open menu is set again.
+                        if item.text() != text {
+                            item.set_text(text);
+                        }
+                    }
                 }
                 continue;
             }

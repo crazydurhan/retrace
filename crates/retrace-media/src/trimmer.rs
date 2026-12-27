@@ -2,6 +2,7 @@
 //! share-ready stereo AAC-LC audio downmix.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use retrace_core::{ClockUs, RetraceError};
 use serde::{Deserialize, Serialize};
@@ -45,6 +46,38 @@ pub struct TrimResult {
     pub video_packet_count: usize,
 }
 
+/// Shows from another thread how far a trim is, and can stop it.
+#[derive(Debug, Default)]
+pub struct TrimProgress {
+    /// Finished part in thousandths.
+    done: AtomicU32,
+    cancelled: AtomicBool,
+}
+
+impl TrimProgress {
+    /// Finished part, from `0.0` to `1.0`.
+    pub fn fraction(&self) -> f32 {
+        self.done.load(Ordering::Relaxed) as f32 / 1_000.0
+    }
+
+    /// Makes the trim end with [`RetraceError::Cancelled`], unless it is about to finish anyway.
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether [`Self::cancel`] was called.
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed)
+    }
+
+    #[cfg(feature = "ffmpeg")]
+    fn reach(&self, position_us: i64, start_us: i64, end_us: i64) {
+        let part = (position_us - start_us) as f64 / (end_us - start_us).max(1) as f64;
+        let done = (part.clamp(0.0, 1.0) * 1_000.0) as u32;
+        self.done.fetch_max(done, Ordering::Relaxed);
+    }
+}
+
 /// Stateless lossless GOP-snapped clip trimmer.
 pub struct LosslessTrimmer;
 
@@ -65,7 +98,8 @@ impl LosslessTrimmer {
         end_us: ClockUs,
         audio_mode: AudioExportMode,
     ) -> Result<TrimResult, RetraceError> {
-        Self::trim(src, dest, start_us, end_us, audio_mode, false)
+        let progress = TrimProgress::default();
+        Self::trim(src, dest, start_us, end_us, audio_mode, false, &progress)
     }
 
     /// Like [`Self::trim_clip`], but starts at the frame shown at `start_us` instead of the
@@ -78,17 +112,21 @@ impl LosslessTrimmer {
         end_us: ClockUs,
         audio_mode: AudioExportMode,
     ) -> Result<TrimResult, RetraceError> {
-        Self::trim(src, dest, start_us, end_us, audio_mode, true)
+        let progress = TrimProgress::default();
+        Self::trim(src, dest, start_us, end_us, audio_mode, true, &progress)
     }
 
+    /// [`Self::trim_clip_exact`] if `exact`, [`Self::trim_clip`] otherwise, for a caller that
+    /// watches or stops it through `progress`. A stopped trim leaves no file.
     #[cfg_attr(not(feature = "ffmpeg"), allow(unused_variables))]
-    fn trim(
+    pub fn trim(
         src: &Path,
         dest: &Path,
         start_us: ClockUs,
         end_us: ClockUs,
         audio_mode: AudioExportMode,
         exact: bool,
+        progress: &TrimProgress,
     ) -> Result<TrimResult, RetraceError> {
         validate_trim_preconditions(src, dest, start_us, end_us, &audio_mode)?;
 
@@ -99,7 +137,7 @@ impl LosslessTrimmer {
 
         #[cfg(feature = "ffmpeg")]
         {
-            trim_clip_ffmpeg(src, dest, start_us, end_us, audio_mode, exact)
+            trim_clip_ffmpeg(src, dest, start_us, end_us, audio_mode, exact, progress)
         }
     }
 }
@@ -230,6 +268,7 @@ fn trim_clip_ffmpeg(
     end_us: ClockUs,
     audio_mode: AudioExportMode,
     exact: bool,
+    progress: &TrimProgress,
 ) -> Result<TrimResult, RetraceError> {
     use std::collections::{HashMap, HashSet};
 
@@ -247,10 +286,10 @@ fn trim_clip_ffmpeg(
     init_ffmpeg()?;
 
     let mut ictx = ffmpeg_next::format::input(src).map_err(|e| {
-        RetraceError::Media(format!(
-            "failed to open source clip '{}': {e}",
-            src.display()
-        ))
+        av_err(
+            e.into(),
+            &format!("failed to open source clip '{}'", src.display()),
+        )
     })?;
 
     // Locate video stream and enumerate all audio streams in container order.
@@ -348,10 +387,10 @@ fn trim_clip_ffmpeg(
 
     let (actual_start_us, actual_end_us, video_packet_count, audio_track_count) = {
         let mut octx = ffmpeg_next::format::output_as(guard.tmp_path(), fmt_name).map_err(|e| {
-            RetraceError::Media(format!(
-                "failed to open trimmer output ({fmt_name}) at '{}': {e}",
-                guard.tmp_path().display()
-            ))
+            av_err(
+                e.into(),
+                &format!("failed to open '{}'", guard.tmp_path().display()),
+            )
         })?;
 
         // 1. Add the video stream, copied unless the cut has to be exact.
@@ -465,6 +504,9 @@ fn trim_clip_ffmpeg(
         let mut read_pkt = AvPacketGuard::alloc()?;
 
         loop {
+            if progress.is_cancelled() {
+                return Err(RetraceError::Cancelled);
+            }
             read_pkt.unref();
             let rc = unsafe { ffi::av_read_frame(ictx.as_mut_ptr(), read_pkt.as_mut_ptr()) };
             if rc == ffi::AVERROR_EOF {
@@ -546,6 +588,8 @@ fn trim_clip_ffmpeg(
                 }
 
                 let anchor_pts = anchor_video_pts_us.expect("anchor set above");
+                // An exact cut decodes from the keyframe on, which also takes time.
+                progress.reach(dts_us, anchor_pts, end_us.0);
 
                 // Skip open-GOP leading B-frames whose presentation timestamp precedes the anchor.
                 if pts_us < anchor_pts {
@@ -677,7 +721,11 @@ fn trim_clip_ffmpeg(
     };
 
     drop(ictx);
+    if progress.is_cancelled() {
+        return Err(RetraceError::Cancelled);
+    }
     guard.commit()?;
+    progress.reach(end_us.0, start_us.0, end_us.0);
 
     let size_bytes = std::fs::metadata(dest)?.len();
     let duration_ms = (actual_end_us.saturating_sub(actual_start_us).max(0) as u64) / 1_000;

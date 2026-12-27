@@ -14,10 +14,11 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::RenderImage;
 use image::{Frame, RgbaImage};
-use retrace_core::{ClockUs, RetraceError};
+use retrace_core::{ClockUs, RetraceError, decimal, tr};
 use retrace_gallery::{ClipRecord, GalleryFilter, GalleryStore};
 use retrace_media::{
-    AudioExportMode, ClipDecoder, DecodedVideoFrame, LosslessTrimmer, ProbedAudioTrack, TrimResult,
+    AudioExportMode, ClipDecoder, DecodedVideoFrame, LosslessTrimmer, ProbedAudioTrack,
+    TrimProgress,
 };
 use smallvec::smallvec;
 
@@ -208,12 +209,13 @@ impl TrimRangeState {
         self.downmix_to_stereo = downmix;
     }
 
-    /// Builds the [`AudioExportMode`] passed to [`LosslessTrimmer::trim_clip`].
+    /// Builds the [`AudioExportMode`] passed to [`LosslessTrimmer::trim_clip`]. A single track is
+    /// copied as it is, because encoding it again takes most of the time of a trim.
     pub fn export_audio_mode(&self) -> AudioExportMode {
         let track_indices = self.enabled_track_indices();
         if track_indices.is_empty() {
             AudioExportMode::MuteAll
-        } else if self.downmix_to_stereo {
+        } else if self.downmix_to_stereo && track_indices.len() > 1 {
             AudioExportMode::DownmixStereoAac {
                 track_indices,
                 bitrate_kbps: DEFAULT_DOWNMIX_BITRATE_KBPS,
@@ -267,7 +269,8 @@ impl TrimRangeState {
 
     /// Formats the selected duration in concise decimal seconds (e.g. `"36.5 s"`).
     pub fn format_selected_duration(&self) -> String {
-        format!("{:.1} s", self.selected_duration_ms() as f64 / 1000.0)
+        let secs = decimal(self.selected_duration_ms() as f64 / 1000.0, 1);
+        tr!("{secs} s", "{secs} sn")
     }
 }
 
@@ -784,15 +787,6 @@ impl Drop for ClipPlayerController {
     }
 }
 
-fn friendly_decode_error(err: &RetraceError) -> String {
-    let raw = err.to_string();
-    if raw.contains("ffmpeg feature disabled") {
-        "The FFmpeg feature is disabled, so video playback is unavailable.".to_string()
-    } else {
-        raw
-    }
-}
-
 fn pts_us_to_ms(pts_us: ClockUs) -> u64 {
     if pts_us.0 <= 0 {
         0
@@ -1088,7 +1082,7 @@ fn player_worker_loop(rx: mpsc::Receiver<PlayerCommand>, shared: Arc<SharedPlaye
                         }
                         Err(err) => {
                             shared.update_snapshot(|s| {
-                                s.status = PlayerStatus::Error(friendly_decode_error(&err));
+                                s.status = PlayerStatus::Error(err.explain());
                                 s.loaded_path = Some(path);
                             });
                         }
@@ -1227,7 +1221,7 @@ fn player_worker_loop(rx: mpsc::Receiver<PlayerCommand>, shared: Arc<SharedPlaye
                 }
                 Err(err) => {
                     sess.playing = false;
-                    shared.update_snapshot(|s| s.status = PlayerStatus::Error(err.to_string()));
+                    shared.update_snapshot(|s| s.status = PlayerStatus::Error(err.explain()));
                     continue;
                 }
             }
@@ -1636,29 +1630,50 @@ pub fn load_gallery_snapshot(
     Ok(GallerySnapshot { clips, apps })
 }
 
-/// Runs [`LosslessTrimmer::trim_clip`], or its exact variant, to a non-clobbering sibling path and registers the new
-/// output clip in `gallery.db`.
+/// A part of a clip that becomes a clip of its own.
+#[derive(Debug, Clone)]
+pub struct TrimRequest {
+    pub src: PathBuf,
+    pub app_name: String,
+    pub start_us: ClockUs,
+    pub end_us: ClockUs,
+    pub audio_mode: AudioExportMode,
+    /// Whether it starts at exactly `start_us`, which encodes the video again.
+    pub exact: bool,
+}
+
+/// Writes the trimmed clip next to its source under a new name and registers it in `gallery.db`.
 pub fn trim_and_register_clip(
     data_dir: &Path,
-    src: &Path,
-    app_name: &str,
-    start_us: ClockUs,
-    end_us: ClockUs,
-    audio_mode: AudioExportMode,
-    exact: bool,
-) -> Result<(TrimResult, ClipRecord), RetraceError> {
-    let dest = next_trimmed_path(src);
-    let trim = if exact {
-        LosslessTrimmer::trim_clip_exact
-    } else {
-        LosslessTrimmer::trim_clip
-    };
-    let result = trim(src, &dest, start_us, end_us, audio_mode)?;
-    let db_path = data_dir.join("gallery.db");
-    let thumb_dir = data_dir.join("thumbs");
-    let mut store = GalleryStore::open(&db_path, &thumb_dir)?;
-    let record = store.register_clip(&result.output_path, app_name)?;
-    Ok((result, record))
+    request: &TrimRequest,
+    progress: &TrimProgress,
+) -> Result<ClipRecord, RetraceError> {
+    let result = LosslessTrimmer::trim(
+        &request.src,
+        &next_trimmed_path(&request.src),
+        request.start_us,
+        request.end_us,
+        request.audio_mode.clone(),
+        request.exact,
+        progress,
+    )?;
+    let mut store = GalleryStore::open(&data_dir.join("gallery.db"), &data_dir.join("thumbs"))?;
+    store.register_clip(&result.output_path, &request.app_name)
+}
+
+/// Takes clips whose files are gone out of `gallery.db`.
+pub fn forget_missing_clips(data_dir: &Path, clip_ids: &[i64]) -> Result<(), RetraceError> {
+    let mut store = GalleryStore::open(&data_dir.join("gallery.db"), &data_dir.join("thumbs"))?;
+    for &id in clip_ids {
+        // The file may be back by now.
+        if store
+            .get_clip(id)?
+            .is_some_and(|clip| !clip.file_path.exists())
+        {
+            store.delete_clip_with(id, |_| Ok(()))?;
+        }
+    }
+    Ok(())
 }
 
 /// Moves clips to the Recycle Bin and takes them out of `gallery.db`. A clip whose file stays, for

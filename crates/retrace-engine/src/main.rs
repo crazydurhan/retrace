@@ -187,8 +187,9 @@ mod win_main {
     };
     use retrace_config::RetraceConfig;
     use retrace_core::{
-        AudioCapturePipeline, ClockUs, EncoderBackendKind, GpuVendor, MonitorInfo, Notifier,
-        ReplayState, RetraceError, SaveNotification, TracingNotifier, VideoFrame,
+        AudioCapturePipeline, ClockUs, EncoderBackendKind, GpuVendor, Language, MonitorInfo,
+        Notifier, ReplayState, RetraceError, SaveNotification, TracingNotifier, VideoFrame,
+        set_language, tr,
     };
     use retrace_encode_win::{
         EncoderFactory, EncoderInitParams, WindowsEncoderProvider, probe_gpu_encoders_with_adapters,
@@ -397,8 +398,11 @@ mod win_main {
                 && let Some(toast) = &self.toast
             {
                 toast.show_alert(
-                    "Hotkey unavailable",
-                    &format!("{hotkey} is used by another app"),
+                    tr("Shortcut taken", "Kısayol dolu"),
+                    &tr!(
+                        "Another program uses {hotkey}. Choose another one in Retrace.",
+                        "{hotkey} tuşunu başka bir program kullanıyor. Retrace'te başka bir kısayol seç.",
+                    ),
                     PillAccent::Warning,
                     notif_cfg.corner,
                     notif_cfg.duration_ms.max(3_500),
@@ -423,8 +427,11 @@ mod win_main {
                 && let Some(toast) = &self.toast
             {
                 toast.show_alert(
-                    "Encoder changed",
-                    &format!("{active} instead of {requested}"),
+                    tr("Encoder changed", "Kodlayıcı değişti"),
+                    &tr!(
+                        "{active} instead of {requested}",
+                        "{requested} yerine {active}",
+                    ),
                     PillAccent::Warning,
                     notif_cfg.corner,
                     notif_cfg.duration_ms.max(3_500),
@@ -673,7 +680,11 @@ mod win_main {
 
         fn check_hotkey_availability(&self, hotkey: &str) -> (bool, Option<String>) {
             let Ok(candidate) = retrace_engine::hotkey::parse_hotkey_chord(hotkey) else {
-                return (false, Some("Invalid hotkey combination.".to_string()));
+                let reason = tr(
+                    "This is not a valid shortcut.",
+                    "Bu geçerli bir kısayol değil.",
+                );
+                return (false, Some(reason.to_string()));
             };
             let current_cfg = self
                 .shared_config
@@ -870,9 +881,12 @@ mod win_main {
                         backoff_ms = step.backoff.as_millis() as u64,
                         "capture/encode pipeline interrupted; recovering automatically"
                     );
-                    handle.set_replay_state(ReplayState::Recovering, Some(err.to_string()));
+                    handle.set_replay_state(ReplayState::Recovering, Some(err.explain()));
                     if step.notify_user {
-                        handle.notify_error("Recording interrupted", &err.to_string());
+                        handle.notify_error(
+                            tr("Recording interrupted", "Kayıt kesildi"),
+                            &err.explain(),
+                        );
                     }
                     sleep_interruptible(step.backoff, &stop_flag);
                 }
@@ -979,14 +993,20 @@ mod win_main {
                 }
                 Err(err) => {
                     tracing::warn!(error = %err, "WASAPI audio start failed; continuing video-only");
-                    handle.notify_error("Audio capture failed", &err.to_string());
+                    handle.notify_error(
+                        tr("Recording without sound", "Ses olmadan kaydediliyor"),
+                        &err.explain(),
+                    );
                     handle.update_audio_tracks(Vec::new());
                     None
                 }
             },
             Err(err) => {
                 tracing::warn!(error = %err, "WASAPI audio init failed; continuing video-only");
-                handle.notify_error("Audio capture failed", &err.to_string());
+                handle.notify_error(
+                    tr("Recording without sound", "Ses olmadan kaydediliyor"),
+                    &err.explain(),
+                );
                 handle.update_audio_tracks(Vec::new());
                 None
             }
@@ -1044,8 +1064,10 @@ mod win_main {
                     }
                     if step.state != last_state {
                         last_state = step.state;
-                        let detail = step.last_error.as_ref().map(ToString::to_string);
-                        handle.set_replay_state(step.state, detail);
+                        if let Some(err) = &step.last_error {
+                            tracing::warn!(error = %err, "screen capture interrupted");
+                        }
+                        handle.set_replay_state(step.state, None);
                     }
                     if step.is_hdr_active != last_hdr {
                         last_hdr = step.is_hdr_active;
@@ -1095,8 +1117,10 @@ mod win_main {
                 }
                 if step.state != last_state {
                     last_state = step.state;
-                    let detail = step.last_error.as_ref().map(ToString::to_string);
-                    handle.set_replay_state(step.state, detail);
+                    if let Some(err) = &step.last_error {
+                        tracing::warn!(error = %err, "screen capture interrupted");
+                    }
+                    handle.set_replay_state(step.state, None);
                 }
                 if step.is_hdr_active != last_hdr {
                     last_hdr = step.is_hdr_active;
@@ -1364,7 +1388,10 @@ mod win_main {
             };
             if let Err(err) = result {
                 tracing::warn!(error = %err, "could not follow the game");
-                handle.notify_error("Could not start recording", &err.to_string());
+                handle.notify_error(
+                    tr("Could not start recording", "Kayıt başlatılamadı"),
+                    &err.explain(),
+                );
             }
         }
     }
@@ -1382,6 +1409,7 @@ mod win_main {
         let mut config = load_initial_config(&config_path);
         // The installer and Task Manager change this setting too, so show what Windows will do.
         config.general.start_with_windows = autostart::is_enabled();
+        set_language(Language::from_setting(&config.general.language));
         let open_window = !config.general.start_minimized;
         let auto_start = config.general.auto_start_buffer && !config.general.record_in_games;
         let save_hotkey = config.hotkeys.save_replay.clone();
@@ -1458,61 +1486,61 @@ mod win_main {
                             break;
                         }
                         tokio::select! {
-                            changed = hk_shutdown.changed() => {
-                                if changed.is_err() || *hk_shutdown.borrow() {
-                                    break;
-                                }
-                            }
-                            maybe_evt = hk_rx.recv() => {
-                                let Some(evt) = maybe_evt else {
-                                    break;
-                                };
-                                match evt {
-                                    HotkeyEvent::Triggered(
-                                        action @ (HotkeyAction::SaveReplay | HotkeyAction::SaveLast(_)),
-                                    ) => {
-                                        let secs = match action {
-                                            HotkeyAction::SaveLast(secs) => Some(secs),
-                                            _ => None,
-                                        };
-                                        let save_h = hk_handle.clone();
-                                        tokio::spawn(async move {
-                                            if let Err(err) = save_h.trigger_save_replay(secs).await {
-                                                tracing::warn!(error = %err, "hotkey SaveReplay failed");
-                                            }
-                                        });
-                                    }
-                                    HotkeyEvent::Triggered(HotkeyAction::ToggleBuffer) => {
-                                        if *hk_shutdown.borrow() {
-                                            break;
-                                        }
-                                        let toggle_h = hk_handle.clone();
-                                        let t = tokio::spawn(async move {
-                                            if let Err(err) = toggle_h.toggle_buffer_async().await {
-                                                tracing::warn!(error = %err, "hotkey ToggleBuffer failed");
-                                                toggle_h.notify_error(
-                                                    "Could Not Toggle Buffer",
-                                                    &err.to_string(),
-                                                );
-                                            }
-                                        });
-                                        let mut guard = hk_toggle_tasks
-                                            .lock()
-                                            .unwrap_or_else(|e| e.into_inner());
-                                        guard.retain(|h| !h.is_finished());
-                                        guard.push(t);
-                                    }
-                                    HotkeyEvent::Triggered(HotkeyAction::ToggleMicMute) => {
-                                        if let Err(err) = hk_hw.toggle_mic_mute() {
-                                            tracing::warn!(error = %err, "hotkey ToggleMicMute failed");
-                                        }
-                                    }
-                                    HotkeyEvent::Conflict { hotkey, reason, .. } => {
-                                        hk_handle.report_hotkey_conflict(hotkey, reason);
-                                    }
-                                }
-                            }
-                        }
+                                                    changed = hk_shutdown.changed() => {
+                                                        if changed.is_err() || *hk_shutdown.borrow() {
+                                                            break;
+                                                        }
+                                                    }
+                                                    maybe_evt = hk_rx.recv() => {
+                                                        let Some(evt) = maybe_evt else {
+                                                            break;
+                                                        };
+                                                        match evt {
+                                                            HotkeyEvent::Triggered(
+                                                                action @ (HotkeyAction::SaveReplay | HotkeyAction::SaveLast(_)),
+                                                            ) => {
+                                                                let secs = match action {
+                                                                    HotkeyAction::SaveLast(secs) => Some(secs),
+                                                                    _ => None,
+                                                                };
+                                                                let save_h = hk_handle.clone();
+                                                                tokio::spawn(async move {
+                                                                    if let Err(err) = save_h.trigger_save_replay(secs).await {
+                                                                        tracing::warn!(error = %err, "hotkey SaveReplay failed");
+                                                                    }
+                                                                });
+                                                            }
+                                                            HotkeyEvent::Triggered(HotkeyAction::ToggleBuffer) => {
+                                                                if *hk_shutdown.borrow() {
+                                                                    break;
+                                                                }
+                                                                let toggle_h = hk_handle.clone();
+                                                                let t = tokio::spawn(async move {
+                                                                    if let Err(err) = toggle_h.toggle_buffer_async().await {
+                                                                        tracing::warn!(error = %err, "hotkey ToggleBuffer failed");
+                                                                        toggle_h.notify_error(
+                                                                            tr("Could not start or stop recording", "Kayıt başlatılamadı ya da durdurulamadı"),
+                        &err.explain(),
+                                                                        );
+                                                                    }
+                                                                });
+                                                                let mut guard = hk_toggle_tasks
+                                                                    .lock()
+                                                                    .unwrap_or_else(|e| e.into_inner());
+                                                                guard.retain(|h| !h.is_finished());
+                                                                guard.push(t);
+                                                            }
+                                                            HotkeyEvent::Triggered(HotkeyAction::ToggleMicMute) => {
+                                                                if let Err(err) = hk_hw.toggle_mic_mute() {
+                                                                    tracing::warn!(error = %err, "hotkey ToggleMicMute failed");
+                                                                }
+                                                            }
+                                                            HotkeyEvent::Conflict { hotkey, reason, .. } => {
+                                                                hk_handle.report_hotkey_conflict(hotkey, reason);
+                                                            }
+                                                        }
+                                                    }
+                                                }
                     }
                 });
                 background_tasks.push(task);
@@ -1548,85 +1576,91 @@ mod win_main {
                             break;
                         }
                         tokio::select! {
-                            changed = action_shutdown.changed() => {
-                                if changed.is_err() || *action_shutdown.borrow() {
-                                    break;
-                                }
-                            }
-                            maybe_action = tray_rx.recv() => {
-                                let Some(action) = maybe_action else {
-                                    break;
-                                };
-                                match action {
-                                    TrayAction::OpenUi => {
-                                        let err_h = tray_handle.clone();
-                                        tokio::spawn(async move {
-                                            match tokio::task::spawn_blocking(spawn_retrace_ui).await {
-                                                Ok(Ok(())) => {}
-                                                Ok(Err(err)) => {
-                                                    tracing::warn!(error = %err, "failed to launch retrace-ui.exe");
-                                                    err_h.notify_error("Could not open Retrace", &err.to_string());
+                                                    changed = action_shutdown.changed() => {
+                                                        if changed.is_err() || *action_shutdown.borrow() {
+                                                            break;
+                                                        }
+                                                    }
+                                                    maybe_action = tray_rx.recv() => {
+                                                        let Some(action) = maybe_action else {
+                                                            break;
+                                                        };
+                                                        match action {
+                                                            TrayAction::OpenUi => {
+                                                                let err_h = tray_handle.clone();
+                                                                tokio::spawn(async move {
+                                                                    match tokio::task::spawn_blocking(spawn_retrace_ui).await {
+                                                                        Ok(Ok(())) => {}
+                                                                        Ok(Err(err)) => {
+                                                                            tracing::warn!(error = %err, "failed to launch retrace-ui.exe");
+                                                                            err_h.notify_error(
+                                                                                tr("Could not open Retrace", "Retrace açılamadı"),
+                                                                                &err.explain(),
+                                                                            );
+                                                                        }
+                                                                        Err(err) => {
+                                                                            tracing::warn!(error = %err, "spawn_retrace_ui task failed");
+                                                                        }
+                                                                    }
+                                                                });
+                                                            }
+                                                            TrayAction::SaveReplay => {
+                                                                let save_h = tray_handle.clone();
+                                                                tokio::spawn(async move {
+                                                                    if let Err(err) = save_h.trigger_save_replay(None).await {
+                                                                        tracing::warn!(error = %err, "tray SaveReplay failed");
+                                                                    }
+                                                                });
+                                                            }
+                                                            TrayAction::ToggleBuffer => {
+                                                                if *action_shutdown.borrow() {
+                                                                    break;
+                                                                }
+                                                                let toggle_h = tray_handle.clone();
+                                                                let t = tokio::spawn(async move {
+                                                                    if let Err(err) = toggle_h.toggle_buffer_async().await {
+                                                                        tracing::warn!(error = %err, "tray ToggleBuffer failed");
+                                                                        toggle_h.notify_error(
+                                                                            tr("Could not start or stop recording", "Kayıt başlatılamadı ya da durdurulamadı"),
+                        &err.explain(),
+                                                                        );
+                                                                    }
+                                                                });
+                                                                let mut guard = tray_toggle_tasks
+                                                                    .lock()
+                                                                    .unwrap_or_else(|e| e.into_inner());
+                                                                guard.retain(|h| !h.is_finished());
+                                                                guard.push(t);
+                                                            }
+                                                            TrayAction::OpenClipsFolder => {
+                                                                let dir = tray_handle.get_config().replay.output_dir;
+                                                                let hw = Arc::clone(&tray_hw);
+                                                                let err_h = tray_handle.clone();
+                                                                tokio::spawn(async move {
+                                                                    match tokio::task::spawn_blocking(move || hw.open_clips_folder(&dir)).await {
+                                                                        Ok(Ok(())) => {}
+                                                                        Ok(Err(err)) => {
+                                                                            tracing::warn!(error = %err, "tray OpenClipsFolder failed");
+                                                                            err_h.notify_error(
+                                                                                tr("Could not open the folder", "Klasör açılamadı"),
+                                                                                &err.explain(),
+                                                                            );
+                                                                        }
+                                                                        Err(err) => {
+                                                                            tracing::warn!(error = %err, "open_clips_folder task failed");
+                                                                        }
+                                                                    }
+                                                                });
+                                                            }
+                                                            TrayAction::Exit => {
+                                                                tray_handle.request_shutdown();
+                                                                tray_hw.begin_shutdown();
+                                                                let _ = tray_handle.stop_buffer_async().await;
+                                                                break;
+                                                            }
+                                                        }
+                                                    }
                                                 }
-                                                Err(err) => {
-                                                    tracing::warn!(error = %err, "spawn_retrace_ui task failed");
-                                                }
-                                            }
-                                        });
-                                    }
-                                    TrayAction::SaveReplay => {
-                                        let save_h = tray_handle.clone();
-                                        tokio::spawn(async move {
-                                            if let Err(err) = save_h.trigger_save_replay(None).await {
-                                                tracing::warn!(error = %err, "tray SaveReplay failed");
-                                            }
-                                        });
-                                    }
-                                    TrayAction::ToggleBuffer => {
-                                        if *action_shutdown.borrow() {
-                                            break;
-                                        }
-                                        let toggle_h = tray_handle.clone();
-                                        let t = tokio::spawn(async move {
-                                            if let Err(err) = toggle_h.toggle_buffer_async().await {
-                                                tracing::warn!(error = %err, "tray ToggleBuffer failed");
-                                                toggle_h.notify_error(
-                                                    "Could Not Toggle Buffer",
-                                                    &err.to_string(),
-                                                );
-                                            }
-                                        });
-                                        let mut guard = tray_toggle_tasks
-                                            .lock()
-                                            .unwrap_or_else(|e| e.into_inner());
-                                        guard.retain(|h| !h.is_finished());
-                                        guard.push(t);
-                                    }
-                                    TrayAction::OpenClipsFolder => {
-                                        let dir = tray_handle.get_config().replay.output_dir;
-                                        let hw = Arc::clone(&tray_hw);
-                                        let err_h = tray_handle.clone();
-                                        tokio::spawn(async move {
-                                            match tokio::task::spawn_blocking(move || hw.open_clips_folder(&dir)).await {
-                                                Ok(Ok(())) => {}
-                                                Ok(Err(err)) => {
-                                                    tracing::warn!(error = %err, "tray OpenClipsFolder failed");
-                                                    err_h.notify_error("Could not open the folder", &err.to_string());
-                                                }
-                                                Err(err) => {
-                                                    tracing::warn!(error = %err, "open_clips_folder task failed");
-                                                }
-                                            }
-                                        });
-                                    }
-                                    TrayAction::Exit => {
-                                        tray_handle.request_shutdown();
-                                        tray_hw.begin_shutdown();
-                                        let _ = tray_handle.stop_buffer_async().await;
-                                        break;
-                                    }
-                                }
-                            }
-                        }
                     }
                 });
                 background_tasks.push(action_task);

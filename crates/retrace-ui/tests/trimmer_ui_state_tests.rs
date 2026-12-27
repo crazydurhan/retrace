@@ -15,21 +15,21 @@ fn trim_range_clamps_bounds_and_builds_expected_audio_export_mode() {
     let mut trim = TrimRangeState::for_clip(60_000, vec!["Oyun".into(), "Microphone".into()]);
     trim.set_start_ms(12_000);
     trim.set_end_ms(48_500);
-    trim.set_track_enabled(1, false);
     assert_eq!(
         trim.export_audio_mode(),
         AudioExportMode::DownmixStereoAac {
-            track_indices: vec![0],
+            track_indices: vec![0, 1],
             bitrate_kbps: 192,
         }
     );
+    let separate = |track_indices| AudioExportMode::KeepSelectedSeparate { track_indices };
     trim.set_downmix_to_stereo(false);
-    assert_eq!(
-        trim.export_audio_mode(),
-        AudioExportMode::KeepSelectedSeparate {
-            track_indices: vec![0],
-        }
-    );
+    assert_eq!(trim.export_audio_mode(), separate(vec![0, 1]));
+
+    // There is nothing to mix into one track, so it is not encoded again.
+    trim.set_downmix_to_stereo(true);
+    trim.set_track_enabled(1, false);
+    assert_eq!(trim.export_audio_mode(), separate(vec![0]));
 }
 
 #[test]

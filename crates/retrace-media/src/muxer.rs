@@ -149,10 +149,10 @@ fn write_snapshot_atomic_ffmpeg(
     // Scope FFmpeg output context so its file handle is flushed and closed before atomic rename.
     let (video_packet_count, audio_packet_count) = {
         let mut octx = ffmpeg_next::format::output_as(guard.tmp_path(), fmt_name).map_err(|e| {
-            RetraceError::Media(format!(
-                "failed to open output muxer ({fmt_name}) at '{}': {e}",
-                guard.tmp_path().display()
-            ))
+            av_err(
+                e.into(),
+                &format!("failed to open '{}'", guard.tmp_path().display()),
+            )
         })?;
 
         // 1. Configure video stream without invoking any video encoder (strictly LGPL).

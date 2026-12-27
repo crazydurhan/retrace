@@ -4,6 +4,7 @@
 //! The motion is the flyback the product is named after. A beam runs from right to left and leaves
 //! the notification behind it, then writes the mark, which ends in the status color.
 
+use retrace_core::{file_size, tr};
 use rustybuzz::{Face, UnicodeBuffer, ttf_parser};
 use tiny_skia::{FillRule, Mask, Path, PathBuilder, Transform};
 
@@ -104,14 +105,15 @@ fn unit(value: f32) -> f32 {
 /// Title and detail for a saved clip, e.g. `"Saved the last 60 s"` and `"Hades II, 38.4 MB"`.
 pub fn saved_clip_text(app_name: &str, duration_ms: u64, size_bytes: u64) -> (String, String) {
     let secs = (duration_ms.saturating_add(500) / 1_000).max(1);
-    let size = format!("{:.1} MB", size_bytes as f64 / (1024.0 * 1024.0));
+    let size = file_size(size_bytes);
     let app_name = app_name.trim();
     let detail = if app_name.is_empty() || !can_draw(app_name) {
         size
     } else {
         format!("{app_name}, {size}")
     };
-    (format!("Saved the last {secs} s"), detail)
+    let title = tr!("Saved the last {secs} s", "Son {secs} sn kaydedildi");
+    (title, detail)
 }
 
 /// Whether the interface font has every character of `text`.

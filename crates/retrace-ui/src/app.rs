@@ -12,11 +12,13 @@ use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::select::{SelectEvent, SelectState};
 use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::{
-    Animation, AnimationExt, AppContext, Bounds, Context, DismissEvent, Entity, FocusHandle,
-    InteractiveElement, IntoElement, KeyDownEvent, MouseMoveEvent, ParentElement, Pixels, Point,
-    Render, RenderImage, Size, SpringAnimation, StatefulInteractiveElement, Styled, Subscription,
-    Task, Window, WindowBounds, div, point, px, relative,
+    Animation, AnimationExt, AnyWindowHandle, AppContext, Bounds, Context, DismissEvent, Entity,
+    FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, MouseMoveEvent, ParentElement,
+    Pixels, Point, Render, RenderImage, Size, SpringAnimation, StatefulInteractiveElement, Styled,
+    Subscription, Task, Window, WindowBounds, div, point, px, relative,
 };
+use retrace_config::RetraceConfig;
+use retrace_core::{ReplayState, tr};
 use retrace_gallery::ClipRecord;
 use retrace_ipc::{IpcRequest, IpcResponse};
 use retrace_ui::ipc_client::{IpcBridge, IpcIncoming};
@@ -24,25 +26,27 @@ use retrace_ui::layout;
 use retrace_ui::library::LibraryView;
 use retrace_ui::player::{
     ClipPlayerController, ClipsFilterState, PlayerSnapshot, PlayerStatus, TrimRangeState,
-    trim_and_register_clip,
 };
 use retrace_ui::settings::{
-    HardwareInventory, HotkeyAvailabilityState, HotkeyCaptureOutcome, HotkeyCaptureSlot,
-    SettingsEditorState, SettingsSection, format_keystroke_chord,
+    HardwareInventory, HotkeyAvailabilityState, HotkeyCaptureSlot, SettingsEditorState,
+    SettingsSection,
 };
-use retrace_ui::state::{
-    AppTab, ConnectionStatus, UiAppState, default_data_dir, format_bytes, format_duration_ms,
-};
+use retrace_ui::state::{AppTab, ConnectionStatus, UiAppState, default_data_dir};
 use retrace_ui::theme;
+use retrace_ui::trouble::{Problem, Remedy};
 use retrace_ui::window_state::WindowState;
 
-use crate::clip_actions::{Trash, UNDO_TIME};
+use crate::clip_actions::{Trash, UNDO_TIME, Undo};
+use crate::settings_actions::{ReplacedSettings, SettingsInputs};
+use crate::trimming::TrimJob;
 use crate::views::clips::{render_clips, render_fullscreen_player};
 use crate::views::dashboard::render_dashboard;
 use crate::views::library::{AppChoices, Browser, DragOut, SortChoice, app_choices, render_grid};
 use crate::views::motion::{self, Flight, Glide, PlaybackMark, Shift, Thumbnails};
 use crate::views::notices::NoticeBoard;
 use crate::views::settings::render_settings;
+use crate::views::setup::render_setup;
+use crate::views::trimming::{render_closing, render_trim_status};
 use crate::views::widgets::{mark, text_key};
 
 /// Interval used to drain incoming IPC messages onto the GPUI loop.
@@ -59,6 +63,9 @@ const CONTROLS_HIDE_DELAY: Duration = Duration::from_millis(2500);
 
 /// How long the window must stay in place before its place is saved.
 const WINDOW_SAVE_DELAY: Duration = Duration::from_millis(500);
+
+/// How long the window waits for the engine to take over the last changes when it closes.
+const CLOSE_PATIENCE: Duration = Duration::from_millis(500);
 
 /// Part of the clip timeline being dragged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,13 +93,19 @@ pub(crate) struct Page {
 pub struct RetraceApp {
     /// Decoupled view-model state driving all views.
     pub state: UiAppState,
-    ipc: Option<IpcBridge>,
+    pub(crate) window: AnyWindowHandle,
+    /// The language setting that the texts on screen follow.
+    pub(crate) language: String,
+    /// Whether the first steps are on screen instead of everything else.
+    pub(crate) setup_open: bool,
+    /// Whether the window closes once the clip is trimmed.
+    pub(crate) closing: bool,
+    pub(crate) ipc: Option<IpcBridge>,
     pub(crate) data_dir: PathBuf,
     _ipc_poller: Option<Task<()>>,
     _player_poller: Option<Task<()>>,
     pub(crate) _gallery_task: Option<Task<()>>,
     pub(crate) _clips_query_task: Option<Task<()>>,
-    _trim_task: Option<Task<()>>,
     /// Set once this window has looked for a new version.
     _update_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
@@ -111,6 +124,8 @@ pub struct RetraceApp {
     pub(crate) trim_state: Option<TrimRangeState>,
     pub(crate) player: ClipPlayerController,
     pub(crate) player_snapshot: PlayerSnapshot,
+    /// Why the selected clip does not play.
+    pub(crate) player_problem: Option<Problem>,
     pub(crate) player_frame: Option<Arc<RenderImage>>,
     /// When the first frame of the selected clip came.
     pub(crate) player_frame_since: Option<Instant>,
@@ -124,6 +139,7 @@ pub struct RetraceApp {
     pub(crate) section: (SettingsSection, f32),
     pub(crate) rail_glide: Glide,
     pub(crate) dashboard_notices: NoticeBoard,
+    pub(crate) settings_notices: NoticeBoard,
     pub(crate) recent_shift: Option<Shift>,
     pub(crate) thumbnails: Thumbnails,
     /// The thumbnail on its way to the player.
@@ -143,14 +159,17 @@ pub struct RetraceApp {
     pub(crate) viewport: Size<Pixels>,
     window_state: Option<WindowState>,
     _window_state_task: Option<Task<()>>,
-    pub(crate) clips_status_banner: Option<(bool, String)>,
-    pub(crate) trim_in_flight: bool,
+    /// What the last action with clips did, or why it did not work.
+    pub(crate) clips_notice: Option<Result<String, Problem>>,
+    /// Set while the clips folder cannot be reached and there are clips in it.
+    pub(crate) folder_problem: Option<Problem>,
+    pub(crate) trim_job: Option<TrimJob>,
     /// Deleted clips that can still come back.
     pub(crate) trash: Option<Trash>,
     /// Clips whose files are on their way to the Recycle Bin.
     pub(crate) deleting: Vec<ClipRecord>,
-    /// Number and motion of the last deleted clips, kept while the way back leaves.
-    last_undoable: Cell<(usize, usize)>,
+    /// What could be undone last and its motion, kept while the way back leaves.
+    last_undoable: Cell<(Undo, usize)>,
     /// The clip under the pressed pointer.
     pub(crate) drag_out: Option<DragOut>,
     /// When the last arrow key moved the playback position, and where to.
@@ -168,19 +187,12 @@ pub struct RetraceApp {
     // Settings Editor state, text inputs, and interactive hotkey capture
     pub(crate) settings: SettingsEditorState,
     pub(crate) settings_inputs_need_sync: bool,
-    pub(crate) settings_clear_app_input_pending: bool,
-    pub(crate) settings_output_dir_input: Entity<InputState>,
-    pub(crate) settings_filename_template_input: Entity<InputState>,
-    pub(crate) settings_duration_input: Entity<InputState>,
-    pub(crate) settings_max_memory_input: Entity<InputState>,
-    pub(crate) settings_output_width_input: Entity<InputState>,
-    pub(crate) settings_output_height_input: Entity<InputState>,
-    pub(crate) settings_cqp_input: Entity<InputState>,
-    pub(crate) settings_bitrate_input: Entity<InputState>,
-    pub(crate) settings_max_bitrate_input: Entity<InputState>,
-    pub(crate) settings_notif_duration_input: Entity<InputState>,
-    pub(crate) settings_app_include_input: Entity<InputState>,
-    pub(crate) settings_desktop_exclude_input: Entity<InputState>,
+    /// A field that is empty from the next frame on.
+    pub(crate) input_to_clear: Option<Entity<InputState>>,
+    pub(crate) inputs: SettingsInputs,
+    pub(crate) replaced_settings: Option<ReplacedSettings>,
+    /// Whether the next save only brings back what there was.
+    pub(crate) undoing_settings: bool,
     pub(crate) active_hotkey_capture: Option<HotkeyCaptureSlot>,
     pub(crate) hotkey_focus_handle: FocusHandle,
     pub(crate) hotkey_capture_error: Option<(HotkeyCaptureSlot, String)>,
@@ -190,21 +202,26 @@ pub struct RetraceApp {
 impl RetraceApp {
     /// Constructs the root application view, connects the background IPC worker, initializes
     /// gallery/player widgets, and schedules initial asynchronous gallery loads.
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let mut state = UiAppState::new_disconnected();
+    ///
+    /// `config` has the settings from their file, if it is there and can be read.
+    pub fn new(config: Option<RetraceConfig>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut state = UiAppState::new();
+        if let Some(config) = config {
+            state.apply_config(config);
+        }
         let data_dir = default_data_dir();
 
         let ipc = match IpcBridge::spawn_default() {
             Ok(bridge) => Some(bridge),
             Err(err) => {
                 tracing::error!(error = %err, "failed to spawn background IPC worker");
-                state.set_connection_status(ConnectionStatus::Error(err.to_string()));
+                state.set_connection_status(ConnectionStatus::Off);
                 None
             }
         };
 
         let clips_search_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Search clips"));
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr("Search clips", "Klip ara")));
         let volume_slider = cx.new(|_| {
             SliderState::new()
                 .min(0.0)
@@ -259,27 +276,7 @@ impl RetraceApp {
         });
 
         let settings = SettingsEditorState::new(state.config.clone(), false);
-        let settings_output_dir_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("C:\\Users\\...\\Videos\\Retrace"));
-        let settings_filename_template_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("{date}_{time}_{app}"));
-        let settings_duration_input = cx.new(|cx| InputState::new(window, cx).placeholder("60"));
-        let settings_max_memory_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("1024"));
-        let settings_output_width_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Native"));
-        let settings_output_height_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Native"));
-        let settings_cqp_input = cx.new(|cx| InputState::new(window, cx).placeholder("20"));
-        let settings_bitrate_input = cx.new(|cx| InputState::new(window, cx).placeholder("20000"));
-        let settings_max_bitrate_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Default"));
-        let settings_notif_duration_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("2500"));
-        let settings_app_include_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("e.g. Chat.exe"));
-        let settings_desktop_exclude_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("e.g. Music.exe"));
+        let inputs = SettingsInputs::new(window, cx);
         let hotkey_focus_handle = cx.focus_handle();
 
         let mut subscriptions = vec![search_sub, app_select_sub, sort_sub, vol_sub];
@@ -300,75 +297,26 @@ impl RetraceApp {
         subscriptions.push(cx.observe_window_activation(window, |this, window, cx| {
             motion::follow_window(window, cx);
             // The files may have changed while the user was in another program.
-            if window.is_window_active() && this.state.active_tab == AppTab::Clips {
+            if window.is_window_active() && this.state.active_tab != AppTab::Settings {
                 this.refresh_gallery(true, cx);
             }
         }));
         motion::follow_window(window, cx);
         let app = cx.weak_entity();
         window.on_window_should_close(cx, move |_, cx| {
-            let _ = app.update(cx, |app, _| {
-                app.save_window_state();
-                app.empty_trash_now();
-            });
-            true
+            app.update(cx, |app, cx| app.may_close(cx)).unwrap_or(true)
         });
         hotkey_focus_handle.focus(window, cx);
-        subscriptions.push(subscribe_setting_change(
-            cx,
-            &settings_output_dir_input,
-            |s, val| s.draft.replay.output_dir = PathBuf::from(val),
-        ));
-        subscriptions.push(subscribe_setting_change(
-            cx,
-            &settings_filename_template_input,
-            |s, val| s.draft.replay.filename_template = val,
-        ));
-        subscriptions.push(subscribe_setting_change(
-            cx,
-            &settings_duration_input,
-            |s, val| s.draft.replay.duration_secs = val.trim().parse::<u32>().unwrap_or(0),
-        ));
-        subscriptions.push(subscribe_setting_change(
-            cx,
-            &settings_max_memory_input,
-            |s, val| s.draft.replay.max_memory_mb = val.trim().parse::<u32>().unwrap_or(0),
-        ));
-        subscriptions.push(subscribe_setting_change(
-            cx,
-            &settings_output_width_input,
-            |s, val| s.draft.video.output_width = parse_optional_u32(&val),
-        ));
-        subscriptions.push(subscribe_setting_change(
-            cx,
-            &settings_output_height_input,
-            |s, val| s.draft.video.output_height = parse_optional_u32(&val),
-        ));
-        subscriptions.push(subscribe_setting_change(
-            cx,
-            &settings_cqp_input,
-            |s, val| s.draft.encoder.cqp = val.trim().parse::<u8>().unwrap_or(0),
-        ));
-        subscriptions.push(subscribe_setting_change(
-            cx,
-            &settings_bitrate_input,
-            |s, val| s.draft.encoder.bitrate_kbps = val.trim().parse::<u32>().unwrap_or(0),
-        ));
-        subscriptions.push(subscribe_setting_change(
-            cx,
-            &settings_max_bitrate_input,
-            |s, val| s.draft.encoder.max_bitrate_kbps = parse_optional_u32(&val),
-        ));
-        subscriptions.push(subscribe_setting_change(
-            cx,
-            &settings_notif_duration_input,
-            |s, val| s.draft.notifications.duration_ms = val.trim().parse::<u32>().unwrap_or(0),
-        ));
+        subscriptions.extend(inputs.subscribe(cx));
 
         let player = ClipPlayerController::new();
         let player_snapshot = player.snapshot();
 
         let mut app = Self {
+            window: window.window_handle(),
+            language: state.config.general.language.clone(),
+            setup_open: !state.config.general.setup_done,
+            closing: false,
             state,
             ipc,
             data_dir,
@@ -376,7 +324,6 @@ impl RetraceApp {
             _player_poller: None,
             _gallery_task: None,
             _clips_query_task: None,
-            _trim_task: None,
             _update_task: None,
             _subscriptions: subscriptions,
             clips_filter: ClipsFilterState::default(),
@@ -390,6 +337,7 @@ impl RetraceApp {
             trim_state: None,
             player,
             player_snapshot,
+            player_problem: None,
             player_frame: None,
             player_frame_since: None,
             page: Page::default(),
@@ -399,6 +347,7 @@ impl RetraceApp {
             section: (SettingsSection::General, 0.0),
             rail_glide: Glide::default(),
             dashboard_notices: NoticeBoard::default(),
+            settings_notices: NoticeBoard::default(),
             recent_shift: None,
             thumbnails: Thumbnails::default(),
             flight: None,
@@ -413,11 +362,12 @@ impl RetraceApp {
             viewport: window.viewport_size(),
             window_state: None,
             _window_state_task: None,
-            clips_status_banner: None,
-            trim_in_flight: false,
+            clips_notice: None,
+            folder_problem: None,
+            trim_job: None,
             trash: None,
             deleting: Vec::new(),
-            last_undoable: Cell::new((1, 0)),
+            last_undoable: Cell::new((Undo::Settings, 0)),
             drag_out: None,
             last_seek: None,
             clips_search_input,
@@ -429,19 +379,10 @@ impl RetraceApp {
             pending_select_clip_id: None,
             settings,
             settings_inputs_need_sync: true,
-            settings_clear_app_input_pending: false,
-            settings_output_dir_input,
-            settings_filename_template_input,
-            settings_duration_input,
-            settings_max_memory_input,
-            settings_output_width_input,
-            settings_output_height_input,
-            settings_cqp_input,
-            settings_bitrate_input,
-            settings_max_bitrate_input,
-            settings_notif_duration_input,
-            settings_app_include_input,
-            settings_desktop_exclude_input,
+            input_to_clear: None,
+            inputs,
+            replaced_settings: None,
+            undoing_settings: false,
             active_hotkey_capture: None,
             hotkey_focus_handle,
             hotkey_capture_error: None,
@@ -449,6 +390,8 @@ impl RetraceApp {
         };
 
         app.refresh_recent_clips(cx);
+        // The user may have deleted or added files while this window was closed.
+        app.refresh_gallery(true, cx);
         if app.ipc.is_some() {
             app.start_ipc_poller(cx);
         }
@@ -464,10 +407,7 @@ impl RetraceApp {
                     .update(cx, |app, cx| {
                         let mut changed = false;
                         let prev_saved_seq = app.state.last_saved_seq;
-                        let prev_output_dir = app
-                            .state
-                            .config_loaded
-                            .then(|| app.state.config.replay.output_dir.clone());
+                        let prev_output_dir = app.state.config.replay.output_dir.clone();
 
                         let Some(ipc) = app.ipc.as_mut() else {
                             return false;
@@ -477,13 +417,13 @@ impl RetraceApp {
                             drained.push(msg);
                         }
                         for msg in drained {
-                            app.handle_ipc_incoming(msg);
+                            app.handle_ipc_incoming(msg, cx);
                             changed = true;
                         }
+                        app.save_due_settings(cx);
 
-                        let output_dir_changed = prev_output_dir.as_deref().is_some_and(|prev| {
-                            prev != app.state.config.replay.output_dir.as_path()
-                        });
+                        let output_dir_changed =
+                            prev_output_dir != app.state.config.replay.output_dir;
                         if app.state.config_loaded {
                             app.look_for_update(cx);
                         }
@@ -559,8 +499,11 @@ impl RetraceApp {
                                 *trim = TrimRangeState::for_clip(next_snap.duration_ms, names);
                             }
                             app.player_snapshot = next_snap;
+                            app.explain_playback();
                             changed = true;
                         }
+                        // It shows how far it is.
+                        changed |= app.trim_job.is_some();
 
                         if let Some(frame) = app.player.take_latest_frame() {
                             let old = app.player_frame.replace(frame);
@@ -617,6 +560,37 @@ impl RetraceApp {
         {
             tracing::warn!(error = %err, "failed to save the window's place");
         }
+    }
+
+    /// Does what must not get lost when the window closes.
+    pub(crate) fn finish_before_close(&mut self) {
+        self.save_window_state();
+        self.empty_trash_now();
+        self.save_settings_before_close();
+        if let Some(ipc) = &mut self.ipc {
+            ipc.close(CLOSE_PATIENCE);
+        }
+    }
+
+    /// Looks for the reason if the selected clip does not play.
+    pub(crate) fn explain_playback(&mut self) {
+        let clip = self.selected_clip.as_ref();
+        self.player_problem = match (&self.player_snapshot.status, clip) {
+            (PlayerStatus::Error(text), Some(clip)) => {
+                let missing = Problem::missing_files([clip]);
+                Some(missing.unwrap_or_else(|| Problem::new(text.clone())))
+            }
+            _ => None,
+        };
+    }
+
+    /// Asks the engine for something. Returns whether it was sent.
+    pub(crate) fn request(&self, request: IpcRequest) -> bool {
+        self.state.connection_status.is_connected()
+            && self
+                .ipc
+                .as_ref()
+                .is_some_and(|ipc| ipc.send_request(request))
     }
 
     /// Proportions of the selected clip's video, 16:9 until they are known.
@@ -806,63 +780,54 @@ impl RetraceApp {
         cx.notify();
     }
 
-    fn handle_ipc_incoming(&mut self, msg: IpcIncoming) {
+    fn handle_ipc_incoming(&mut self, msg: IpcIncoming, cx: &mut Context<Self>) {
         match msg {
             IpcIncoming::Status(status) => {
-                let became_connected =
-                    !self.state.connection_status.is_connected() && status.is_connected();
-                let disconnected = !status.is_connected();
                 self.state.set_connection_status(status);
-                if became_connected {
-                    self.state.last_error_banner = None;
-                    if let Some(ipc) = &self.ipc {
-                        ipc.send_request(IpcRequest::ListHardware);
-                    }
-                } else if disconnected {
-                    self.settings.save_in_flight = false;
+                if status.is_connected() {
+                    self.request(IpcRequest::ListHardware);
+                } else {
+                    self.hotkey_availability.clear();
                 }
             }
             IpcIncoming::Event(event) => {
                 self.state.apply_event(event);
             }
             IpcIncoming::Response { request, response } => {
-                self.handle_ipc_response(*request, *response);
+                self.handle_ipc_response(*request, *response, cx);
             }
-            IpcIncoming::RequestFailed { request, error } => {
-                match *request {
-                    IpcRequest::SaveReplay { .. } => self.state.save_in_flight = false,
-                    IpcRequest::StartBuffer | IpcRequest::StopBuffer => {
-                        self.state.finish_buffer_toggle();
-                    }
-                    IpcRequest::UpdateConfig(_) => {
-                        self.settings
-                            .mark_save_failed(format!("Save failed: {error}"));
-                    }
-                    _ => {}
+            // The page says that the engine is off, so only what was lost needs a message.
+            IpcIncoming::RequestFailed { request } => match *request {
+                IpcRequest::SaveReplay { .. } => {
+                    self.state.save_in_flight = false;
+                    self.state.problem = Some(Problem {
+                        text: tr(
+                            "The engine stopped before it saved the clip.",
+                            "Kayıt motoru klibi kaydedemeden kapandı.",
+                        )
+                        .to_string(),
+                        remedy: Some(Remedy::StartEngine),
+                    });
                 }
-                self.state.last_error_banner = Some(error);
-            }
+                IpcRequest::UpdateConfig(_) => self.settings.mark_save_lost(),
+                _ => {}
+            },
+            IpcIncoming::LaunchFailed => self.engine_missing(),
         }
     }
 
-    fn handle_ipc_response(&mut self, request: IpcRequest, response: IpcResponse) {
+    fn handle_ipc_response(
+        &mut self,
+        request: IpcRequest,
+        response: IpcResponse,
+        cx: &mut Context<Self>,
+    ) {
         match response {
             IpcResponse::Ok => match request {
-                IpcRequest::UpdateConfig(cfg) => {
-                    self.state.apply_config(cfg.clone());
-                    if self.settings.save_in_flight {
-                        self.settings.mark_saved(cfg);
-                    } else {
-                        self.settings.hydrate_from_engine(cfg);
-                    }
-                    if !self.settings.dirty {
-                        self.settings_inputs_need_sync = true;
-                    }
-                    self.state.last_error_banner = None;
-                }
+                IpcRequest::UpdateConfig(config) => self.settings_saved(config, cx),
                 IpcRequest::StartBuffer | IpcRequest::StopBuffer => {
                     self.state.finish_buffer_toggle();
-                    self.state.last_error_banner = None;
+                    self.state.problem = None;
                 }
                 _ => {}
             },
@@ -870,17 +835,15 @@ impl RetraceApp {
                 self.state
                     .apply_event(retrace_ipc::EngineEvent::TelemetryTick(tel));
             }
-            IpcResponse::Config(cfg) => {
-                self.state.apply_config(cfg.clone());
-                let was_dirty = self.settings.dirty;
-                self.settings.hydrate_from_engine(cfg);
-                if !was_dirty {
-                    self.settings_inputs_need_sync = true;
-                }
+            IpcResponse::Config(config) => {
+                self.state.apply_config(config.clone());
+                self.state.config_synced = true;
+                self.settings_inputs_need_sync |= !self.settings.dirty;
+                self.settings.hydrate_from_engine(config);
             }
             IpcResponse::ReplaySaved { .. } => {
                 self.state.save_in_flight = false;
-                self.state.last_error_banner = None;
+                self.state.problem = None;
             }
             IpcResponse::Hardware {
                 adapters,
@@ -906,29 +869,35 @@ impl RetraceApp {
                     HotkeyAvailabilityState::Available
                 } else {
                     HotkeyAvailabilityState::Conflict(reason.unwrap_or_else(|| {
-                        "This hotkey is already used by another application.".to_string()
+                        tr(
+                            "Another program already uses this shortcut.",
+                            "Bu kısayolu zaten başka bir program kullanıyor.",
+                        )
+                        .to_string()
                     }))
                 };
-                for (slot, (candidate, state)) in self.hotkey_availability.iter_mut() {
+                for (candidate, state) in self.hotkey_availability.values_mut() {
                     if candidate.eq_ignore_ascii_case(&hotkey) {
                         *state = next_state.clone();
-                        let _ = slot;
                     }
                 }
             }
             IpcResponse::Error { code, message } => {
+                tracing::warn!(code, message, "the engine refused a request");
                 match request {
+                    IpcRequest::UpdateConfig(config) => {
+                        self.settings_rejected(config, message);
+                        return;
+                    }
                     IpcRequest::SaveReplay { .. } => self.state.save_in_flight = false,
                     IpcRequest::StartBuffer | IpcRequest::StopBuffer => {
                         self.state.finish_buffer_toggle();
                     }
-                    IpcRequest::UpdateConfig(_) => {
-                        self.settings
-                            .mark_save_failed(format!("Save rejected: {message} ({code})"));
-                    }
-                    _ => {}
+                    IpcRequest::OpenClipsFolder => {}
+                    // The user did not ask for the rest.
+                    _ => return,
                 }
-                self.state.last_error_banner = Some(format!("{message} ({code})"));
+                self.state.problem = Some(Problem::from_engine(&code, message));
             }
         }
     }
@@ -1009,403 +978,50 @@ impl RetraceApp {
         }
     }
 
-    pub(crate) fn start_trim(&mut self, cx: &mut Context<Self>) {
-        if self.trim_in_flight {
-            return;
-        }
-        let (Some(clip), Some(trim)) = (&self.selected_clip, &self.trim_state) else {
-            return;
-        };
-        let data_dir = self.data_dir.clone();
-        let src = clip.file_path.clone();
-        let app_name = clip.app_name.clone();
-        let start_us = trim.start_us();
-        let end_us = trim.end_us();
-        let audio_mode = trim.export_audio_mode();
-        let exact = trim.exact;
-
-        self.trim_in_flight = true;
-        let progress = if exact {
-            "Trimming to the exact frame. Long clips take a while..."
-        } else {
-            "Trimming without quality loss..."
-        };
-        self.clips_status_banner = Some((false, progress.to_string()));
-        cx.notify();
-
-        let task = cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move {
-                    trim_and_register_clip(
-                        &data_dir, &src, &app_name, start_us, end_us, audio_mode, exact,
-                    )
-                })
-                .await;
-
-            let _ = this.update(cx, |app, cx| {
-                app.trim_in_flight = false;
-                match res {
-                    Ok((trim_result, new_record)) => {
-                        app.clips_status_banner = Some((
-                            false,
-                            format!(
-                                "Trimmed clip saved: {}, {}, {}",
-                                new_record.file_name,
-                                format_duration_ms(trim_result.duration_ms),
-                                format_bytes(trim_result.size_bytes)
-                            ),
-                        ));
-                        app.pending_select_clip_id = Some(new_record.id);
-                        app.refresh_gallery(false, cx);
-                        app.refresh_recent_clips(cx);
-                    }
-                    Err(err) => {
-                        app.clips_status_banner = Some((true, format!("Trim failed: {err}")));
-                    }
-                }
-                cx.notify();
-            });
-        });
-        self._trim_task = Some(task);
-    }
-
     pub(crate) fn save_replay(&mut self, cx: &mut Context<Self>) {
         if self.state.save_in_flight {
             return;
         }
-        if let Some(ipc) = &self.ipc
-            && ipc.send_request(IpcRequest::SaveReplay {
-                duration_override_secs: None,
-            })
-        {
-            self.state.save_in_flight = true;
-            cx.notify();
-        }
+        self.state.save_in_flight = self.request(IpcRequest::SaveReplay {
+            duration_override_secs: None,
+        });
+        cx.notify();
     }
 
     pub(crate) fn toggle_buffer(&mut self, cx: &mut Context<Self>) {
-        if !self.state.connection_status.is_connected() || self.state.buffer_toggle_in_flight {
+        if self.state.buffer_toggle_in_flight {
             return;
         }
-        let (req, target) = match self.state.telemetry.state {
-            retrace_core::ReplayState::Buffering | retrace_core::ReplayState::Recovering => {
-                (IpcRequest::StopBuffer, retrace_core::ReplayState::Stopped)
+        let (request, target) = match self.state.telemetry.state {
+            ReplayState::Buffering | ReplayState::Recovering => {
+                (IpcRequest::StopBuffer, ReplayState::Stopped)
             }
-            retrace_core::ReplayState::Stopped | retrace_core::ReplayState::Error => (
-                IpcRequest::StartBuffer,
-                retrace_core::ReplayState::Buffering,
-            ),
+            ReplayState::Stopped | ReplayState::Error => {
+                (IpcRequest::StartBuffer, ReplayState::Buffering)
+            }
         };
-        if let Some(ipc) = &self.ipc
-            && ipc.send_request(req)
-        {
+        if self.request(request) {
             self.state.begin_buffer_toggle(target);
             cx.notify();
         }
     }
 
-    pub(crate) fn set_quick_duration(&mut self, secs: u32, cx: &mut Context<Self>) {
-        if !self.state.can_edit_quick_settings() {
-            return;
-        }
-        let mut updated = self.state.config.clone();
-        updated.replay.duration_secs = secs;
-        if let Some(ipc) = &self.ipc {
-            ipc.send_request(IpcRequest::UpdateConfig(updated));
-        }
-        cx.notify();
-    }
-
-    pub(crate) fn set_memory_limit(&mut self, max_memory_mb: u32, cx: &mut Context<Self>) {
-        if !self.state.can_edit_quick_settings() {
-            return;
-        }
-        let mut updated = self.state.config.clone();
-        updated.replay.max_memory_mb = max_memory_mb;
-        if let Some(ipc) = &self.ipc {
-            ipc.send_request(IpcRequest::UpdateConfig(updated));
-        }
-        cx.notify();
-    }
-
     pub(crate) fn open_clips_folder(&mut self, cx: &mut Context<Self>) {
-        if let Some(ipc) = &self.ipc {
-            ipc.send_request(IpcRequest::OpenClipsFolder);
-        }
+        self.request(IpcRequest::OpenClipsFolder);
         cx.notify();
     }
 
-    pub(crate) fn request_hardware_inventory(&mut self, cx: &mut Context<Self>) {
-        if let Some(ipc) = &self.ipc {
-            ipc.send_request(IpcRequest::ListHardware);
-        }
-        cx.notify();
-    }
-
-    pub(crate) fn open_settings_tab(&mut self, cx: &mut Context<Self>) {
-        if self.state.active_tab == AppTab::Clips {
-            self.player.pause();
-        }
-        self.state.set_active_tab(AppTab::Settings);
-        self.settings_inputs_need_sync = true;
-        if let Some(ipc) = &self.ipc
-            && self.state.connection_status.is_connected()
-        {
-            ipc.send_request(IpcRequest::ListHardware);
-            if !self.state.config_loaded {
-                ipc.send_request(IpcRequest::GetConfig);
-            }
-        }
-        cx.notify();
-    }
-
-    pub(crate) fn revert_settings(&mut self, cx: &mut Context<Self>) {
-        self.settings.reset_draft();
-        self.active_hotkey_capture = None;
-        self.hotkey_capture_error = None;
-        self.hotkey_availability.clear();
-        self.settings_inputs_need_sync = true;
-        theme::apply_ui_config(&self.settings.draft.ui, cx);
-        cx.notify();
-    }
-
-    pub(crate) fn open_hotkeys_and_capture(
-        &mut self,
-        slot: HotkeyCaptureSlot,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.open_settings_tab(cx);
-        self.settings.section = SettingsSection::Hotkeys;
-        self.begin_hotkey_capture(slot, window, cx);
-    }
-
-    pub(crate) fn begin_hotkey_capture(
-        &mut self,
-        slot: HotkeyCaptureSlot,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.active_hotkey_capture = Some(slot);
-        self.hotkey_capture_error = None;
-        window.focus(&self.hotkey_focus_handle, cx);
-        cx.notify();
-    }
-
-    pub(crate) fn cancel_hotkey_capture(&mut self, cx: &mut Context<Self>) {
-        self.active_hotkey_capture = None;
-        self.hotkey_capture_error = None;
-        cx.notify();
-    }
-
-    pub(crate) fn apply_hotkey_chord(
-        &mut self,
-        slot: HotkeyCaptureSlot,
-        chord: Option<String>,
-        cx: &mut Context<Self>,
-    ) {
-        match slot {
-            HotkeyCaptureSlot::SaveReplay => {
-                if let Some(c) = chord.clone() {
-                    self.settings.draft.hotkeys.save_replay = c;
-                }
-            }
-            HotkeyCaptureSlot::SaveLast30
-            | HotkeyCaptureSlot::SaveLast60
-            | HotkeyCaptureSlot::SaveLast300 => {
-                if let Some(secs) = slot.save_last_secs() {
-                    self.settings
-                        .draft
-                        .hotkeys
-                        .set_save_last_hotkey(secs, chord.clone());
-                }
-            }
-            HotkeyCaptureSlot::ToggleBuffer => {
-                self.settings.draft.hotkeys.toggle_buffer = chord.clone();
-            }
-            HotkeyCaptureSlot::ToggleMicMute => {
-                self.settings.draft.hotkeys.toggle_mic_mute = chord.clone();
-            }
-        }
-        self.active_hotkey_capture = None;
-        self.hotkey_capture_error = None;
-        self.settings.refresh_validation();
-        if let Some(c) = chord {
-            self.probe_hotkey_slot(slot, c, cx);
-        } else {
-            self.hotkey_availability.remove(&slot);
-        }
-        cx.notify();
-    }
-
-    pub(crate) fn probe_hotkey_slot(
-        &mut self,
-        slot: HotkeyCaptureSlot,
-        chord: String,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(ipc) = &self.ipc
-            && self.state.connection_status.is_connected()
-        {
-            self.hotkey_availability
-                .insert(slot, (chord.clone(), HotkeyAvailabilityState::Checking));
-            ipc.send_request(IpcRequest::CheckHotkeyAvailability { hotkey: chord });
-        } else {
-            self.hotkey_availability.remove(&slot);
-        }
-        cx.notify();
-    }
-
-    pub(crate) fn handle_hotkey_capture_key_down(
-        &mut self,
-        event: &KeyDownEvent,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(slot) = self.active_hotkey_capture else {
-            return;
-        };
-        cx.stop_propagation();
-        let ks = &event.keystroke;
-        match format_keystroke_chord(
-            &ks.key,
-            ks.modifiers.control,
-            ks.modifiers.alt,
-            ks.modifiers.shift,
-            ks.modifiers.platform,
-        ) {
-            HotkeyCaptureOutcome::IgnoreModifierOnly => {}
-            HotkeyCaptureOutcome::Cancel => {
-                self.cancel_hotkey_capture(cx);
-            }
-            HotkeyCaptureOutcome::Clear => {
-                if slot.is_optional() {
-                    self.apply_hotkey_chord(slot, None, cx);
-                } else {
-                    self.hotkey_capture_error = Some((
-                        slot,
-                        "The Save Clip hotkey cannot be empty. Press a different key, or Esc to cancel."
-                            .to_string(),
-                    ));
-                    cx.notify();
-                }
-            }
-            HotkeyCaptureOutcome::Captured(chord) => {
-                self.apply_hotkey_chord(slot, Some(chord), cx);
-            }
-            HotkeyCaptureOutcome::Unrecognized(raw) => {
-                self.hotkey_capture_error = Some((
-                    slot,
-                    format!("The '{raw}' key is not supported. Try a different key."),
-                ));
-                cx.notify();
-            }
-        }
-    }
-
-    pub(crate) fn apply_settings(&mut self, cx: &mut Context<Self>) {
-        let connected = self.state.connection_status.is_connected();
-        let config_loaded = self.state.config_loaded;
-        if !self.settings.can_save_to_engine(connected, config_loaded) {
-            return;
-        }
-        let cfg = match self.settings.validate_before_apply() {
-            Ok(valid) => valid.clone(),
-            Err(errs) => {
-                self.settings.status_notice = Some((
-                    true,
-                    format!("Validation errors: {}. Fix them before saving.", errs.len()),
-                ));
-                cx.notify();
-                return;
-            }
-        };
-
-        if let Some(ipc) = &self.ipc
-            && ipc.send_request(IpcRequest::UpdateConfig(cfg))
-        {
-            self.settings.save_in_flight = true;
-            self.settings.status_notice = None;
-        } else {
-            self.settings
-                .mark_save_failed("The engine connection is unavailable.");
-        }
-        cx.notify();
-    }
-
-    fn sync_settings_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.settings_clear_app_input_pending {
-            self.settings_clear_app_input_pending = false;
-            self.settings_app_include_input.update(cx, |input, cx| {
-                input.set_value("", window, cx);
-            });
-        }
-        if !self.settings_inputs_need_sync {
-            return;
-        }
-        self.settings_inputs_need_sync = false;
-
-        let d = &self.settings.draft;
-        let out_dir = d.replay.output_dir.to_string_lossy().to_string();
-        let template = d.replay.filename_template.clone();
-        let duration = d.replay.duration_secs.to_string();
-        let max_mem = d.replay.max_memory_mb.to_string();
-        let width = d
-            .video
-            .output_width
-            .map_or_else(String::new, |v| v.to_string());
-        let height = d
-            .video
-            .output_height
-            .map_or_else(String::new, |v| v.to_string());
-        let cqp = d.encoder.cqp.to_string();
-        let bitrate = d.encoder.bitrate_kbps.to_string();
-        let max_bitrate = d
-            .encoder
-            .max_bitrate_kbps
-            .map_or_else(String::new, |v| v.to_string());
-        let notif_dur = d.notifications.duration_ms.to_string();
-        let exclude_proc = self
-            .settings
-            .desktop_exclude_process()
-            .unwrap_or("")
-            .to_string();
-
-        self.settings_output_dir_input
-            .update(cx, |i, cx| i.set_value(out_dir, window, cx));
-        self.settings_filename_template_input
-            .update(cx, |i, cx| i.set_value(template, window, cx));
-        self.settings_duration_input
-            .update(cx, |i, cx| i.set_value(duration, window, cx));
-        self.settings_max_memory_input
-            .update(cx, |i, cx| i.set_value(max_mem, window, cx));
-        self.settings_output_width_input
-            .update(cx, |i, cx| i.set_value(width, window, cx));
-        self.settings_output_height_input
-            .update(cx, |i, cx| i.set_value(height, window, cx));
-        self.settings_cqp_input
-            .update(cx, |i, cx| i.set_value(cqp, window, cx));
-        self.settings_bitrate_input
-            .update(cx, |i, cx| i.set_value(bitrate, window, cx));
-        self.settings_max_bitrate_input
-            .update(cx, |i, cx| i.set_value(max_bitrate, window, cx));
-        self.settings_notif_duration_input
-            .update(cx, |i, cx| i.set_value(notif_dur, window, cx));
-        self.settings_desktop_exclude_input
-            .update(cx, |i, cx| i.set_value(exclude_proc, window, cx));
-    }
-
-    /// The way back after deleting, in the bar at the top where it covers nothing.
+    /// The way back after deleting clips or changing settings, in the bar at the top where it covers nothing.
     fn render_undo(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let undoable = self.undoable();
         if let Some(undoable) = undoable {
             self.last_undoable.set(undoable);
         }
-        let (count, seq) = self.last_undoable.get();
-        let label = if count == 1 {
-            "Clip deleted".to_string()
-        } else {
-            format!("{count} clips deleted")
+        let (done, seq) = self.last_undoable.get();
+        let label = match done {
+            Undo::Clips(1) => tr("Clip deleted", "Klip silindi").to_string(),
+            Undo::Clips(count) => tr!("{count} clips deleted", "{count} klip silindi"),
+            Undo::Settings => tr("Saved", "Kaydedildi").to_string(),
         };
         let time_left = div()
             .absolute()
@@ -1426,10 +1042,10 @@ impl RetraceApp {
             .bg(theme::bg_window())
             .child(div().text_sm().child(label))
             .child(
-                text_key("undo-delete-btn", "Undo")
+                text_key("undo-btn", tr("Undo", "Geri al"))
                     .tooltip("Ctrl+Z")
                     .text_color(theme::text_primary())
-                    .on_click(cx.listener(|this, _, _, cx| this.undo_delete(cx))),
+                    .on_click(cx.listener(|this, _, _, cx| this.undo(cx))),
             )
             .children(undoable.map(|_| {
                 time_left.with_animation(
@@ -1507,11 +1123,18 @@ impl RetraceApp {
             })
             .collect::<Vec<_>>();
 
-        let status = &self.state.connection_status;
-        let status_color = if matches!(status, ConnectionStatus::Error(_)) {
-            theme::hex(theme::ERROR_TEXT)
+        let off = self.state.connection_status == ConnectionStatus::Off;
+        // The other pages have this key next to what they say about the engine.
+        let status = if off && self.state.active_tab == AppTab::Clips {
+            text_key("nav-start-engine", Remedy::StartEngine.label())
+                .on_click(cx.listener(|this, _, _, cx| this.start_engine(cx)))
+                .into_any_element()
         } else {
-            theme::text_secondary()
+            div()
+                .text_size(px(13.0))
+                .text_color(theme::text_secondary())
+                .child(self.state.status_word())
+                .into_any_element()
         };
 
         div()
@@ -1549,19 +1172,15 @@ impl RetraceApp {
                     .children(tabs),
             )
             .child(self.render_undo(cx))
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .text_size(px(13.0))
-                    .text_color(status_color)
-                    .child(status.label().to_string()),
-            )
+            .children(render_trim_status(self, cx))
+            .child(div().flex_shrink_0().child(status))
     }
 }
 
 impl Render for RetraceApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         theme::apply_ui_config(&self.settings.draft.ui, cx);
+        self.follow_language(window, cx);
         self.viewport = window.viewport_size();
 
         if self.flight().is_none() {
@@ -1619,9 +1238,14 @@ impl Render for RetraceApp {
             self.section = (section, from);
         }
         self.thumbnails.begin_frame(window, cx);
-        let page_id = ("page", 2 * page.tab as usize + usize::from(page.grid));
+        let page_id = if self.setup_open {
+            ("setup", 0)
+        } else {
+            ("page", 2 * page.tab as usize + usize::from(page.grid))
+        };
 
         let content = match self.state.active_tab {
+            _ if self.setup_open => render_setup(self, cx).into_any_element(),
             _ if fullscreen => render_fullscreen_player(self, cx).into_any_element(),
             AppTab::Dashboard => render_dashboard(self, cx).into_any_element(),
             AppTab::Clips if page.grid => render_grid(self, cx).into_any_element(),
@@ -1650,7 +1274,7 @@ impl Render for RetraceApp {
             .font_family(theme::FONT)
             .font_features(theme::tabular_digits())
             .text_color(theme::text_primary())
-            .children((!fullscreen).then(|| self.render_top_nav(cx)))
+            .children((!fullscreen && !self.setup_open).then(|| self.render_top_nav(cx)))
             .child(
                 div()
                     .flex()
@@ -1673,30 +1297,6 @@ impl Render for RetraceApp {
                 self.flight()
                     .map(|flight| flight.render(self.video_bounds.clone(), theme::radius())),
             )
-    }
-}
-
-fn subscribe_setting_change(
-    cx: &mut Context<RetraceApp>,
-    entity: &Entity<InputState>,
-    apply: impl Fn(&mut SettingsEditorState, String) + 'static,
-) -> Subscription {
-    cx.subscribe(entity, move |this, input, event: &InputEvent, cx| {
-        if matches!(event, InputEvent::Change) {
-            let val = input.read(cx).value().to_string();
-            apply(&mut this.settings, val);
-            this.settings.refresh_validation();
-            cx.notify();
-        }
-    })
-}
-
-fn parse_optional_u32(raw: &str) -> Option<u32> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        // Invalid non-empty input maps to `Some(0)` so `validate_config` flags it clearly.
-        Some(trimmed.parse::<u32>().unwrap_or(0))
+            .children(self.closing.then(|| render_closing(self, cx)))
     }
 }

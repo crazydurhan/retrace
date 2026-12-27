@@ -10,6 +10,7 @@ use retrace_core::{
 };
 use retrace_media::{
     AudioExportMode, ClipDecoder, ClipMuxer, DecodedVideoFrame, LosslessTrimmer, Thumbnailer,
+    TrimProgress,
 };
 
 fn detect_h264_encoder() -> &'static str {
@@ -836,6 +837,69 @@ fn exact_trim_starts_at_the_requested_frame() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn trim_reports_progress_and_stops_without_leaving_a_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = generate_ffmpeg_fixture_mp4(dir.path(), "source.mp4", 4, 1);
+    let trim = |name: &str, exact, progress: &TrimProgress| {
+        LosslessTrimmer::trim(
+            &src,
+            &dir.path().join(name),
+            ClockUs(1_500_000),
+            ClockUs(3_000_000),
+            AudioExportMode::MuteAll,
+            exact,
+            progress,
+        )
+    };
+    for exact in [false, true] {
+        let progress = TrimProgress::default();
+        assert_eq!(progress.fraction(), 0.0);
+        let name = format!("done_{exact}.mp4");
+        trim(&name, exact, &progress).unwrap();
+        assert_eq!(progress.fraction(), 1.0);
+
+        let stopped = TrimProgress::default();
+        stopped.cancel();
+        let err = trim("stopped.mp4", exact, &stopped).unwrap_err();
+        assert!(matches!(err, RetraceError::Cancelled), "{err}");
+    }
+    let mut names: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["done_false.mp4", "done_true.mp4", "source.mp4"]);
+}
+
+#[test]
+fn a_missing_file_and_a_full_disk_are_told_apart() {
+    let dir = tempfile::tempdir().unwrap();
+    let err = ClipDecoder::open(&dir.path().join("gone.mp4"), false)
+        .map(drop)
+        .unwrap_err();
+    assert_eq!(err.code(), "NOT_FOUND");
+
+    #[cfg(target_os = "linux")]
+    {
+        let src = generate_ffmpeg_fixture_mp4(dir.path(), "source.mp4", 2, 1);
+        let dest = dir.path().join("trimmed.mp4");
+        let staged = dir.path().join("trimmed.mp4.retrace.tmp");
+        // Every write to this device fails as on a full disk.
+        std::os::unix::fs::symlink("/dev/full", &staged).unwrap();
+        let err = LosslessTrimmer::trim_clip(
+            &src,
+            &dest,
+            ClockUs(0),
+            ClockUs(1_000_000),
+            AudioExportMode::MuteAll,
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), "DISK_FULL", "{err}");
+        assert!(!dest.exists() && staged.symlink_metadata().is_err());
     }
 }
 

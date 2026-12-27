@@ -326,17 +326,13 @@ mod imp {
         pub(crate) fn open(path: &Path, prefer_d3d11va: bool) -> Result<Self, RetraceError> {
             init_ffmpeg()?;
 
-            let file_size_bytes = std::fs::metadata(path)
-                .map_err(|e| {
-                    RetraceError::Media(format!("cannot stat media file '{}': {e}", path.display()))
-                })?
-                .len();
+            let file_size_bytes = std::fs::metadata(path)?.len();
 
             let mut ictx = ffmpeg_next::format::input(path).map_err(|e| {
-                RetraceError::Media(format!(
-                    "failed to open media file '{}': {e}",
-                    path.display()
-                ))
+                av_err(
+                    e.into(),
+                    &format!("failed to open media file '{}'", path.display()),
+                )
             })?;
 
             // Locate primary video stream.

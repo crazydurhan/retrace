@@ -1,27 +1,40 @@
 //! Headless settings editor view-model (`Simple`/`Advanced` modes).
 //!
-//! Intentionally decoupled from GPUI rendering so validation, OS gating, hardware capability
-//! filtering, dirty tracking, hotkey chord capture, and 6-track audio routing logic can be
-//! tested without a display server or GPU via `cargo test -p retrace-ui`.
+//! Intentionally decoupled from GPUI rendering so validation, saving, OS gating, hardware
+//! capability filtering, hotkey chord capture, and 6-track audio routing logic can be tested
+//! without a display server or GPU via `cargo test -p retrace-ui`.
+
+use std::fmt::Display;
+use std::ops::RangeInclusive;
+use std::time::{Duration, Instant};
 
 use retrace_config::{
-    AudioMode, AudioSourceConfig, ConfigValidationError, MAX_AUDIO_TRACKS, RetraceConfig,
-    SettingsMode, validate_config,
+    AudioMode, AudioSourceConfig, BITRATE_KBPS_RANGE, CQP_RANGE, ConfigValidationError,
+    DURATION_SECS_RANGE, MAX_AUDIO_TRACKS, MAX_MEMORY_MB_RANGE, NOTIFICATION_DURATION_MS_RANGE,
+    RetraceConfig, SettingsMode, validate_config,
 };
 use retrace_core::{
     AudioDeviceInfo, EncoderBackendKind, EncoderCapability, GpuAdapterInfo, GpuVendor, MonitorInfo,
-    VideoCodec,
+    VideoCodec, tr,
 };
+use serde_json::Value;
 
-/// Tooltip and diagnostic message explaining the Windows OS requirement for Process Loopback.
-pub const PROCESS_LOOPBACK_MIN_OS_TOOLTIP: &str =
-    "Per-app audio capture requires Windows build 20348 or later, such as Windows 11.";
+use crate::trouble::Problem;
 
-/// Roadmap label displayed when an AMD GPU is detected in V1.
-pub const V1_1_AMD_AMF_LABEL: &str = "AMD AMF, planned";
+/// How long after a change it is saved, so that a quick series is saved once.
+const SAVE_DELAY: Duration = Duration::from_millis(500);
 
-/// Roadmap label displayed when an Intel GPU is detected in V1.
-pub const V1_1_INTEL_ONEVPL_LABEL: &str = "Intel oneVPL, planned";
+/// The same while the user types. Half a number may be valid, and a shorter replay length would
+/// drop what is in memory.
+const TYPING_DELAY: Duration = Duration::from_millis(2_500);
+
+/// Says which Windows can record the sound of one app.
+pub fn process_loopback_needs() -> &'static str {
+    tr(
+        "Recording the sound of one app needs Windows 11, or build 20348 or later.",
+        "Tek bir uygulamanın sesini kaydetmek için Windows 11 ya da en az 20348 derlemesi gerekir.",
+    )
+}
 
 /// The 8 settings sections rendered in the left navigation rail.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
@@ -50,34 +63,61 @@ impl SettingsSection {
         Self::Notifications,
     ];
 
-    /// Localized Turkish section title.
-    #[inline]
-    pub const fn label(self) -> &'static str {
+    /// Name of the section.
+    pub fn label(self) -> &'static str {
         match self {
-            Self::General => "General",
-            Self::Appearance => "Appearance",
-            Self::Video => "Video",
-            Self::Encoder => "Encoder",
-            Self::Audio => "Audio",
-            Self::ReplayBuffer => "Replay buffer",
-            Self::Hotkeys => "Hotkeys",
-            Self::Notifications => "Notifications",
+            Self::General => tr("General", "Genel"),
+            Self::Appearance => tr("Appearance", "Görünüm"),
+            Self::Video => tr("Video", "Video"),
+            Self::Encoder => tr("Encoder", "Kodlayıcı"),
+            Self::Audio => tr("Audio", "Ses"),
+            Self::ReplayBuffer => tr("Clips", "Klipler"),
+            Self::Hotkeys => tr("Shortcuts", "Kısayollar"),
+            Self::Notifications => tr("Notifications", "Bildirimler"),
         }
     }
 
-    /// Concise Turkish description shown beneath the section header.
-    #[inline]
-    pub const fn description(self) -> &'static str {
+    /// What the section is for.
+    pub fn description(self) -> &'static str {
         match self {
-            Self::General => "Startup behavior and system tray.",
-            Self::Appearance => "Surface, signal color, density, corners, and what the pages show.",
-            Self::Video => "Monitor, resolution, frame rate, and HDR conversion.",
-            Self::Encoder => "Hardware encoder, codec, rate control, and backend options.",
-            Self::Audio => "Single mixed track by default, or six tracks with per-app routing.",
-            Self::ReplayBuffer => "Replay length, memory limit, file format, and output folder.",
-            Self::Hotkeys => "Global hotkeys with a conflict check.",
-            Self::Notifications => "Corner notification and save sound.",
+            Self::General => tr(
+                "Language, startup, and updates.",
+                "Dil, başlangıç ve güncellemeler.",
+            ),
+            Self::Appearance => tr(
+                "Colors, density, corners, and what the pages show.",
+                "Renkler, sıklık, köşeler ve sayfalarda görünenler.",
+            ),
+            Self::Video => tr(
+                "Monitor, resolution, and frame rate.",
+                "Monitör, çözünürlük ve kare hızı.",
+            ),
+            Self::Encoder => tr(
+                "Graphics card, codec, and quality.",
+                "Ekran kartı, codec ve kalite.",
+            ),
+            Self::Audio => tr(
+                "One mixed track, or six separate ones.",
+                "Hepsi tek parçada ya da altı ayrı parçada.",
+            ),
+            Self::ReplayBuffer => tr(
+                "Length, folder, and file format.",
+                "Uzunluk, klasör ve dosya biçimi.",
+            ),
+            Self::Hotkeys => tr(
+                "Keys that work in every game and program.",
+                "Her oyunda ve programda çalışan tuşlar.",
+            ),
+            Self::Notifications => tr(
+                "What you see and hear when a clip is saved.",
+                "Klip kaydedilince çıkan bildirim ve ses.",
+            ),
         }
+    }
+
+    /// Whether a change here starts the recording anew.
+    pub fn restarts_recording(self) -> bool {
+        matches!(self, Self::Video | Self::Encoder | Self::Audio)
     }
 
     /// Config validation field prefix belonging to this section.
@@ -245,8 +285,12 @@ pub struct SettingsEditorState {
     pub dirty: bool,
     /// `true` while an `IpcRequest::UpdateConfig` request is awaiting engine acknowledgement.
     pub save_in_flight: bool,
-    /// Inline confirmation or error notice rendered in the sticky bottom bar.
-    pub status_notice: Option<(bool, String)>,
+    /// When to look whether there is something to save.
+    save_at: Option<Instant>,
+    /// Settings that were not taken, so that they are not sent over and over.
+    rejected: Option<RetraceConfig>,
+    /// Why the last change did not work.
+    pub problem: Option<Problem>,
 }
 
 impl SettingsEditorState {
@@ -264,37 +308,120 @@ impl SettingsEditorState {
             validation_errors: Vec::new(),
             dirty: false,
             save_in_flight: false,
-            status_notice: None,
+            save_at: None,
+            rejected: None,
+            problem: None,
         };
         editor.refresh_validation();
         editor
     }
 
-    /// Updates `saved` from an engine config snapshot without clobbering a dirty user draft.
+    /// Takes over the settings that the engine uses, and keeps what the user changed since.
     pub fn hydrate_from_engine(&mut self, cfg: RetraceConfig) {
-        self.saved = cfg.clone();
-        if !self.dirty {
-            self.draft = cfg;
-            self.refresh_validation();
+        self.draft = if self.dirty {
+            merge(&self.saved, &self.draft, &cfg).unwrap_or_else(|| self.draft.clone())
         } else {
-            self.sync_dirty();
+            cfg.clone()
+        };
+        self.saved = cfg;
+        self.refresh_validation();
+    }
+
+    /// Notes that the user changed `draft`, which is saved in a moment.
+    pub fn changed(&mut self) {
+        self.save_in(SAVE_DELAY);
+    }
+
+    /// Notes that the user changed `draft` by typing. It is saved when they stop.
+    pub fn typed(&mut self) {
+        self.save_in(TYPING_DELAY);
+    }
+
+    fn save_in(&mut self, delay: Duration) {
+        self.problem = None;
+        self.refresh_validation();
+        self.save_at = Some(Instant::now() + delay);
+    }
+
+    /// Saves the last change without waiting for more.
+    pub fn save_now(&mut self) {
+        if self.save_at.is_some() {
+            self.save_at = Some(Instant::now());
         }
     }
 
-    /// Marks an `UpdateConfig` request as persisted by `retrace-engine`.
-    ///
-    /// Keeps `dirty = true` if the user continued editing `draft` while the save was in flight.
-    pub fn mark_saved(&mut self, committed: RetraceConfig) {
-        self.save_in_flight = false;
-        self.saved = committed;
-        self.sync_dirty();
-        self.status_notice = Some((false, "Settings saved and applied.".to_string()));
+    /// The settings to save at `now`, if there are any. Values that are not valid yet are left as
+    /// they were saved.
+    pub fn due(&mut self, now: Instant) -> Option<RetraceConfig> {
+        if self.save_in_flight || self.save_at.is_none_or(|at| now < at) {
+            return None;
+        }
+        self.save_at = None;
+        let config = self.savable()?;
+        (config != self.saved && Some(&config) != self.rejected.as_ref()).then_some(config)
     }
 
-    /// Clears `save_in_flight` and surfaces a save failure notice.
-    pub fn mark_save_failed(&mut self, message: impl Into<String>) {
+    /// Puts back what was saved for every value that is not valid.
+    pub fn drop_invalid(&mut self) {
+        self.draft = self.savable().unwrap_or_else(|| self.saved.clone());
+        self.refresh_validation();
+    }
+
+    fn savable(&self) -> Option<RetraceConfig> {
+        let mut config = self.draft.clone();
+        // Values that are only wrong together with others are put back with everything around them.
+        for whole_group in [false, true] {
+            let Err(errors) = validate_config(&config) else {
+                return Some(config);
+            };
+            let mut value = serde_json::to_value(&config).ok()?;
+            let saved = serde_json::to_value(&self.saved).ok()?;
+            for error in &errors {
+                let field = error.field.as_str();
+                if whole_group {
+                    let group = field.split_once('.').map_or(field, |(group, _)| group);
+                    put_back(&mut value, &saved, group);
+                } else {
+                    put_back(&mut value, &saved, field);
+                    if let Some(partner) = partner(field) {
+                        put_back(&mut value, &saved, partner);
+                    }
+                }
+            }
+            config = serde_json::from_value(value).ok()?;
+        }
+        validate_config(&config).is_ok().then_some(config)
+    }
+
+    /// Notes that `committed` is saved, and returns the settings before that.
+    ///
+    /// Keeps `dirty = true` if the user continued editing `draft` while the save was in flight.
+    pub fn mark_saved(&mut self, committed: RetraceConfig) -> RetraceConfig {
         self.save_in_flight = false;
-        self.status_notice = Some((true, message.into()));
+        self.rejected = None;
+        let before = std::mem::replace(&mut self.saved, committed);
+        self.sync_dirty();
+        before
+    }
+
+    /// Notes that `config` was not taken, and why.
+    pub fn mark_save_rejected(&mut self, config: RetraceConfig, problem: Problem) {
+        self.save_in_flight = false;
+        self.rejected = Some(config);
+        self.problem = Some(problem);
+    }
+
+    /// Notes that nobody knows whether the settings arrived, so they are sent again.
+    pub fn mark_save_lost(&mut self) {
+        self.save_in_flight = false;
+        self.save_at = Some(Instant::now());
+    }
+
+    /// Goes back to `config`, but keeps what the user changed since the last save.
+    pub fn restore(&mut self, config: RetraceConfig) {
+        self.draft = merge(&self.saved, &self.draft, &config).unwrap_or(config);
+        self.changed();
+        self.save_now();
     }
 
     /// Updates discovered hardware capabilities and refreshes OS Process Loopback gating.
@@ -318,46 +445,20 @@ impl SettingsEditorState {
         };
     }
 
-    /// Validates `draft` before sending `IpcRequest::UpdateConfig` over IPC.
-    pub fn validate_before_apply(&mut self) -> Result<&RetraceConfig, &[ConfigValidationError]> {
-        self.refresh_validation();
-        if self.validation_errors.is_empty() {
-            Ok(&self.draft)
-        } else {
-            Err(&self.validation_errors)
-        }
-    }
-
-    /// Returns `true` when the engine is connected, initial config is hydrated, and no save is
-    /// currently in flight (preventing unhydrated defaults from overwriting `config.toml`).
-    #[inline]
-    pub fn can_save_to_engine(&self, connected: bool, config_loaded: bool) -> bool {
-        connected && config_loaded && !self.save_in_flight
-    }
-
-    /// Returns `true` when `Save & Apply` should be enabled.
-    #[inline]
-    pub fn can_apply(&self, connected: bool, config_loaded: bool) -> bool {
-        self.can_save_to_engine(connected, config_loaded) && self.dirty
-    }
-
-    /// Returns the first validation error matching `field_prefix` on exact or `.`/`[` boundaries.
-    pub fn field_error(&self, field_prefix: &str) -> Option<&str> {
-        if let Some(exact) = self
-            .validation_errors
+    /// Says how to correct the first invalid value at `field_prefix` or below it.
+    pub fn field_error(&self, field_prefix: &str) -> Option<String> {
+        let errors = &self.validation_errors;
+        let below = |error: &&ConfigValidationError| {
+            error
+                .field
+                .strip_prefix(field_prefix)
+                .is_some_and(|rest| rest.starts_with('.') || rest.starts_with('['))
+        };
+        errors
             .iter()
-            .find(|e| e.field == field_prefix)
-        {
-            return Some(exact.message.as_str());
-        }
-        self.validation_errors
-            .iter()
-            .find(|e| {
-                e.field
-                    .strip_prefix(field_prefix)
-                    .is_some_and(|rest| rest.starts_with('.') || rest.starts_with('['))
-            })
-            .map(|e| e.message.as_str())
+            .find(|error| error.field == field_prefix)
+            .or_else(|| errors.iter().find(below))
+            .map(explain_field)
     }
 
     /// Counts active validation errors belonging to `section`.
@@ -383,13 +484,13 @@ impl SettingsEditorState {
     /// Switches between `Simple` and `Advanced` modes.
     pub fn set_settings_mode(&mut self, mode: SettingsMode) {
         self.draft.settings_mode = mode;
-        self.sync_dirty();
+        self.changed();
     }
 
     /// Switches audio mode between `SingleMix` and `MultiTrack`.
     pub fn set_audio_mode(&mut self, mode: AudioMode) {
         self.draft.audio.mode = mode;
-        self.refresh_validation();
+        self.changed();
     }
 
     /// Returns `true` when the 6-track routing matrix and Process Loopback controls should show.
@@ -504,18 +605,18 @@ impl SettingsEditorState {
         if self.process_loopback_supported {
             None
         } else {
-            Some(PROCESS_LOOPBACK_MIN_OS_TOOLTIP)
+            Some(process_loopback_needs())
         }
     }
 
-    /// Returns the user-facing Turkish label for an encoder backend, surfacing V1.1 roadmap notes
-    /// for native AMD AMF and Intel oneVPL.
-    #[inline]
+    /// Name of an encoder backend. AMD AMF and Intel oneVPL are planned for V1.1.
     pub fn encoder_backend_label(kind: EncoderBackendKind, vendor: GpuVendor) -> &'static str {
         match (kind, vendor) {
-            (EncoderBackendKind::NvencNative, _) => "NVENC (Native)",
-            (EncoderBackendKind::AmfNative, _) => V1_1_AMD_AMF_LABEL,
-            (EncoderBackendKind::OneVplNative, _) => V1_1_INTEL_ONEVPL_LABEL,
+            (EncoderBackendKind::NvencNative, _) => "NVENC",
+            (EncoderBackendKind::AmfNative, _) => tr("AMD AMF, planned", "AMD AMF, planlanıyor"),
+            (EncoderBackendKind::OneVplNative, _) => {
+                tr("Intel oneVPL, planned", "Intel oneVPL, planlanıyor")
+            }
             (EncoderBackendKind::MediaFoundationHmft, GpuVendor::Nvidia) => {
                 "Media Foundation HMFT (NVIDIA)"
             }
@@ -543,11 +644,14 @@ impl SettingsEditorState {
     /// Appends a per-application WASAPI Process Loopback include source when OS-supported.
     pub fn add_app_process_include(&mut self, process_name: String) -> Result<(), &'static str> {
         if !self.process_loopback_supported {
-            return Err(PROCESS_LOOPBACK_MIN_OS_TOOLTIP);
+            return Err(process_loopback_needs());
         }
         let trimmed = process_name.trim();
         if trimmed.is_empty() {
-            return Err("Enter an app process name (e.g. Chat.exe).");
+            return Err(tr(
+                "Enter the program's file name, such as Chat.exe.",
+                "Programın dosya adını yaz, örneğin Chat.exe.",
+            ));
         }
         let duplicate = self.draft.audio.sources.iter().any(|src| {
             matches!(
@@ -557,7 +661,7 @@ impl SettingsEditorState {
             )
         });
         if duplicate {
-            return Err("This app is already an audio source.");
+            return Err(tr("This app is already there.", "Bu uygulama zaten var."));
         }
         let mut tracks = [false; MAX_AUDIO_TRACKS];
         tracks[0] = true;
@@ -570,7 +674,7 @@ impl SettingsEditorState {
                 muted: false,
                 tracks,
             });
-        self.refresh_validation();
+        self.changed();
         Ok(())
     }
 
@@ -582,11 +686,14 @@ impl SettingsEditorState {
         match self.draft.audio.sources.get(source_idx) {
             Some(AudioSourceConfig::AppProcessInclude { .. }) => {
                 self.draft.audio.sources.remove(source_idx);
-                self.refresh_validation();
+                self.changed();
                 Ok(())
             }
-            Some(_) => Err("The main system audio and microphone sources cannot be removed."),
-            None => Err("Audio source not found."),
+            Some(_) => Err(tr(
+                "System audio and the microphone cannot be removed.",
+                "Sistem sesi ve mikrofon çıkarılamaz.",
+            )),
+            None => Err(tr("This source is gone.", "Bu kaynak artık yok.")),
         }
     }
 
@@ -603,7 +710,7 @@ impl SettingsEditorState {
             .filter(|s| !s.is_empty());
 
         if normalized.is_some() && !self.process_loopback_supported {
-            return Err(PROCESS_LOOPBACK_MIN_OS_TOOLTIP);
+            return Err(process_loopback_needs());
         }
 
         let mut assigned = false;
@@ -623,9 +730,12 @@ impl SettingsEditorState {
             }
         }
         if !assigned {
-            return Err("Desktop audio source not found.");
+            return Err(tr(
+                "There is no system audio to leave it out of.",
+                "Çıkarılacak bir sistem sesi yok.",
+            ));
         }
-        self.refresh_validation();
+        self.changed();
         Ok(())
     }
 
@@ -637,7 +747,7 @@ impl SettingsEditorState {
         if let Some(source) = self.draft.audio.sources.get_mut(source_idx) {
             let slot = &mut source.tracks_mut()[track_idx];
             *slot = !*slot;
-            self.refresh_validation();
+            self.changed();
         }
     }
 
@@ -649,7 +759,7 @@ impl SettingsEditorState {
                 | AudioSourceConfig::Microphone { muted: m, .. }
                 | AudioSourceConfig::AppProcessInclude { muted: m, .. } => *m = muted,
             }
-            self.refresh_validation();
+            self.changed();
         }
     }
 
@@ -661,7 +771,7 @@ impl SettingsEditorState {
                 | AudioSourceConfig::Microphone { gain_db: g, .. }
                 | AudioSourceConfig::AppProcessInclude { gain_db: g, .. } => *g = gain_db,
             }
-            self.refresh_validation();
+            self.changed();
         }
     }
 
@@ -673,7 +783,7 @@ impl SettingsEditorState {
                 | AudioSourceConfig::Microphone { device_id: id, .. } => *id = device_id,
                 AudioSourceConfig::AppProcessInclude { .. } => {}
             }
-            self.refresh_validation();
+            self.changed();
         }
     }
 
@@ -683,25 +793,19 @@ impl SettingsEditorState {
             self.draft.audio.sources.get_mut(source_idx)
         {
             *noise_gate_db = gate_db;
-            self.refresh_validation();
+            self.changed();
         }
     }
 
-    /// Reverts `draft` back to the last confirmed `saved` configuration.
-    pub fn reset_draft(&mut self) {
-        self.draft = self.saved.clone();
-        self.validation_errors.clear();
-        self.dirty = false;
-        self.status_notice = None;
-    }
-
-    /// Returns a compact Turkish display name for an audio source row.
+    /// Name of an audio source.
     pub fn audio_source_label(source: &AudioSourceConfig) -> String {
         match source {
-            AudioSourceConfig::DesktopLoopback { .. } => "System audio".to_string(),
-            AudioSourceConfig::Microphone { .. } => "Microphone".to_string(),
+            AudioSourceConfig::DesktopLoopback { .. } => {
+                tr("System audio", "Sistem sesi").to_string()
+            }
+            AudioSourceConfig::Microphone { .. } => tr("Microphone", "Mikrofon").to_string(),
             AudioSourceConfig::AppProcessInclude { process_name, .. } => {
-                format!("App: {process_name}")
+                tr!("App: {process_name}", "Uygulama: {process_name}")
             }
         }
     }
@@ -728,6 +832,95 @@ impl SettingsEditorState {
             .replace("{app}", "Valorant");
         format!("{rendered}.{}", self.draft.replay.container.extension())
     }
+}
+
+/// The value that decides whether the one at `field` is valid, if there is one.
+fn partner(field: &str) -> Option<&'static str> {
+    match field {
+        "video.output_width" => Some("video.output_height"),
+        "video.output_height" => Some("video.output_width"),
+        "encoder.max_bitrate_kbps" => Some("encoder.bitrate_kbps"),
+        _ => None,
+    }
+}
+
+/// Puts the saved value back at `field`, or at the closest part around it that both have.
+fn put_back(draft: &mut Value, saved: &Value, field: &str) {
+    let (name, rest) = field.split_once(['.', '[']).unwrap_or((field, ""));
+    match (draft.get_mut(name), saved.get(name)) {
+        (Some(draft), Some(saved)) if !name.is_empty() => put_back(draft, saved, rest),
+        _ => *draft = saved.clone(),
+    }
+}
+
+/// `theirs` with everything that differs between `base` and `mine` taken from `mine`.
+fn merge(
+    base: &RetraceConfig,
+    mine: &RetraceConfig,
+    theirs: &RetraceConfig,
+) -> Option<RetraceConfig> {
+    fn merged(base: &Value, mine: Value, theirs: Value) -> Value {
+        match (mine, theirs) {
+            (Value::Object(mine), Value::Object(mut theirs)) => {
+                for (name, mine) in mine {
+                    let base = base.get(&name).unwrap_or(&Value::Null);
+                    let value = match theirs.remove(&name) {
+                        Some(theirs) => merged(base, mine, theirs),
+                        None => mine,
+                    };
+                    theirs.insert(name, value);
+                }
+                Value::Object(theirs)
+            }
+            (mine, theirs) => {
+                if mine == *base {
+                    theirs
+                } else {
+                    mine
+                }
+            }
+        }
+    }
+    let value = |config| serde_json::to_value(config).ok();
+    serde_json::from_value(merged(&value(base)?, value(mine)?, value(theirs)?)).ok()
+}
+
+/// Says what the field takes.
+fn explain_field(error: &ConfigValidationError) -> String {
+    fn range<T: Display + PartialOrd>(range: RangeInclusive<T>, unit: &str) -> String {
+        let (from, to) = (range.start(), range.end());
+        tr!(
+            "Enter {from} to {to}{unit}.",
+            "{from} ile {to}{unit} arası yaz."
+        )
+    }
+    let text = match error.field.as_str() {
+        "replay.duration_secs" => return range(DURATION_SECS_RANGE, tr(" seconds", " saniye")),
+        "replay.max_memory_mb" => return range(MAX_MEMORY_MB_RANGE, " MB"),
+        "encoder.cqp" => return range(CQP_RANGE, ""),
+        "encoder.bitrate_kbps" => return range(BITRATE_KBPS_RANGE, " kbps"),
+        "notifications.duration_ms" => return range(NOTIFICATION_DURATION_MS_RANGE, " ms"),
+        "encoder.max_bitrate_kbps" => tr(
+            "Enter at least the bitrate above, and at most 200000. Leave it empty for the default.",
+            "En az yukarıdaki bit hızı, en çok 200000 yaz. Varsayılan için boş bırak.",
+        ),
+        "video.output_width" | "video.output_height" => tr(
+            "Enter even numbers for both width and height, or leave both empty.",
+            "Genişlik ve yüksekliğin ikisine de çift sayı yaz ya da ikisini de boş bırak.",
+        ),
+        "replay.output_dir" => tr("Choose a folder.", "Bir klasör seç."),
+        "replay.filename_template" => tr(
+            "File names cannot be empty or contain \\ / : * ? \" < > |",
+            "Dosya adı boş olamaz ve şunları içeremez: \\ / : * ? \" < > |",
+        ),
+        field if field.starts_with("hotkeys.") => tr(
+            "Another shortcut here already has these keys.",
+            "Bu tuşlar buradaki başka bir kısayolda.",
+        ),
+        // The page offers only valid values for the rest.
+        _ => return error.message.clone(),
+    };
+    text.to_string()
 }
 
 /// Which global hotkey binding slot is currently listening for a key press.

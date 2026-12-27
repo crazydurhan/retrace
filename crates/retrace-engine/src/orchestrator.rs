@@ -11,8 +11,8 @@ use retrace_buffer::ReplayRingBuffer;
 use retrace_config::{ConfigStore, RetraceConfig, validate_config};
 use retrace_core::{
     AudioDeviceInfo, AudioTrackMetadata, CodecExtradata, EncodedAudioPacket, EncodedVideoPacket,
-    EncoderBackendKind, EncoderCapability, GpuAdapterInfo, MonitorInfo, Notifier, ReplayState,
-    RetraceError, SaveNotification, VideoCodec,
+    EncoderBackendKind, EncoderCapability, GpuAdapterInfo, Language, MonitorInfo, Notifier,
+    ReplayState, RetraceError, SaveNotification, VideoCodec, set_language, tr,
 };
 use retrace_gallery::GalleryStore;
 use retrace_ipc::{
@@ -224,6 +224,11 @@ impl EngineState {
         tel
     }
 
+    fn is_stopped(&self) -> bool {
+        let telemetry = self.telemetry.read().unwrap_or_else(|e| e.into_inner());
+        telemetry.state == ReplayState::Stopped
+    }
+
     fn set_replay_state(&self, state: ReplayState, detail: Option<String>) {
         let changed = {
             let mut tel = self.telemetry.write().unwrap_or_else(|e| e.into_inner());
@@ -299,7 +304,7 @@ impl EngineState {
             } else {
                 ReplayState::Error
             };
-            self.set_replay_state(revert_state, Some(err.to_string()));
+            self.set_replay_state(revert_state, Some(err.explain()));
             return Err(err);
         }
         Ok(())
@@ -357,8 +362,11 @@ impl EngineState {
         }
 
         if let Err(err) = ConfigStore::save_atomic(&self.config_path, &new_cfg) {
-            return Err(("CONFIG_SAVE_FAILED".to_string(), err.to_string()));
+            tracing::warn!(error = %err, "settings not saved");
+            let err = RetraceError::from(err);
+            return Err((err.code().to_string(), err.explain()));
         }
+        set_language(Language::from_setting(&new_cfg.general.language));
 
         {
             let mut cfg_guard = self.config.write().unwrap_or_else(|e| e.into_inner());
@@ -378,7 +386,8 @@ impl EngineState {
         }
 
         if let Err(err) = self.hardware.apply_config(&new_cfg) {
-            return Err(("APPLY_CONFIG_FAILED".to_string(), err.to_string()));
+            tracing::warn!(error = %err, "settings saved but not applied");
+            return Err(("APPLY_CONFIG_FAILED".to_string(), err.explain()));
         }
 
         Ok(())
@@ -391,8 +400,9 @@ impl EngineState {
         match self.save_replay_inner(duration_override_secs).await {
             Ok(saved) => Ok(saved),
             Err(err) => {
+                tracing::warn!(error = %err, "clip not saved");
                 self.notifier
-                    .notify_error("Clip not saved", &err.to_string());
+                    .notify_error(tr("Clip not saved", "Klip kaydedilemedi"), &err.explain());
                 Err(err)
             }
         }
@@ -444,7 +454,13 @@ impl EngineState {
         // O(1) Arc-cloned snapshot so capture/encode threads are never stalled during disk I/O.
         let snapshot = {
             let rb = self.ring_buffer.lock().unwrap_or_else(|e| e.into_inner());
-            rb.snapshot(requested_secs)?
+            rb.snapshot(requested_secs)
+        };
+        let snapshot = match snapshot {
+            Err(RetraceError::NoKeyframeAvailable) if self.is_stopped() => {
+                return Err(RetraceError::NotRecording);
+            }
+            snapshot => snapshot?,
         };
 
         let hardware = Arc::clone(&self.hardware);
@@ -1128,21 +1144,5 @@ async fn dispatch_request(state: &Arc<EngineState>, request: IpcRequest) -> IpcR
 }
 
 fn error_to_ipc_response(err: &RetraceError) -> IpcResponse {
-    let code = match err {
-        RetraceError::NoKeyframeAvailable => "NO_KEYFRAME",
-        RetraceError::InvalidArgument(_) => "INVALID_ARGUMENT",
-        RetraceError::Config(_) => "INVALID_CONFIG",
-        RetraceError::HotkeyConflict(_) => "HOTKEY_CONFLICT",
-        RetraceError::Media(_) => "MEDIA_ERROR",
-        RetraceError::Gallery(_) => "GALLERY_ERROR",
-        RetraceError::Capture(_) => "CAPTURE_ERROR",
-        RetraceError::Encoder(_) => "ENCODER_ERROR",
-        RetraceError::Audio(_) => "AUDIO_ERROR",
-        RetraceError::Unsupported(_) => "UNSUPPORTED",
-        RetraceError::DeferredToV1_1(_) => "DEFERRED_TO_V1_1",
-        RetraceError::DeviceLost => "DEVICE_LOST",
-        RetraceError::Ipc(_) => "IPC_ERROR",
-        RetraceError::Io(_) => "IO_ERROR",
-    };
-    IpcResponse::error(code, err.to_string())
+    IpcResponse::error(err.code(), err.explain())
 }
