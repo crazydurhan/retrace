@@ -59,6 +59,14 @@ english.DiskFull=There is not enough free space on the disk. Make some room and 
 turkish.DiskFull=Diskte yeterli boş yer yok. Biraz yer açıp yeniden dene. Hiçbir şey değiştirilmedi.
 english.FileInUse=Another program uses this file: %1%nClose it and try again. Nothing was changed.
 turkish.FileInUse=Bu dosyayı başka bir program kullanıyor: %1%nOnu kapatıp yeniden dene. Hiçbir şey değiştirilmedi.
+english.Opening=Opening Retrace
+turkish.Opening=Retrace açılıyor
+english.RemoveQuestion=Remove Retrace from this computer? Your saved clips stay.
+turkish.RemoveQuestion=Retrace bu bilgisayardan kaldırılsın mı? Kaydettiğin klipler kalır.
+english.RemoveSettings=Delete your settings and the data of the clip gallery too? Your saved clips stay.
+turkish.RemoveSettings=Ayarların ve klip galerisinin verileri de silinsin mi? Kaydettiğin klipler kalır.
+english.Removed=Retrace is removed.
+turkish.Removed=Retrace kaldırıldı.
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
@@ -68,22 +76,23 @@ Name: "autostart"; Description: "{cm:AutostartTask}"; GroupDescription: "{cm:Sta
 ; The window that asks and shows the progress, see OpenOwnWindow. These are the files from below and
 ; are in the installer only once. They stand first because everything before them would have to be
 ; unpacked too.
+Source: "images\mark-*.bmp"; Flags: dontcopy
 Source: "{#StagingDir}\{#UiExe}"; Flags: dontcopy
 Source: "{#StagingDir}\*.dll"; Flags: dontcopy
 
 ; Retrace binaries
-Source: "{#StagingDir}\{#EngineExe}"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#StagingDir}\{#UiExe}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StagingDir}\{#EngineExe}"; DestDir: "{app}"; Flags: ignoreversion; Check: IsWanted
+Source: "{#StagingDir}\{#UiExe}"; DestDir: "{app}"; Flags: ignoreversion; Check: IsWanted
 
 ; Dynamically linked LGPL-2.1+ FFmpeg runtime DLLs (audited by bundle-windows.ps1)
-Source: "{#StagingDir}\avcodec-*.dll"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#StagingDir}\avformat-*.dll"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#StagingDir}\avutil-*.dll"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#StagingDir}\swresample-*.dll"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#StagingDir}\swscale-*.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StagingDir}\avcodec-*.dll"; DestDir: "{app}"; Flags: ignoreversion; Check: IsWanted
+Source: "{#StagingDir}\avformat-*.dll"; DestDir: "{app}"; Flags: ignoreversion; Check: IsWanted
+Source: "{#StagingDir}\avutil-*.dll"; DestDir: "{app}"; Flags: ignoreversion; Check: IsWanted
+Source: "{#StagingDir}\swresample-*.dll"; DestDir: "{app}"; Flags: ignoreversion; Check: IsWanted
+Source: "{#StagingDir}\swscale-*.dll"; DestDir: "{app}"; Flags: ignoreversion; Check: IsWanted
 
 ; License notices (includes full GNU LGPL v2.1 text for FFmpeg)
-Source: "{#StagingDir}\LICENSES\*"; DestDir: "{app}\LICENSES"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#StagingDir}\LICENSES\*"; DestDir: "{app}\LICENSES"; Flags: ignoreversion recursesubdirs createallsubdirs; Check: IsWanted
 
 [Icons]
 Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#UiExe}"; Comment: "Instant replay for Windows"
@@ -109,6 +118,12 @@ const
   { More than Retrace takes, as the old files are still there while the new ones are written. }
   FreeBytesNeeded = 400 * 1024 * 1024;
   UninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{8F3B4D92-6A7C-4E15-9B2D-7C8E4F1A2B30}_is1';
+  { Exists while files are being replaced. }
+  InstallingMutex = 'Local\RetraceInstalling';
+  { Exists while the window of the setup is there. }
+  WindowMutex = 'Local\RetraceSetupWindow';
+  { The window hides the card with this title. See crates/retrace-ui/src/installer.rs. }
+  OpeningTitle = 'Retrace Setup is opening';
   StartupApprovedKey = 'Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run';
 
 var
@@ -119,6 +134,11 @@ var
   { File in which the window of Retrace reads how far the installation is. }
   Report: String;
   ReportedPercent: Integer;
+  Cancelled: Boolean;
+  Opening: TSetupForm;
+  { For the uninstaller. }
+  AskedInWindow: Boolean;
+  Answer: AnsiString;
 
 function FindWindow(ClassName, WindowName: String): HWND;
   external 'FindWindowW@user32.dll stdcall';
@@ -196,6 +216,15 @@ begin
   end;
 end;
 
+{ Asked before each file. The window cancels the first installation with a file. Setup cannot stop
+  halfway when it is silent, so it skips the rest and then uninstalls what is there. }
+function IsWanted(): Boolean;
+begin
+  if not Cancelled and not IsUpgrade and (Report <> '') then
+    Cancelled := FileExists(Report + '.cancel');
+  Result := not Cancelled;
+end;
+
 procedure CurInstallProgressChanged(CurProgress, MaxProgress: Integer);
 var
   Percent: Integer;
@@ -210,27 +239,95 @@ begin
   end;
 end;
 
+{ Unpacking the window and starting it can take some seconds. This card is there at once. }
+procedure ShowOpening(const HasPicture: Boolean);
+var
+  Text: TNewStaticText;
+  Picture: TBitmapImage;
+  Left, Size: Integer;
+begin
+  Opening := CreateCustomForm(ScaleX(280), ScaleY(76), False, False);
+  Opening.Caption := OpeningTitle;
+  Opening.BorderStyle := bsNone;
+  { Again, as the first size had a border. }
+  Opening.ClientWidth := ScaleX(280);
+  Opening.ClientHeight := ScaleY(76);
+  Opening.Color := $00262420;
+  Opening.Position := poScreenCenter;
+  Left := ScaleX(24);
+  if HasPicture then
+  begin
+    { The largest that fits. }
+    Size := 64;
+    while (Size > 32) and (Size > ScaleX(32)) do
+      Size := Size - 16;
+    ExtractTemporaryFile(Format('mark-%d.bmp', [Size]));
+    Picture := TBitmapImage.Create(Opening);
+    Picture.Parent := Opening;
+    Picture.Bitmap.LoadFromFile(ExpandConstant(Format('{tmp}\mark-%d.bmp', [Size])));
+    Picture.SetBounds(Left, (Opening.ClientHeight - Size) div 2, Size, Size);
+    Left := Left + Size + ScaleX(16);
+  end;
+  Text := TNewStaticText.Create(Opening);
+  Text.Parent := Opening;
+  Text.Caption := CustomMessage('Opening');
+  Text.Font.Color := $00E2E9E8;
+  Text.Font.Size := 12;
+  Text.Color := Opening.Color;
+  Text.Left := Left;
+  Text.Top := (Opening.ClientHeight - Text.Height) div 2;
+  Opening.Show;
+  Opening.Refresh;
+end;
+
+procedure HideOpening();
+begin
+  if Opening <> nil then
+  begin
+    Opening.Free;
+    Opening := nil;
+  end;
+end;
+
 { Someone who does not see anything at once may open the installer twice. }
-function BringToFront(const Title: String): Boolean;
+function BringToFront(const ClassName, Title: String): Boolean;
 var
   Wnd: HWND;
 begin
-  { The class keeps folders of that name out, which have windows too. }
-  Wnd := FindWindow('Zed::Window', Title);
+  Wnd := FindWindow(ClassName, Title);
   Result := Wnd <> 0;
   if Result then
     SetForegroundWindow(Wnd);
+end;
+
+function BringWindowToFront(): Boolean;
+begin
+  { The first class keeps folders of that name out, which have windows too. }
+  Result := BringToFront('Zed::Window', 'Retrace Setup')
+    or BringToFront('Zed::Window', 'Retrace kurulumu')
+    or BringToFront('Zed::Window', 'Remove Retrace')
+    or BringToFront('Zed::Window', 'Retrace''i kaldır')
+    or BringToFront('TSetupForm', OpeningTitle);
+end;
+
+function InstalledVersion(): String;
+begin
+  Result := '';
+  RegQueryStringValue(HKEY_CURRENT_USER, UninstallKey, 'DisplayVersion', Result);
 end;
 
 { Shows Retrace's own window in place of these pages. It runs this installer again, silently.
   Returns False if the window could not be shown, for example because of an old graphics driver. }
 function OpenOwnWindow(): Boolean;
 var
-  Exe, Installed: String;
+  Exe, Folder: String;
   ResultCode: Integer;
 begin
   Result := False;
   try
+    ShowOpening(True);
+    { An update may be running. Its files and this window would get in each other's way. }
+    WaitForMutex(InstallingMutex, 60000);
     ExtractTemporaryFiles('{tmp}\*');
   except
     Log('Could not unpack the window: ' + GetExceptionMessage);
@@ -240,13 +337,21 @@ begin
   Exe := ExpandConstant('{tmp}\retrace-setup.exe');
   if not RenameFile(ExpandConstant('{tmp}\{#UiExe}'), Exe) then
     Exit;
-  Installed := '';
-  RegQueryStringValue(HKEY_CURRENT_USER, UninstallKey, 'DisplayVersion', Installed);
-  if not Exec(Exe, '--setup ' + AddQuotes(ExpandConstant('{srcexe}')) + ' "' + Installed + '"',
+  if not Exec(Exe, '--setup ' + AddQuotes(ExpandConstant('{srcexe}')) + ' "' + InstalledVersion() + '"',
     '', SW_SHOWNORMAL, ewWaitUntilTerminated, ResultCode) then
     Exit;
   Log(Format('The window ended with %d', [ResultCode]));
   Result := ResultCode = 0;
+  if Result or not CheckForMutexes(InstallingMutex) then
+    Exit;
+
+  { The window is gone, but the installation that it started is not. If that one ends well, there
+    is nothing left to ask. }
+  WaitForMutex(InstallingMutex, 300000);
+  Folder := '';
+  RegQueryStringValue(HKEY_CURRENT_USER, UninstallKey, 'InstallLocation', Folder);
+  Result := (InstalledVersion() = '{#AppVersion}') and
+    Exec(AddBackslash(Folder) + '{#UiExe}', '', '', SW_SHOWNORMAL, ewNoWait, ResultCode);
 end;
 
 function InitializeSetup(): Boolean;
@@ -258,7 +363,8 @@ begin
   { CLASSIC=1 is the way out if the window opens but cannot be read. }
   if WizardSilent() or (ExpandConstant('{param:CLASSIC|0}') = '1') then
     Exit;
-  Result := not (BringToFront('Retrace Setup') or BringToFront('Retrace kurulumu') or OpenOwnWindow());
+  Result := not (BringWindowToFront() or OpenOwnWindow());
+  HideOpening();
 end;
 
 { On an upgrade, show the current autostart choice, which may have been changed in the app since. }
@@ -284,7 +390,11 @@ procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if (CurStep = ssPostInstall) and not WizardIsTaskSelected('autostart') and not WizardSilent() then
     RegDeleteValue(HKEY_CURRENT_USER, '{#RunRegKey}', '{#AppName}');
-  if CurStep = ssDone then
+  { Windows removes Retrace with this. The usual one asks in windows that look nothing like it. }
+  if CurStep = ssPostInstall then
+    RegWriteStringValue(HKEY_CURRENT_USER, UninstallKey, 'UninstallString',
+      AddQuotes(ExpandConstant('{uninstallexe}')) + ' /VERYSILENT /ASK=1');
+  if (CurStep = ssDone) and not Cancelled then
     Tell('done ' + ExpandConstant('{app}'));
 end;
 
@@ -334,6 +444,8 @@ var
   Free, Total: Int64;
   Folder, FileName: String;
 begin
+  WaitForMutex(InstallingMutex, 120000);
+  CreateMutex(InstallingMutex);
   StopRunningRetraceProcesses();
   RetraceWasStopped := True;
   Result := '';
@@ -363,10 +475,23 @@ end;
 procedure DeinitializeSetup();
 var
   Update: String;
-  ResultCode: Integer;
+  ResultCode, Tries: Integer;
 begin
   if not RetraceWasStopped then
     Exit;
+  if Cancelled then
+  begin
+    Exec(ExpandConstant('{uninstallexe}'), '/VERYSILENT /SUPPRESSMSGBOXES', '', SW_HIDE,
+      ewWaitUntilTerminated, ResultCode);
+    { The uninstaller goes on for a moment as a copy of itself. }
+    Tries := 0;
+    while FileExists(ExpandConstant('{app}\{#UiExe}')) and (Tries < 100) do
+    begin
+      Sleep(100);
+      Tries := Tries + 1;
+    end;
+    Exit;
+  end;
   Update := ExpandConstant('{param:UPDATE|}');
   if (Update = 'recording') or (Update = 'idle') then
     Exec(ExpandConstant('{app}\{#EngineExe}'), '--after-update ' + Update, '', SW_HIDE, ewNoWait, ResultCode)
@@ -376,39 +501,122 @@ begin
     Exec(ExpandConstant('{app}\{#UiExe}'), '', '', SW_SHOWNORMAL, ewNoWait, ResultCode);
 end;
 
-function InitializeUninstall(): Boolean;
+{ Asks in Retrace's own window, which stays open until everything is done. A copy of the program
+  shows it, as the installed one is about to go. Returns False if the window could not be shown. }
+function AskInWindow(): Boolean;
+var
+  Found: TFindRec;
+  App, Temp, Exe: String;
+  Waited, ResultCode: Integer;
+  WasThere: Boolean;
 begin
-  StopRunningRetraceProcesses();
+  Result := False;
+  App := ExpandConstant('{app}\');
+  Temp := ExpandConstant('{tmp}\');
+  Exe := Temp + 'retrace-setup.exe';
+  Report := Temp + 'report.txt';
+  if not CopyFile(App + '{#UiExe}', Exe, False) then
+    Exit;
+  if FindFirst(App + '*.dll', Found) then
+  try
+    repeat
+      if not CopyFile(App + Found.Name, Temp + Found.Name, False) then
+        Exit;
+    until not FindNext(Found);
+  finally
+    FindClose(Found);
+  end;
+  { Not in the folder of Retrace, or that could not be deleted. }
+  if not Exec(Exe, '--uninstall ' + AddQuotes(Report), Temp, SW_SHOWNORMAL, ewNoWait, ResultCode) then
+    Exit;
+
+  Waited := 0;
+  WasThere := False;
+  while not LoadStringFromFile(Report + '.answer', Answer) do
+  begin
+    if CheckForMutexes(WindowMutex) then
+      WasThere := True
+    else if WasThere or (Waited > 25000) then
+    begin
+      { It may have answered with its last breath. }
+      if LoadStringFromFile(Report + '.answer', Answer) then
+        Break;
+      Exit;
+    end;
+    Sleep(100);
+    Waited := Waited + 100;
+  end;
+  AskedInWindow := True;
   Result := True;
 end;
 
-procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
-var
-  AppDataDir: string;
-  ClipsDir: string;
+function InitializeUninstall(): Boolean;
 begin
+  Result := True;
+  if ExpandConstant('{param:ASK|0}') <> '1' then
+    Exit;
+  if BringWindowToFront() then
+  begin
+    Result := False;
+    Exit;
+  end;
+  ShowOpening(False);
+  WaitForMutex(InstallingMutex, 120000);
+  if not AskInWindow() then
+  begin
+    Answer := 'keep';
+    if MsgBox(CustomMessage('RemoveQuestion'), mbConfirmation, MB_YESNO) = IDYES then
+    begin
+      Answer := 'remove';
+      if MsgBox(CustomMessage('RemoveSettings'), mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
+        Answer := 'clean';
+    end;
+  end;
+  HideOpening();
+  Result := Answer <> 'keep';
+end;
+
+{ Only what Retrace has written there. Someone may keep clips in the same folder. }
+procedure DeleteSettings();
+var
+  Folder: String;
+begin
+  Folder := ExpandConstant('{userappdata}\Retrace\');
+  DelTree(Folder + 'config.*', False, True, False);
+  DelTree(Folder + 'gallery.*', False, True, False);
+  DelTree(Folder + 'library.*', False, True, False);
+  DelTree(Folder + 'window.*', False, True, False);
+  DelTree(Folder + 'logs', True, True, True);
+  DelTree(Folder + 'thumbs', True, True, True);
+  RemoveDir(Folder);
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep = usUninstall then
+    StopRunningRetraceProcesses();
   if CurUninstallStep = usPostUninstall then
   begin
     { Ensure HKCU auto-start Run value is always removed on uninstall. }
     RegDeleteValue(HKEY_CURRENT_USER, '{#RunRegKey}', '{#AppName}');
     RegDeleteValue(HKEY_CURRENT_USER, StartupApprovedKey, '{#AppName}');
 
-    { Explicitly preserve saved clips under %UserProfile%\Videos\Retrace. }
-    ClipsDir := ExpandConstant('{%USERPROFILE}\Videos\Retrace');
-    AppDataDir := ExpandConstant('{userappdata}\Retrace');
-
-    if DirExists(AppDataDir) then
-    begin
-      if SuppressibleMsgBox(
-        'Delete Retrace settings and the gallery cache (' + AppDataDir + ')?' + #13#10 + #13#10 +
-        'Note: Your saved clips (' + ClipsDir + ') will be kept.',
-        mbConfirmation,
-        MB_YESNO or MB_DEFBUTTON2,
-        IDNO
-      ) = IDYES then
-      begin
-        DelTree(AppDataDir, True, True, True);
-      end;
-    end;
+    if (Answer = '') and DirExists(ExpandConstant('{userappdata}\Retrace')) and
+      (SuppressibleMsgBox(CustomMessage('RemoveSettings'), mbConfirmation,
+        MB_YESNO or MB_DEFBUTTON2, IDNO) = IDYES) then
+      Answer := 'clean';
+    if Answer = 'clean' then
+      DeleteSettings();
+    if AskedInWindow then
+      Tell('done ' + ExpandConstant('{app}'))
+    else if Answer <> '' then
+      SuppressibleMsgBox(CustomMessage('Removed'), mbInformation, MB_OK, IDOK);
   end;
+end;
+
+{ The window runs from the temporary folder, which is deleted after this. }
+procedure DeinitializeUninstall();
+begin
+  if AskedInWindow then
+    WaitForMutex(WindowMutex, 600000);
 end;

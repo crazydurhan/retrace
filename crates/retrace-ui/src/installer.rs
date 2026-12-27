@@ -4,6 +4,7 @@
 
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -12,12 +13,12 @@ use gpui_kit::{
     SharedString, Size, TitlebarOptions, Window, WindowBounds, WindowOptions, px, size,
 };
 use retrace_config::{ConfigStore, default_config_path};
-use retrace_core::{Language, set_language, tr};
+use retrace_core::{LOG_DIR_NAME, Language, set_language, tr};
 use retrace_ui::installation::{
-    self, Answers, Occasion, SetupRequest, folder_in, free_bytes, is_writable,
+    Answers, Failure, Installation, Occasion, SetupRequest, folder_in, free_bytes, is_writable,
 };
 use retrace_ui::settings::{HotkeyCaptureOutcome, format_keystroke_chord};
-use retrace_ui::state::{QUICK_DURATIONS, strip_share};
+use retrace_ui::state::{QUICK_DURATIONS, default_data_dir, strip_share};
 use retrace_ui::theme;
 
 use crate::views::installer::render_installer;
@@ -94,6 +95,8 @@ pub(crate) struct Installer {
     pub(crate) focus: FocusHandle,
     /// Side from which the page comes: 1 for the next one and -1 for the one before.
     pub(crate) direction: f32,
+    /// Set to take the running installation back.
+    cancel: Arc<AtomicBool>,
     /// Filled part of the memory strip. It follows the answer smoothly.
     pub(crate) strip: f32,
     percent: u32,
@@ -104,6 +107,24 @@ pub(crate) struct Installer {
 
 /// Shows the setup window until it is closed or Retrace is installed and open.
 pub(crate) fn run(request: SetupRequest) {
+    let answers = Answers::suggested(ConfigStore::read(&default_config_path()));
+    set_language(Language::from_setting(&answers.settings.general.language));
+    // Closing it halfway would leave half an installation without a word.
+    open_window(title, Installer::is_busy, move |cx| {
+        Installer::new(request, answers, cx)
+    });
+}
+
+/// Shows a window of the installer or the uninstaller until it is closed. It stays open while it
+/// `is_busy`.
+pub(crate) fn open_window<V: Render>(
+    title: fn() -> &'static str,
+    is_busy: fn(&V) -> bool,
+    build: impl FnOnce(&mut Context<V>) -> V + 'static,
+) {
+    // The other side of installer/retrace.iss looks for it.
+    #[cfg(windows)]
+    crate::singleton::hold(r"Local\RetraceSetupWindow");
     // Also ends a window that hangs before it is drawn.
     std::thread::spawn(|| {
         std::thread::sleep(PATIENCE);
@@ -112,9 +133,6 @@ pub(crate) fn run(request: SetupRequest) {
             std::process::exit(1);
         }
     });
-
-    let answers = Answers::suggested(ConfigStore::read(&default_config_path()));
-    set_language(Language::from_setting(&answers.settings.general.language));
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
@@ -145,15 +163,14 @@ pub(crate) fn run(request: SetupRequest) {
                 app_id: Some("retrace-setup".to_string()),
                 ..Default::default()
             };
-            let opening = gpui_kit::open_window(options, cx, |window, cx| {
-                let installer = cx.new(|cx| Installer::new(request, answers, cx));
-                let weak = installer.downgrade();
-                // Closing it halfway would leave half an installation without a word.
+            let opening = gpui_kit::open_window(options, cx, move |window, cx| {
+                let view = cx.new(build);
+                let weak = view.downgrade();
                 window.on_window_should_close(cx, move |_, cx| {
-                    let busy = weak.read_with(cx, |this, _| this.is_busy());
+                    let busy = weak.read_with(cx, |this, _| is_busy(this));
                     !busy.unwrap_or(false)
                 });
-                installer
+                view
             });
             cx.spawn(async move |_| {
                 if let Err(err) = opening.await {
@@ -179,6 +196,7 @@ impl Installer {
             shortcut_problem: None,
             focus: cx.focus_handle(),
             direction: 1.0,
+            cancel: Arc::default(),
             page: Page::Welcome,
             occasion: Occasion::of(request.installed.as_deref(), env!("CARGO_PKG_VERSION")),
             request,
@@ -315,39 +333,72 @@ impl Installer {
         self.percent = 0;
         self.drawn = 0.0;
         self.show(Page::Installing, cx);
+        self.cancel = Arc::default();
 
-        let installer = self.request.installer.clone();
-        let folder = self.folder.clone();
-        // An update asks nothing and leaves the settings alone.
-        let answers = (self.occasion == Occasion::First).then(|| self.answers.clone());
+        let cancel = self.cancel.clone();
+        let installation = Installation {
+            installer: self.request.installer.clone(),
+            folder: self.folder.clone(),
+            // An update asks nothing and leaves the settings alone.
+            answers: (self.occasion == Occasion::First).then(|| self.answers.clone()),
+            language: retrace_core::language(),
+            log: log_path(),
+        };
         let (sender, mut percents) = tokio::sync::mpsc::unbounded_channel();
         let work = cx.background_executor().spawn(async move {
             // Before the installation, because the engine starts at its end and reads them then.
-            if let Some(answers) = &answers
-                && let Err(err) = answers.save(&default_config_path())
+            let settings = default_config_path();
+            let had_settings = settings.exists();
+            if let Some(answers) = &installation.answers
+                && let Err(err) = answers.save(&settings)
             {
                 tracing::warn!(error = %err, "could not save the answers");
             }
-            let language = retrace_core::language();
-            let folder = folder.as_deref();
-            installation::install(&installer, folder, answers.as_ref(), language, |percent| {
+            let result = installation.run(&cancel, |percent| {
                 let _ = sender.send(percent);
-            })
+            });
+            if result == Err(Failure::Cancelled) && !had_settings {
+                let _ = std::fs::remove_file(&settings);
+            }
+            result
         });
         cx.spawn(async move |this, cx| {
             while let Some(percent) = percents.recv().await {
                 let _ = this.update(cx, |this, cx| {
-                    this.percent = percent.min(100);
+                    if !this.is_cancelling() {
+                        this.percent = percent.min(100);
+                    }
                     cx.notify();
                 });
             }
             let result = work.await;
             let _ = this.update(cx, |this, cx| match result {
                 Ok(folder) => this.open_app(folder, cx),
-                Err(problem) => this.show(Page::Failed(problem.into()), cx),
+                Err(Failure::Cancelled) => {
+                    this.show(Page::Welcome, cx);
+                    this.direction = -1.0;
+                }
+                Err(Failure::Problem(problem)) => this.show(Page::Failed(problem.into()), cx),
             });
         })
         .detach();
+    }
+
+    /// Whether the user may still change their mind. An update cannot bring the old files back, and
+    /// near the end there is nothing left to skip.
+    pub(crate) fn can_cancel(&self) -> bool {
+        self.occasion == Occasion::First && self.percent < 95
+    }
+
+    pub(crate) fn is_cancelling(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn cancel(&mut self, cx: &mut Context<Self>) {
+        self.cancel.store(true, Ordering::Relaxed);
+        // The mark goes back too.
+        self.percent = 0;
+        cx.notify();
     }
 
     /// Opens the app, which goes on with the first steps, and leaves once its window is there.
@@ -384,31 +435,71 @@ impl Installer {
 
     /// Moves the memory strip and the drawn part of the mark towards their real values.
     fn advance(&mut self, window: &mut Window, reduce_motion: bool) {
-        let now = Instant::now();
-        let elapsed = self.drawn_at.replace(now).map_or(0.0, |before| {
-            now.duration_since(before).as_secs_f32().min(0.05)
-        });
         let drawn = if self.is_busy() {
             self.drawn
         } else {
             self.percent as f32
         };
-        let mut moves = false;
-        let mut towards = |value: f32, target: f32, close: f32| {
-            let next = value + (target - value) * (1.0 - (-elapsed / 0.12).exp());
-            if reduce_motion || (target - next).abs() < close {
-                target
-            } else {
-                moves = true;
-                next
-            }
-        };
-        self.drawn = towards(drawn, self.percent as f32, 0.2);
-        self.strip = towards(self.strip, strip_of(&self.answers), 0.001);
-        if moves {
+        let mut motion = Motion::new(&mut self.drawn_at, reduce_motion);
+        self.drawn = motion.towards(drawn, self.percent as f32, 0.12);
+        self.strip =
+            motion.towards(self.strip * 100.0, strip_of(&self.answers) * 100.0, 0.12) / 100.0;
+        motion.go_on(window);
+    }
+}
+
+/// One frame in which drawn values follow their real ones.
+pub(crate) struct Motion {
+    elapsed: f32,
+    reduced: bool,
+    moves: bool,
+}
+
+impl Motion {
+    pub(crate) fn new(last: &mut Option<Instant>, reduced: bool) -> Self {
+        let now = Instant::now();
+        let elapsed = last.replace(now).map_or(0.0, |before| {
+            now.duration_since(before).as_secs_f32().min(0.05)
+        });
+        Self {
+            elapsed,
+            reduced,
+            moves: false,
+        }
+    }
+
+    /// The next value in percent on the way to `target`. It is slower with a longer `time`, in
+    /// seconds.
+    pub(crate) fn towards(&mut self, value: f32, target: f32, time: f32) -> f32 {
+        let next = value + (target - value) * (1.0 - (-self.elapsed / time).exp());
+        if self.reduced || (target - next).abs() < 0.2 {
+            target
+        } else {
+            self.moves = true;
+            next
+        }
+    }
+
+    pub(crate) fn go_on(self, window: &Window) {
+        if self.moves {
             window.request_animation_frame();
         }
     }
+}
+
+/// Where the installer keeps its notes.
+pub(crate) fn log_path() -> PathBuf {
+    default_data_dir().join(LOG_DIR_NAME).join("installer.log")
+}
+
+/// Tells that the window is there.
+pub(crate) fn note_drawn() {
+    if DRAWN.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    tracing::info!("the setup window is open");
+    #[cfg(windows)]
+    crate::singleton::hide_window("Retrace Setup is opening");
 }
 
 /// Part of the memory strip that the answer fills.
@@ -430,9 +521,7 @@ fn app_is_open() -> bool {
 
 impl Render for Installer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if !DRAWN.swap(true, Ordering::Relaxed) {
-            tracing::info!("the setup window is open");
-        }
+        note_drawn();
         follow_window(window, cx);
         self.advance(window, cx.reduce_motion());
         render_installer(self, cx)

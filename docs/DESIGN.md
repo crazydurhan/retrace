@@ -87,7 +87,7 @@ Sizes follow the window. The rules are in `crates/retrace-ui/src/layout.rs`.
 
 ## Setup
 
-The installer opens a window of its own with the mark beside one main key. While Retrace is being installed, the mark is drawn stroke by stroke, and its yellow end appears last.
+The installer opens a window of its own with the mark beside one main key. While Retrace is being installed, the mark is drawn stroke by stroke, and its yellow end appears last. Cancelling and uninstalling take the strokes back.
 
 **Install** uses the recommended answers. **Choose my settings** asks on three pages: what to record, where clips go, and how Retrace runs. Every question has an answer already, and settings of an earlier installation are kept as the answers. The microphone is off unless the user turns it on.
 

@@ -4,11 +4,12 @@
 //! then runs the same installer again without any pages, and that one writes a line to a file for
 //! each step. `installer/retrace.iss` is the other side of both.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use retrace_config::{
     AudioConfig, AudioSourceConfig, ConfigError, ConfigStore, RetraceConfig, validate_config,
@@ -20,6 +21,8 @@ use crate::updates::is_newer;
 /// Opens the setup window. The path of the installer and the installed version, which may be
 /// empty, follow.
 const SETUP_ARG: &str = "--setup";
+/// Opens the window that asks whether to remove Retrace. The path of a report file follows.
+const UNINSTALL_ARG: &str = "--uninstall";
 /// Longest time between a step of the installer and its appearance in the window.
 const LOOK_EVERY: Duration = Duration::from_millis(50);
 
@@ -114,102 +117,203 @@ impl Report {
     }
 }
 
-fn installer_args(
-    folder: Option<&Path>,
-    answers: Option<&Answers>,
-    language: Language,
-    report: &Path,
-) -> Vec<OsString> {
-    let language = match language {
-        Language::English => "/LANG=english",
-        Language::Turkish => "/LANG=turkish",
-    };
-    // The engine runs again afterwards, also if the installation failed and an old version is
-    // still there.
-    let mut args: Vec<OsString> = [
-        "/VERYSILENT",
-        "/SUPPRESSMSGBOXES",
-        "/NORESTART",
-        language,
-        "/UPDATE=start",
-    ]
-    .map(OsString::from)
-    .to_vec();
-    let with_path = |name: &str, path: &Path| {
-        let mut arg = OsString::from(name);
-        arg.push(path);
-        arg
-    };
-    args.push(with_path("/REPORT=", report));
-    args.extend(folder.map(|folder| with_path("/DIR=", folder)));
-    args.extend(answers.map(|answers| with_path("/TASKS=", Path::new(&answers.tasks()))));
-    args
+/// What to install, and how.
+#[derive(Debug, Clone)]
+pub struct Installation {
+    pub installer: PathBuf,
+    /// Folder in place of the usual one.
+    pub folder: Option<PathBuf>,
+    /// Only for the first installation.
+    pub answers: Option<Answers>,
+    pub language: Language,
+    /// Where the installer keeps its own notes, for problems that nobody expected.
+    pub log: PathBuf,
 }
 
-/// Installs Retrace, with `answers` the first time, and returns the folder it is in, or a message for the user. Blocks until the
-/// installer has finished, and meanwhile calls `on_percent`.
-pub fn install(
-    installer: &Path,
-    folder: Option<&Path>,
-    answers: Option<&Answers>,
-    language: Language,
-    on_percent: impl Fn(u32),
-) -> Result<PathBuf, String> {
-    let report = std::env::temp_dir().join(format!(
-        "retrace-setup-{}-{:?}.txt",
-        std::process::id(),
-        std::thread::current().id()
-    ));
-    let _ = std::fs::remove_file(&report);
-    let result = run(installer, folder, answers, language, &report, on_percent);
-    let _ = std::fs::remove_file(&report);
-    result
+/// Why Retrace was not installed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Failure {
+    /// The user did not want it any more, and everything is as it was.
+    Cancelled,
+    /// A message for the user.
+    Problem(String),
 }
 
-fn run(
-    installer: &Path,
-    folder: Option<&Path>,
-    answers: Option<&Answers>,
-    language: Language,
-    report: &Path,
-    on_percent: impl Fn(u32),
-) -> Result<PathBuf, String> {
-    let could_not_start = |err: io::Error| {
-        tracing::warn!(error = %err, "the installer did not run");
-        tr!(
-            "The installation could not be started. Download Retrace again. ({err})",
-            "Kurulum başlatılamadı. Retrace'i yeniden indir. ({err})"
-        )
-    };
-    let mut process = Command::new(installer)
-        .args(installer_args(folder, answers, language, report))
-        .spawn()
-        .map_err(could_not_start)?;
-    let mut percent = 0;
-    loop {
-        // Asked for first, so that the report is complete once the installer has ended.
-        let ended = process.try_wait().map_err(could_not_start)?;
-        let text = std::fs::read_to_string(report).unwrap_or_default();
-        let said = Report::parse(&text);
-        if said.percent > percent {
-            percent = said.percent;
-            on_percent(percent);
-        }
-        let Some(status) = ended else {
-            std::thread::sleep(LOOK_EVERY);
-            continue;
+impl Installation {
+    fn args(&self, report: &Path) -> Vec<OsString> {
+        let language = match self.language {
+            Language::English => "/LANG=english",
+            Language::Turkish => "/LANG=turkish",
         };
-        tracing::info!(%status, report = text.trim_end().lines().last(), "the installer ended");
-        if let (true, Some(folder)) = (status.success(), said.folder) {
-            return Ok(folder);
+        // The engine runs again afterwards, also if the installation failed and an old version is
+        // still there.
+        let mut args: Vec<OsString> = [
+            "/VERYSILENT",
+            "/SUPPRESSMSGBOXES",
+            "/NORESTART",
+            language,
+            "/UPDATE=start",
+        ]
+        .map(OsString::from)
+        .to_vec();
+        let with = |name: &str, value: &OsStr| {
+            let mut arg = OsString::from(name);
+            arg.push(value);
+            arg
+        };
+        args.push(with("/REPORT=", report.as_os_str()));
+        args.push(with("/LOG=", self.log.as_os_str()));
+        let folder = self.folder.as_deref();
+        args.extend(folder.map(|folder| with("/DIR=", folder.as_os_str())));
+        let answers = self.answers.as_ref();
+        args.extend(answers.map(|answers| with("/TASKS=", &answers.tasks())));
+        args
+    }
+
+    /// Installs Retrace and returns the folder it is in. Blocks until the installer has finished,
+    /// and meanwhile calls `on_percent`. Setting `cancel` takes a first installation back.
+    pub fn run(&self, cancel: &AtomicBool, on_percent: impl Fn(u32)) -> Result<PathBuf, Failure> {
+        let report = std::env::temp_dir().join(format!(
+            "retrace-setup-{}-{:?}.txt",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let cancelled = beside(&report, ".cancel");
+        let clean_up = || {
+            let _ = std::fs::remove_file(&report);
+            let _ = std::fs::remove_file(&cancelled);
+        };
+        clean_up();
+        let result = self.watch(
+            &report,
+            || cancel.load(Ordering::Relaxed) && std::fs::write(&cancelled, "").is_ok(),
+            on_percent,
+        );
+        clean_up();
+        result
+    }
+
+    /// `cancel` is asked again and again until it has told the installer to stop.
+    fn watch(
+        &self,
+        report: &Path,
+        cancel: impl Fn() -> bool,
+        on_percent: impl Fn(u32),
+    ) -> Result<PathBuf, Failure> {
+        let could_not_start = |err: io::Error| {
+            tracing::warn!(error = %err, "the installer did not run");
+            Failure::Problem(tr!(
+                "The installation could not be started. Download Retrace again. ({err})",
+                "Kurulum başlatılamadı. Retrace'i yeniden indir. ({err})"
+            ))
+        };
+        let mut process = Command::new(&self.installer)
+            .args(self.args(report))
+            .spawn()
+            .map_err(could_not_start)?;
+        let mut percent = 0;
+        let mut cancelled = false;
+        loop {
+            // Asked for first, so that the report is complete once the installer has ended.
+            let ended = process.try_wait().map_err(could_not_start)?;
+            let text = std::fs::read_to_string(report).unwrap_or_default();
+            let said = Report::parse(&text);
+            if said.percent > percent {
+                percent = said.percent;
+                on_percent(percent);
+            }
+            cancelled = cancelled || cancel();
+            let Some(status) = ended else {
+                std::thread::sleep(LOOK_EVERY);
+                continue;
+            };
+            tracing::info!(%status, report = text.trim_end().lines().last(), "the installer ended");
+            return match said {
+                Report {
+                    folder: Some(folder),
+                    ..
+                } if status.success() => Ok(folder),
+                Report {
+                    problem: Some(problem),
+                    ..
+                } => Err(Failure::Problem(problem)),
+                _ if cancelled && status.success() => Err(Failure::Cancelled),
+                _ => Err(Failure::Problem(unexplained(status.code()))),
+            };
         }
-        return Err(said.problem.unwrap_or_else(|| {
-            let code = status.code().unwrap_or(-1);
+    }
+}
+
+/// A message for an installer that ended with `code` and gave no reason.
+fn unexplained(code: Option<i32>) -> String {
+    match code {
+        // An error while it copied the files, such as a disk that is full now.
+        Some(4) => tr(
+            "Windows did not let the installer write all files. Make some room on the disk, close other programs, and try again.",
+            "Windows bütün dosyaların yazılmasına izin vermedi. Diskte biraz yer aç, diğer programları kapat ve yeniden dene.",
+        )
+        .to_string(),
+        code => {
+            let code = code.unwrap_or(-1);
             tr!(
                 "The installation stopped before it was done. Try again. (Code {code})",
                 "Kurulum bitmeden durdu. Yeniden dene. (Kod {code})"
             )
-        }));
+        }
+    }
+}
+
+/// The path of `report` with `ending` after its name.
+fn beside(report: &Path, ending: &str) -> PathBuf {
+    let mut path = report.as_os_str().to_owned();
+    path.push(ending);
+    path.into()
+}
+
+/// Returns the report file of the uninstaller if that started this program.
+pub fn uninstall_request(args: impl IntoIterator<Item = OsString>) -> Option<PathBuf> {
+    let mut args = args.into_iter();
+    args.find(|arg| arg == UNINSTALL_ARG)?;
+    args.next().map(PathBuf::from)
+}
+
+/// What the user wants the uninstaller to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Removal {
+    /// Nothing.
+    Keep,
+    Remove,
+    /// The settings and the data of the gallery too. Clips are never deleted.
+    RemoveWithSettings,
+}
+
+impl Removal {
+    /// Tells the uninstaller, which is waiting for it.
+    pub fn answer(self, report: &Path) -> io::Result<()> {
+        let answer = match self {
+            Self::Keep => "keep",
+            Self::Remove => "remove",
+            Self::RemoveWithSettings => "clean",
+        };
+        // The uninstaller reads the file as soon as it is there, so it has to be complete then.
+        let draft = beside(report, ".draft");
+        std::fs::write(&draft, answer)?;
+        std::fs::rename(draft, beside(report, ".answer"))
+    }
+}
+
+/// Blocks until the uninstaller is done. Returns whether that was within `patience`.
+pub fn wait_until_removed(report: &Path, patience: Duration) -> bool {
+    let started = Instant::now();
+    loop {
+        let text = std::fs::read_to_string(report).unwrap_or_default();
+        if Report::parse(&text).folder.is_some() {
+            return true;
+        }
+        if started.elapsed() > patience {
+            return false;
+        }
+        std::thread::sleep(LOOK_EVERY);
     }
 }
 
@@ -334,6 +438,16 @@ fn free_bytes_at(_folder: &Path) -> Option<u64> {
 mod tests {
     use super::*;
 
+    fn installation(installer: &Path) -> Installation {
+        Installation {
+            installer: installer.to_path_buf(),
+            folder: None,
+            answers: None,
+            language: Language::Turkish,
+            log: PathBuf::from("log.txt"),
+        }
+    }
+
     fn request(args: &[&str]) -> Option<SetupRequest> {
         setup_request(args.iter().map(OsString::from))
     }
@@ -401,15 +515,14 @@ mod tests {
     #[test]
     fn the_installer_shows_nothing_itself() {
         let args = |folder: Option<&str>| {
-            installer_args(
-                folder.map(Path::new),
-                None,
-                Language::Turkish,
-                Path::new("report.txt"),
-            )
-            .join(&OsString::from(" "))
+            let installation = Installation {
+                folder: folder.map(PathBuf::from),
+                ..installation(Path::new("setup.exe"))
+            };
+            let args = installation.args(Path::new("report.txt"));
+            args.join(&OsString::from(" "))
         };
-        let always = "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LANG=turkish /UPDATE=start /REPORT=report.txt";
+        let always = "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LANG=turkish /UPDATE=start /REPORT=report.txt /LOG=log.txt";
         assert_eq!(args(None), always);
         assert_eq!(
             args(Some("D:\\Retrace")),
@@ -502,8 +615,11 @@ mod tests {
                 desktop_icon,
                 ..Answers::suggested(None)
             };
-            let args = installer_args(None, Some(&answers), Language::English, Path::new("r"));
-            args.last().unwrap().clone()
+            let installation = Installation {
+                answers: Some(answers),
+                ..installation(Path::new("setup.exe"))
+            };
+            installation.args(Path::new("r")).pop().unwrap()
         };
         // Without this argument the installer would take its own suggestion.
         assert_eq!(tasks(false, false), "/TASKS=");
@@ -511,9 +627,9 @@ mod tests {
         assert_eq!(tasks(true, true), "/TASKS=autostart,desktopicon");
     }
 
-    /// Runs `script` in place of the installer.
+    /// Runs `script` in place of the installer. Cancels when it is at `cancel_at`.
     #[cfg(unix)]
-    fn install_with(script: &str) -> (Result<PathBuf, String>, Vec<u32>) {
+    fn install_with(script: &str, cancel_at: Option<u32>) -> (Result<PathBuf, Failure>, Vec<u32>) {
         use std::os::unix::fs::PermissionsExt;
 
         let folder = tempfile::tempdir().unwrap();
@@ -522,8 +638,10 @@ mod tests {
         std::fs::write(&installer, format!("#!/bin/sh\n{find_report}\n{script}\n")).unwrap();
         std::fs::set_permissions(&installer, std::fs::Permissions::from_mode(0o755)).unwrap();
         let seen = std::cell::RefCell::new(Vec::new());
-        let result = install(&installer, None, None, Language::English, |percent| {
+        let cancel = AtomicBool::new(false);
+        let result = installation(&installer).run(&cancel, |percent| {
             seen.borrow_mut().push(percent);
+            cancel.store(cancel_at == Some(percent), Ordering::Relaxed);
         });
         (result, seen.into_inner())
     }
@@ -533,6 +651,7 @@ mod tests {
     fn an_installation_tells_its_progress_and_its_folder() {
         let (result, seen) = install_with(
             "echo percent 20 >> $r; sleep 0.3; echo percent 100 >> $r; echo done /apps/Retrace >> $r",
+            None,
         );
         assert_eq!(result, Ok(PathBuf::from("/apps/Retrace")));
         assert_eq!(seen, [20, 100]);
@@ -541,11 +660,59 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_failed_installation_says_why() {
-        let (result, _) = install_with("echo problem No room. >> $r; exit 7");
-        assert_eq!(result, Err("No room.".to_string()));
+        let problem = |script| match install_with(script, None).0 {
+            Err(Failure::Problem(problem)) => problem,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(problem("echo problem No room. >> $r; exit 7"), "No room.");
         // The installer may end without a word, or before it was done.
-        assert!(install_with("exit 4").0.unwrap_err().contains('4'));
-        assert!(install_with("echo done /apps >> $r; exit 1").0.is_err());
-        assert!(install(Path::new("/missing"), None, None, Language::English, |_| ()).is_err());
+        assert!(problem("exit 9").contains('9'));
+        problem("echo done /apps >> $r; exit 1");
+        problem("exit 0");
+        let missing = installation(Path::new("/missing"));
+        assert!(missing.run(&AtomicBool::new(false), |_| ()).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_installation_can_be_cancelled() {
+        let wait = "echo percent 20 >> $r; i=0; while [ ! -e $r.cancel ] && [ $i -lt 100 ]; do sleep 0.05; i=$((i+1)); done";
+        let (result, _) = install_with(&format!("{wait}; [ $i -lt 100 ]"), Some(20));
+        assert_eq!(result, Err(Failure::Cancelled));
+        // Too late: it is installed.
+        let (result, _) = install_with(&format!("{wait}; echo done /apps >> $r"), Some(20));
+        assert_eq!(result, Ok(PathBuf::from("/apps")));
+    }
+
+    #[test]
+    fn the_uninstaller_opens_a_window_and_hears_its_answer() {
+        let args = |args: &[&str]| uninstall_request(args.iter().map(OsString::from));
+        assert_eq!(
+            args(&["ui", "--uninstall", "r.txt"]),
+            Some(PathBuf::from("r.txt"))
+        );
+        assert_eq!(args(&["ui", "--uninstall"]), None);
+        assert_eq!(args(&["ui", "--setup", "r.txt"]), None);
+
+        let folder = tempfile::tempdir().unwrap();
+        let report = folder.path().join("report.txt");
+        let answer = |removal: Removal| {
+            removal.answer(&report).unwrap();
+            std::fs::read_to_string(folder.path().join("report.txt.answer")).unwrap()
+        };
+        assert_eq!(answer(Removal::Keep), "keep");
+        assert_eq!(answer(Removal::Remove), "remove");
+        assert_eq!(answer(Removal::RemoveWithSettings), "clean");
+        // The uninstaller waits for exactly one file.
+        assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn the_window_learns_when_retrace_is_gone() {
+        let folder = tempfile::tempdir().unwrap();
+        let report = folder.path().join("report.txt");
+        assert!(!wait_until_removed(&report, Duration::from_millis(80)));
+        std::fs::write(&report, "done C:\\Retrace\r\n").unwrap();
+        assert!(wait_until_removed(&report, Duration::from_millis(80)));
     }
 }

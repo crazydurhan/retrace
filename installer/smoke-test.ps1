@@ -81,12 +81,25 @@ Add-Type -Namespace Win32 -Name Windows -MemberDefinition @"
 [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr wnd);
 [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr wnd, [Out] int[] rect);
 [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+[DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr wnd);
 "@
 [Win32.Windows]::SetProcessDPIAware() | Out-Null
 
 # The window that Retrace shows in place of the installer's pages. Windows here are in English.
-function Get-SetupWindow {
-    return [Win32.Windows]::FindWindow("Zed::Window", "Retrace Setup")
+function Get-SetupWindow([string]$Title = "Retrace Setup") {
+    return [Win32.Windows]::FindWindow("Zed::Window", $Title)
+}
+
+# The card that is there while the window is being unpacked.
+function Test-Card {
+    $card = [Win32.Windows]::FindWindow("TSetupForm", "Retrace Setup is opening")
+    return ($card -ne 0) -and [Win32.Windows]::IsWindowVisible($card)
+}
+
+# Folders that installers have left in the temporary folder. Inno Setup removes the ones of its
+# uninstaller the next time.
+function Get-Leftovers {
+    return @(Get-ChildItem -Path $env:TEMP -Directory -Filter "is-*.tmp" | Where-Object Name -NotLike "*-uninstall.tmp").Count
 }
 
 function Save-Picture([IntPtr]$Window, [string]$Name) {
@@ -115,8 +128,22 @@ function Invoke-Click([IntPtr]$Window, [int]$X, [int]$Y) {
 function Open-Setup {
     $watch = [Diagnostics.Stopwatch]::StartNew()
     $p = Start-Process -FilePath $Setup -PassThru
+    Assert (Wait-Until { Test-Card }) "a card is there while the window is opening" | Out-Host
+    Write-Host "the card took $($watch.ElapsedMilliseconds) ms"
     Assert (Wait-Until { (Get-SetupWindow) -ne 0 }) "the installer opens Retrace's window" | Out-Host
     Write-Host "the window took $($watch.ElapsedMilliseconds) ms"
+    Start-Sleep -Seconds 1
+    Assert (-not (Test-Card)) "the card makes room for it" | Out-Host
+    return $p
+}
+
+# Removes Retrace as the Windows settings do it, and returns the uninstaller once it asks.
+function Open-Uninstaller {
+    $key = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{8F3B4D92-6A7C-4E15-9B2D-7C8E4F1A2B30}_is1"
+    $command = (Get-ItemProperty -Path $key).UninstallString
+    Assert ($command -match '^"?(?<exe>.+?\.exe)"? (?<args>.+)$') "Windows knows how to remove Retrace" | Out-Host
+    $p = Start-Process -FilePath $Matches.exe -ArgumentList $Matches.args -PassThru
+    Assert (Wait-Until { (Get-SetupWindow "Remove Retrace") -ne 0 }) "the uninstaller opens Retrace's window" | Out-Host
     Start-Sleep -Seconds 1
     return $p
 }
@@ -151,6 +178,7 @@ function Install-InWindow([string]$Name, [int[][]]$Clicks) {
 try {
     New-Item -ItemType Directory -Force -Path $Pictures | Out-Null
 
+    $leftovers = Get-Leftovers
     # The setup window: closed again, opened twice, and broken.
     $p = Open-Setup
     $second = Start-Process -FilePath $Setup -PassThru
@@ -164,8 +192,74 @@ try {
     Assert (Wait-Until { Test-Wizard }) "the installer's own pages appear if the window fails"
     Close-Setup
 
-    # The recommended settings.
+    # Cancelled while files are being copied.
     $config = Join-Path $env:APPDATA "Retrace\config.toml"
+    $p = Open-Setup
+    $window = Get-SetupWindow
+    Invoke-Click $window 600 359
+    Start-Sleep -Milliseconds 700
+    Save-Picture $window "cancel-0"
+    Assert (Test-Path -LiteralPath $App) "an installation begins"
+    Invoke-Click $window 430 500
+    Start-Sleep -Milliseconds 300
+    Save-Picture $window "cancel-1"
+    Assert (Wait-Until { -not (Test-Path -LiteralPath $App) -and -not (Test-Path -Path $config) }) "cancelling takes everything back"
+    Start-Sleep -Seconds 2
+    Save-Picture $window "cancel-2"
+    Assert (-not (Test-Autostart)) "autostart too"
+    [Win32.Windows]::PostMessage($window, 0x10, [IntPtr]0, [IntPtr]0) | Out-Null
+    Assert ($p.WaitForExit(20000)) "the window can be closed then"
+
+    # The window ends while files are being copied.
+    $p = Open-Setup
+    Invoke-Click (Get-SetupWindow) 600 359
+    Start-Sleep -Milliseconds 700
+    Get-Process -Name "retrace-setup" | Stop-Process -Force
+    Assert ($p.WaitForExit(120000)) "an installation goes on without its window"
+    Assert (Wait-Until { (Test-Running "retrace-ui") -and (Test-Running "retrace-engine") }) "Retrace opens and records all the same"
+
+    # Removed in Windows: kept first, and then with the settings but without the clips.
+    $p = Open-Uninstaller
+    $window = Get-SetupWindow "Remove Retrace"
+    Save-Picture $window "remove-0"
+    Invoke-Click $window 523 437
+    Assert ($p.WaitForExit(20000)) "the uninstaller can be left"
+    Assert (Test-Running "retrace-engine") "Retrace goes on recording then"
+    $clips = Join-Path $env:USERPROFILE "Videos\Retrace"
+    $clip = Join-Path $clips "smoke-test.mp4"
+    New-Item -ItemType Directory -Force -Path $clips | Out-Null
+    Set-Content -Path $clip -Value "a clip"
+    Open-Uninstaller | Out-Null
+    $window = Get-SetupWindow "Remove Retrace"
+    Invoke-Click $window 796 352
+    Start-Sleep -Milliseconds 500
+    Save-Picture $window "remove-1"
+    Invoke-Click $window 430 437
+    Start-Sleep -Milliseconds 300
+    Save-Picture $window "remove-2"
+    Assert (Wait-Until { -not (Test-Path -LiteralPath $App) }) "Retrace is removed"
+    Assert (Wait-Until { -not (Test-Path -Path $config) -and -not (Test-Path -Path $Logs) }) "its settings are gone"
+    Assert (Test-Path -Path $clip) "the clips stay"
+    Remove-Item -Path $clip
+    Start-Sleep -Seconds 2
+    Save-Picture $window "remove-3"
+    [Win32.Windows]::PostMessage($window, 0x10, [IntPtr]0, [IntPtr]0) | Out-Null
+    Assert (Wait-Until { (Get-SetupWindow "Remove Retrace") -eq 0 }) "the window can be closed then"
+    Assert (Wait-Until { (Get-Leftovers) -le $leftovers }) "no temporary files stay"
+
+    # A disk without enough room.
+    $disk = Join-Path $env:TEMP "small.vhdx"
+    "create vdisk file=`"$disk`" maximum=200 type=expandable", "select vdisk file=`"$disk`"", "attach vdisk",
+        "create partition primary", "format fs=ntfs quick", "assign letter=R" | diskpart | Out-Host
+    $report = Join-Path $env:TEMP "small.txt"
+    $p = Start-Process -FilePath $Setup -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/LANG=english", "/DIR=R:\Retrace", "/REPORT=$report" -PassThru
+    Assert ($p.WaitForExit(60000) -and $p.ExitCode -ne 0) "nothing is installed on a full disk"
+    Assert ((Get-Content -Path $report -Raw) -match "problem There is not enough free space") "the window learns why"
+    Assert (-not (Test-Path -Path "R:\Retrace\*")) "no files are left there"
+    "select vdisk file=`"$disk`"", "detach vdisk" | diskpart | Out-Null
+    Remove-Item -Path $disk, $report
+
+    # The recommended settings.
     $icon = Join-Path ([Environment]::GetFolderPath("Desktop")) "Retrace.lnk"
     Install-InWindow "install" @(, @(600, 359))
     Assert (Test-Autostart) "the recommended settings register autostart"
@@ -258,6 +352,7 @@ try {
     Assert ($engine.WaitForExit(5000)) "uninstalling closes the engine"
     Assert (-not (Test-Autostart)) "uninstalling removes autostart"
 } catch {
+    Get-ChildItem -Path $Logs -Filter "installer.log" -ErrorAction SilentlyContinue | Get-Content -Tail 60
     Get-ChildItem -Path $Logs -Filter "retrace-setup.*.log" -ErrorAction SilentlyContinue | Get-Content -Tail 40
     Get-ChildItem -Path $Logs -Filter "retrace-engine.*.log" -ErrorAction SilentlyContinue | Get-Content -Tail 40
     throw

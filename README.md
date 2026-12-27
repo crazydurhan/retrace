@@ -75,7 +75,7 @@ The yellow strip is the recording held in memory, with the present at the right 
 3. Open **Retrace** from the Start menu or system tray.
 4. Press the save shortcut to save a clip. The default is `Ctrl+Alt+R` (`Alt+F10` in v0.1.0), and you can change it in the settings.
 
-Uninstalling Retrace does not delete your saved clips.
+Uninstalling Retrace does not delete your saved clips. It asks whether to delete your settings.
 
 ### Reporting a problem
 

@@ -13,7 +13,7 @@ use retrace_ui::installation::{Answers, Occasion};
 use retrace_ui::state::{QUICK_DURATIONS, format_span};
 use retrace_ui::theme;
 
-use crate::installer::{Folder, Installer, Page, Step, title};
+use crate::installer::{Folder, Installer, Page, Step, log_path, title};
 use crate::views::motion::page;
 use crate::views::scroll::scroll_area;
 use crate::views::widgets::{
@@ -44,7 +44,7 @@ pub(crate) fn render_installer(this: &Installer, cx: &mut Context<Installer>) ->
         }
         Page::Licenses => ("licenses", render_licenses(cx)),
         // The same page for both, so that nothing moves when the last file is there.
-        Page::Installing | Page::Opening => ("installing", render_progress(this)),
+        Page::Installing | Page::Opening => ("installing", render_progress(this, cx)),
         Page::Failed(problem) => {
             let texts = div()
                 .child(title_line(tr(
@@ -61,7 +61,11 @@ pub(crate) fn render_installer(this: &Installer, cx: &mut Context<Installer>) ->
                     tall(text_key("back", tr("Back", "Geri")))
                         .on_click(cx.listener(|this, _, _, cx| this.show(Page::Welcome, cx))),
                 );
-            let content = column(texts).child(keys.flex().gap(px(10.0)).mt(px(8.0)));
+            let log = link("log", tr("Show the log", "Günlüğü göster"))
+                .on_click(|_, _, cx| cx.reveal_path(&log_path()));
+            let content = column(texts)
+                .child(keys.flex().gap(px(10.0)).mt(px(8.0)))
+                .children(log_path().exists().then(|| div().flex().child(log)));
             ("failed", beside_mark(this.drawn, content))
         }
     };
@@ -73,7 +77,7 @@ pub(crate) fn render_installer(this: &Installer, cx: &mut Context<Installer>) ->
         .text_color(theme::text_primary())
         .track_focus(&this.focus)
         .on_key_down(cx.listener(|this, event, _, cx| this.on_key(event, cx)))
-        .child(render_bar(this))
+        .child(render_bar(title(), this.is_busy()))
         .child(page(
             name,
             point(this.direction, 0.0),
@@ -82,7 +86,7 @@ pub(crate) fn render_installer(this: &Installer, cx: &mut Context<Installer>) ->
 }
 
 /// The title and the window's own keys.
-fn render_bar(this: &Installer) -> impl IntoElement + use<> {
+pub(super) fn render_bar(title: &'static str, is_busy: bool) -> impl IntoElement + use<> {
     let control = |id: &'static str, icon: IconName, area: WindowControlArea| {
         div()
             .id(id)
@@ -106,7 +110,7 @@ fn render_bar(this: &Installer) -> impl IntoElement + use<> {
     };
     // It keeps its place while Retrace is being installed, or the other key would move under the
     // pointer.
-    let close = if this.is_busy() {
+    let close = if is_busy {
         control("close", IconName::WindowClose, WindowControlArea::Drag).opacity(0.3)
     } else {
         control("close", IconName::WindowClose, WindowControlArea::Close)
@@ -126,7 +130,7 @@ fn render_bar(this: &Installer) -> impl IntoElement + use<> {
                 .pl(px(16.0))
                 .window_control_area(WindowControlArea::Drag)
                 .child(mark(18.0))
-                .child(note(title()).font_weight(FontWeight::MEDIUM)),
+                .child(note(title).font_weight(FontWeight::MEDIUM)),
         )
         .child(
             control("minimize", IconName::WindowMinimize, WindowControlArea::Min)
@@ -135,7 +139,7 @@ fn render_bar(this: &Installer) -> impl IntoElement + use<> {
         .child(close)
 }
 
-fn beside_mark(percent: f32, content: Div) -> Div {
+pub(super) fn beside_mark(percent: f32, content: Div) -> Div {
     div()
         .flex()
         .child(
@@ -151,19 +155,21 @@ fn beside_mark(percent: f32, content: Div) -> Div {
         .child(content.flex_1().min_w_0().justify_center().px(px(48.0)))
 }
 
-fn column(content: Div) -> Div {
+pub(super) fn column(content: Div) -> Div {
     content.flex().flex_col().gap(px(16.0))
 }
 
-fn title_line(text: impl Into<gpui_kit::SharedString>) -> Div {
+pub(super) fn title_line(text: impl Into<gpui_kit::SharedString>) -> Div {
     heading(text).text_size(px(36.0)).line_height(px(41.0))
 }
 
-fn text(text: impl Into<gpui_kit::SharedString>) -> Div {
+pub(super) fn text(text: impl Into<gpui_kit::SharedString>) -> Div {
     note(text).text_size(px(16.0)).line_height(px(24.0))
 }
 
-fn tall(key: gpui_kit::component::button::Button) -> gpui_kit::component::button::Button {
+pub(super) fn tall(
+    key: gpui_kit::component::button::Button,
+) -> gpui_kit::component::button::Button {
     key.h(px(KEY_HEIGHT_PX)).px(px(20.0))
 }
 
@@ -373,7 +379,7 @@ fn render_questions(this: &Installer, step: Step, cx: &mut Context<Installer>) -
         )
 }
 
-fn row(
+pub(super) fn row(
     label: &'static str,
     hint: impl Into<gpui_kit::SharedString>,
     problem: Option<gpui_kit::SharedString>,
@@ -752,23 +758,48 @@ fn render_licenses(cx: &mut Context<Installer>) -> Div {
         .child(scroll_area("licenses", div().px(px(44.0)).children(texts)))
 }
 
-fn render_progress(this: &Installer) -> Div {
+fn render_progress(this: &Installer, cx: &mut Context<Installer>) -> Div {
     let percent = this.drawn.round() as u32;
-    let headline = tr!("Installing, {percent}%", "Kuruluyor, yüzde {percent}");
+    let cancelling = this.is_cancelling();
+    let headline = if cancelling {
+        tr("Cancelling", "Vazgeçiliyor").to_string()
+    } else {
+        tr!("Installing, {percent}%", "Kuruluyor, yüzde {percent}")
+    };
     let step = match (&this.page, percent) {
+        _ if cancelling => tr(
+            "Removing the copied files.",
+            "Kopyalanan dosyalar siliniyor.",
+        ),
         (Page::Opening, _) => tr("Opening Retrace.", "Retrace açılıyor."),
         (_, 0) if this.occasion != Occasion::First => {
             tr("Closing Retrace.", "Retrace kapatılıyor.")
         }
         _ => tr("Copying files.", "Dosyalar kopyalanıyor."),
     };
+    let can_cancel = matches!(this.page, Page::Installing) && !cancelling && this.can_cancel();
+    let cancel = can_cancel.then(|| {
+        text_key("cancel", tr("Cancel", "Vazgeç"))
+            .on_click(cx.listener(|this, _, _, cx| this.cancel(cx)))
+    });
+    below_mark(this.drawn, headline, step)
+        // Its place stays, or the mark would jump when the key goes.
+        .child(div().h(px(36.0)).children(cancel))
+}
+
+/// The mark, drawn as far as `percent`, with what is going on below it.
+pub(super) fn below_mark(
+    percent: f32,
+    headline: impl Into<gpui_kit::SharedString>,
+    step: impl Into<gpui_kit::SharedString>,
+) -> Div {
     div()
         .flex()
         .flex_col()
         .items_center()
         .justify_center()
-        .gap(px(26.0))
-        .child(written_mark(MARK_PX, this.drawn))
+        .gap(px(22.0))
+        .child(written_mark(MARK_PX, percent))
         .child(
             div()
                 .flex()

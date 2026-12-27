@@ -11,6 +11,7 @@ mod clip_actions;
 mod installer;
 mod settings_actions;
 mod trimming;
+mod uninstaller;
 mod updating;
 mod views;
 
@@ -46,8 +47,9 @@ mod singleton {
         PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, SYNCHRONIZATION_SYNCHRONIZE,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
-        IsWindowVisible, SW_RESTORE, SetForegroundWindow, ShowWindow,
+        EnumWindows, FindWindowW, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+        IsIconic, IsWindowVisible, SW_HIDE, SW_RESTORE, SetForegroundWindow, ShowWindow,
+        ShowWindowAsync,
     };
     use windows::core::{BOOL, PCWSTR, PWSTR};
 
@@ -83,6 +85,23 @@ mod singleton {
             }
 
             Some(Self(handle))
+        }
+    }
+
+    /// Creates a mutex that exists as long as this process.
+    pub fn hold(name: &str) {
+        let name = windows::core::HSTRING::from(name);
+        // The handle is never closed. Windows does it at the end.
+        if let Err(err) = unsafe { CreateMutexW(None, false, &name) } {
+            tracing::warn!(error = %err, "could not create a mutex");
+        }
+    }
+
+    /// Hides a window of any program.
+    pub fn hide_window(title: &str) {
+        let title = windows::core::HSTRING::from(title);
+        if let Ok(window) = unsafe { FindWindowW(None, &title) } {
+            let _ = unsafe { ShowWindowAsync(window, SW_HIDE) };
         }
     }
 
@@ -264,7 +283,20 @@ fn opening_place(cx: &App) -> (WindowBounds, Option<DisplayId>) {
 fn main() {
     let setup = installation::setup_request(std::env::args_os());
     let name = setup.as_ref().map_or("retrace-ui", |_| "retrace-setup");
-    init_logging(name, &default_data_dir().join(LOG_DIR_NAME));
+    // The uninstaller may delete the usual folder, so its window writes next to the report.
+    let removing = installation::uninstall_request(std::env::args_os());
+    let logs = removing
+        .as_ref()
+        .and_then(|report| report.parent())
+        .map_or_else(
+            || default_data_dir().join(LOG_DIR_NAME),
+            |folder| folder.join(LOG_DIR_NAME),
+        );
+    init_logging(name, &logs);
+    if let Some(report) = removing {
+        uninstaller::run(report);
+        return;
+    }
     if let Some(request) = setup {
         installer::run(request);
         return;
