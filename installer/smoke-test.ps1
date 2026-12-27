@@ -60,7 +60,7 @@ function Test-Running([string]$Name) {
 # Updates as the app does it and returns whether an engine runs afterwards.
 function Invoke-Update([string]$State, [string[]]$More = @()) {
     Invoke-Setup $Setup (@("/LANG=turkish", "/UPDATE=$State") + $More) | Out-Host
-    return Wait-Until { (Test-Running "retrace-engine") } -Seconds 5
+    return Wait-Until { Test-Running "retrace-engine" } -Seconds 5
 }
 
 function Test-Takeover([string]$Text) {
@@ -69,7 +69,7 @@ function Test-Takeover([string]$Text) {
 }
 
 function Get-Hashes {
-    return (Get-ChildItem -Path $App -File -Exclude "unins*" | Sort-Object Name | Get-FileHash).Hash -join " "
+    return (Get-ChildItem -Path $App -File | Where-Object Name -NotLike "unins*" | Sort-Object Name | Get-FileHash).Hash -join " "
 }
 
 try {
@@ -88,7 +88,7 @@ try {
     Assert ($p.WaitForExit(120000) -and $p.ExitCode -ne 0) "an update that cannot replace a file fails"
     $lock.Dispose()
     Assert ((Get-Hashes) -eq $old) "a failed update changes no file"
-    Assert (Wait-Until { (Test-Running "retrace-engine") }) "the old version starts again"
+    Assert (Wait-Until { Test-Running "retrace-engine" }) "the old version starts again"
 
     $env:RETRACE_TEST_SETUP = (Resolve-Path $Setup).Path
     cargo test -p retrace-ui --test real_update -- --ignored | Out-Host
