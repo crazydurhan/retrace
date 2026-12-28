@@ -5860,7 +5860,7 @@ dependencies = [
 
 [[package]]
 name = "retrace-audio-win"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "retrace-config",
  "retrace-core",
@@ -5873,7 +5873,7 @@ dependencies = [
 
 [[package]]
 name = "retrace-buffer"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "retrace-core",
  "serde",
@@ -5882,7 +5882,7 @@ dependencies = [
 
 [[package]]
 name = "retrace-capture-win"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "retrace-core",
  "thiserror 2.0.22",
@@ -5892,7 +5892,7 @@ dependencies = [
 
 [[package]]
 name = "retrace-config"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "retrace-core",
  "serde",
@@ -5905,7 +5905,7 @@ dependencies = [
 
 [[package]]
 name = "retrace-core"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -5920,7 +5920,7 @@ dependencies = [
 
 [[package]]
 name = "retrace-encode-win"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "libloading",
  "retrace-config",
@@ -5931,7 +5931,7 @@ dependencies = [
 
 [[package]]
 name = "retrace-engine"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "chrono",
  "retrace-audio-win",
@@ -5957,7 +5957,7 @@ dependencies = [
 
 [[package]]
 name = "retrace-gallery"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "retrace-core",
  "retrace-media",
@@ -5970,7 +5970,7 @@ dependencies = [
 
 [[package]]
 name = "retrace-ipc"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "retrace-config",
  "retrace-core",
@@ -5985,7 +5985,7 @@ dependencies = [
 
 [[package]]
 name = "retrace-media"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "ffmpeg-next",
  "jpeg-encoder",
@@ -5998,7 +5998,7 @@ dependencies = [
 
 [[package]]
 name = "retrace-ui"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "chrono",
  "ed25519-compact",

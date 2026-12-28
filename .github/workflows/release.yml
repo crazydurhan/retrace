@@ -84,8 +84,8 @@ jobs:
 
           ### What's new
 
-          - "Fit for Discord" makes a copy of the marked part under 10 MB and puts it on the clipboard, ready to paste
-          - Give a clip a name with F2. Its file gets the same name, and you can search for it
+          - Select several clips and press "Join" to make one clip of them, even if they differ in size or format
+          - Play clips from quarter to double speed. Voices keep their pitch
 
           If you have 0.3.0 or newer, Retrace offers this version itself. If you have 0.2.0 or older, download and run it by hand once. Your settings and clips are kept.
 
