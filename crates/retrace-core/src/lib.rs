@@ -26,3 +26,6 @@ pub use traits::{
     AudioCapturePipeline, FrameSource, FrameSurface, NativeSurfaceHandle, NativeSurfaceKind,
     Notifier, SaveNotification, TracingNotifier, VideoEncoder, VideoFrame,
 };
+
+/// What the user has to add to Dota 2 in Steam, so that it tells what happens in a match.
+pub const DOTA2_LAUNCH_OPTION: &str = "-gamestateintegration";

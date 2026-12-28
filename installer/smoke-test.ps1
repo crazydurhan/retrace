@@ -327,14 +327,17 @@ function Test-Updates {
     $steam = Join-Path $env:TEMP "smoke-steam"
     $cs2 = Join-Path $steam "steamapps\common\Counter-Strike Global Offensive\game\csgo\cfg"
     $game = Join-Path $cs2 "gamestate_integration_retrace.cfg"
-    New-Item -ItemType Directory -Force -Path $cs2 | Out-Null
+    $dota2 = Join-Path $steam "steamapps\common\dota 2 beta\game\dota\cfg"
+    $dota2Folder = Join-Path $dota2 "gamestate_integration"
+    New-Item -ItemType Directory -Force -Path $cs2, $dota2 | Out-Null
     New-Item -Force -Path "HKCU:\Software\Valve\Steam" | Out-Null
     New-ItemProperty -Path "HKCU:\Software\Valve\Steam" -Name "SteamPath" -Value $steam.Replace("\", "/") | Out-Null
     Get-Process -Name "retrace-engine" | Stop-Process -Force
     $engine.WaitForExit()
-    Add-Content -Path $Config -Value "`n[auto_clips]`ncs2 = true"
+    Add-Content -Path $Config -Value "`n[auto_clips]`ncs2 = true`ndota2 = true"
     $engine = @(Start-Engine)[-1]
     Assert (Wait-Until { Test-Path -LiteralPath $game }) "CS2 gets a file"
+    Assert (Wait-Until { Test-Path -Path (Join-Path $dota2Folder "*.cfg") }) "Dota 2 gets a file"
     $text = Get-Content -LiteralPath $game -Raw
     Assert ($text -match '"uri" "(?<uri>[^"]+)"') "it has an address"
     $uri = $Matches.uri
@@ -382,6 +385,7 @@ function Test-Updates {
     Assert ($engine.WaitForExit(5000)) "uninstalling closes the engine"
     Assert (-not (Test-Autostart)) "uninstalling removes autostart"
     Assert (-not (Test-Path -LiteralPath $game)) "uninstalling removes the file from CS2"
+    Assert (-not (Test-Path -LiteralPath $dota2Folder)) "uninstalling removes the folder from Dota 2"
     Remove-Item -Path "HKCU:\Software\Valve\Steam"
 }
 

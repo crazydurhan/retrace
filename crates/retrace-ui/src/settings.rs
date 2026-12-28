@@ -108,8 +108,8 @@ impl SettingsSection {
                 "Uzunluk, klasör ve dosya biçimi.",
             ),
             Self::AutoClips => tr(
-                "Good rounds are saved without a key press.",
-                "İyi rauntlar sen tuşa basmadan kaydedilir.",
+                "Good moments in games are saved without a key press.",
+                "Oyundaki iyi anlar sen tuşa basmadan kaydedilir.",
             ),
             Self::Hotkeys => tr(
                 "Keys that work in every game and program.",
@@ -623,7 +623,9 @@ impl SettingsEditorState {
                 }
                 fields
             }
-            SettingsSection::AutoClips => vec!["cs2", "cs2_min_kills", "max_gb"],
+            SettingsSection::AutoClips => {
+                vec!["cs2", "cs2_min_kills", "dota2", "dota2_min_kills", "max_gb"]
+            }
             SettingsSection::Hotkeys => {
                 let mut fields = vec!["save_replay", "save_last"];
                 if adv {

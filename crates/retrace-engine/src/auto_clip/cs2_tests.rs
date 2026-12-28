@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use super::*;
 
 const ME: &str = "76561198000000001";
@@ -197,14 +199,6 @@ fn unknown_or_missing_fields_are_no_error() {
 }
 
 #[test]
-fn a_message_without_the_token_is_not_ours() {
-    let state = GameState::parse(&message(ME, "live", "live", 0, 100)).unwrap();
-    assert!(state.has_token("secret"));
-    assert!(!state.has_token("other"));
-    assert!(!GameState::parse(b"{}").unwrap().has_token(""));
-}
-
-#[test]
 fn the_clip_goes_from_before_the_first_kill_to_after_the_last() {
     let start = Instant::now();
     let at = |secs| start + Duration::from_secs(secs);
@@ -221,60 +215,4 @@ fn the_clip_goes_from_before_the_first_kill_to_after_the_last() {
         moment.part(at(33), &RULES),
         (Duration::from_secs(23), Duration::ZERO)
     );
-}
-
-fn steam_with_cs2(dir: &std::path::Path) -> (PathBuf, PathBuf) {
-    let steam = dir.join("Steam");
-    let library = dir.join("Games");
-    let cfg = library.join("steamapps/common/Counter-Strike Global Offensive/game/csgo/cfg");
-    std::fs::create_dir_all(steam.join("steamapps")).unwrap();
-    std::fs::create_dir_all(&cfg).unwrap();
-    let path = library.display().to_string().replace('\\', "\\\\");
-    let folders = format!(
-        "\"libraryfolders\"\n{{\n\t\"0\"\n\t{{\n\t\t\"path\"\t\t\"C:\\\\Nowhere\"\n\t\t\"label\"\t\t\"\"\n\t}}\n\t\"1\"\n\t{{\n\t\t\"path\"\t\t\"{path}\"\n\t}}\n}}\n"
-    );
-    std::fs::write(steam.join("steamapps/libraryfolders.vdf"), folders).unwrap();
-    (steam, cfg)
-}
-
-#[test]
-fn the_game_is_found_in_another_library_and_its_file_comes_and_goes() {
-    let dir = tempfile::tempdir().unwrap();
-    let (steam, cfg) = steam_with_cs2(dir.path());
-    let own = cfg.join("autoexec.cfg");
-    std::fs::write(&own, "bind x").unwrap();
-
-    let folders = config_folders(&steam);
-    assert_eq!(folders, std::slice::from_ref(&cfg));
-    assert_eq!(read_token(&folders), None);
-    assert!(write_files(&folders, 41_880, "abc123").unwrap(), "new");
-    assert!(!write_files(&folders, 41_880, "abc123").unwrap(), "same");
-    assert_eq!(read_token(&folders).as_deref(), Some("abc123"));
-
-    let text = std::fs::read_to_string(cfg.join(FILE_NAME)).unwrap();
-    assert!(
-        text.contains("\"uri\" \"http://127.0.0.1:41880/\""),
-        "{text}"
-    );
-    assert!(text.contains("\"token\" \"abc123\""), "{text}");
-    assert_eq!(text.matches('{').count(), text.matches('}').count());
-
-    remove_files(&folders);
-    assert!(!cfg.join(FILE_NAME).exists());
-    assert!(own.exists());
-    remove_files(&folders);
-}
-
-#[test]
-fn a_computer_without_the_game_has_no_folders() {
-    let dir = tempfile::tempdir().unwrap();
-    assert!(config_folders(dir.path()).is_empty());
-}
-
-#[test]
-fn tokens_are_long_and_differ() {
-    let (a, b) = (new_token(), new_token());
-    assert_eq!(a.len(), 32);
-    assert!(a.bytes().all(|c| c.is_ascii_hexdigit()));
-    assert_ne!(a, b);
 }

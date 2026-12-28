@@ -1,6 +1,9 @@
 //! Saves clips without a key press when a game tells of something worth it.
 
-pub mod cs2;
+mod cs2;
+mod dota2;
+mod integration;
+mod moment;
 mod receiver;
 
 use std::io;
@@ -12,16 +15,77 @@ use retrace_core::{RetraceError, tr};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 
-use self::cs2::{GameState, KillTracker, Moment, Rules};
+use self::integration::{GameState, Integration};
+use self::moment::{Moment, Rules, Tracker};
 use crate::orchestrator::EngineHandle;
 
 /// With this argument the program only takes its files out of the games. The uninstaller uses it.
 pub const REMOVE_FILES_ARG: &str = "--remove-game-files";
 
-/// The first that is free is taken. The game learns it from its file.
-const PORTS: std::ops::Range<u16> = 41_730..41_740;
+/// A game that tells what happens in it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Game {
+    Cs2,
+    Dota2,
+}
 
-/// A moment waits no longer than this for the end of its round.
+impl Game {
+    const ALL: [Self; 2] = [Self::Cs2, Self::Dota2];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Cs2 => "CS2",
+            Self::Dota2 => "Dota 2",
+        }
+    }
+
+    /// Name of its program, by which its clips are listed.
+    fn app_name(self) -> &'static str {
+        match self {
+            Self::Cs2 => cs2::APP_NAME,
+            Self::Dota2 => dota2::APP_NAME,
+        }
+    }
+
+    fn integration(self) -> &'static Integration {
+        match self {
+            Self::Cs2 => &cs2::INTEGRATION,
+            Self::Dota2 => &dota2::INTEGRATION,
+        }
+    }
+
+    /// The first that is free is taken. The game learns it from its file, but only when it
+    /// starts, so each game has its own.
+    fn ports(self) -> std::ops::Range<u16> {
+        match self {
+            Self::Cs2 => 41_730..41_740,
+            Self::Dota2 => 41_740..41_750,
+        }
+    }
+
+    fn tracker(self) -> Box<dyn Tracker> {
+        match self {
+            Self::Cs2 => Box::<cs2::KillTracker>::default(),
+            Self::Dota2 => Box::<dota2::KillTracker>::default(),
+        }
+    }
+
+    fn is_wanted(self, config: &RetraceConfig) -> bool {
+        match self {
+            Self::Cs2 => config.auto_clips.cs2,
+            Self::Dota2 => config.auto_clips.dota2,
+        }
+    }
+
+    fn min_kills(self, config: &RetraceConfig) -> u32 {
+        match self {
+            Self::Cs2 => config.auto_clips.cs2_min_kills,
+            Self::Dota2 => config.auto_clips.dota2_min_kills,
+        }
+    }
+}
+
+/// A moment waits no longer than this for more kills.
 const MAX_HOLD: Duration = Duration::from_secs(50);
 
 /// What a clip has before the first and after the last kill.
@@ -41,12 +105,12 @@ impl Default for Timing {
 }
 
 impl Timing {
-    fn rules(self, config: &RetraceConfig) -> Rules {
+    fn rules(self, game: Game, config: &RetraceConfig) -> Rules {
         let replay = Duration::from_secs(config.replay.duration_secs.into());
         // A clip begins at a keyframe, so a little more than its length is needed.
         let spare = self.lead + Duration::from_secs(2);
         Rules {
-            min_kills: config.auto_clips.cs2_min_kills,
+            min_kills: game.min_kills(config),
             lead: self.lead,
             tail: self.tail,
             hold: replay.saturating_sub(spare).min(MAX_HOLD),
@@ -54,16 +118,28 @@ impl Timing {
     }
 }
 
-/// Follows the setting and the game until the engine quits. `steam` is where Steam is installed.
+/// Follows the settings and the games until the engine quits. `steam` is where Steam is installed.
 pub async fn run(handle: EngineHandle, steam: Option<PathBuf>, timing: Timing) {
+    let [cs2, dota2] = Game::ALL.map(|game| run_game(game, handle.clone(), steam.clone(), timing));
+    tokio::join!(cs2, dota2);
+}
+
+async fn run_game(game: Game, handle: EngineHandle, steam: Option<PathBuf>, timing: Timing) {
     let mut shutdown = handle.subscribe_shutdown();
     let mut changes = handle.subscribe_config();
     // What the user has just turned on or off deserves an answer, but not every start.
     let mut just_changed = false;
     loop {
         changes.mark_unchanged();
-        if handle.get_config().auto_clips.cs2 {
-            let session = follow_cs2(&handle, steam.clone(), timing, &mut changes, just_changed);
+        if game.is_wanted(&handle.get_config()) {
+            let session = follow(
+                game,
+                &handle,
+                steam.clone(),
+                timing,
+                &mut changes,
+                just_changed,
+            );
             tokio::select! {
                 _ = shutdown.wait_for(|&quit| quit) => return,
                 () = session => {}
@@ -71,12 +147,12 @@ pub async fn run(handle: EngineHandle, steam: Option<PathBuf>, timing: Timing) {
         } else {
             let steam = steam.clone();
             let _ = tokio::task::spawn_blocking(move || {
-                remove_game_files(steam.as_deref());
+                remove_files(game, steam.as_deref());
             })
             .await;
             tokio::select! {
                 _ = shutdown.wait_for(|&quit| quit) => return,
-                () = until(&handle, &mut changes, true) => {}
+                () = until(game, &handle, &mut changes, true) => {}
             }
         }
         just_changed = true;
@@ -85,14 +161,21 @@ pub async fn run(handle: EngineHandle, steam: Option<PathBuf>, timing: Timing) {
 
 /// Takes Retrace's files out of the games.
 pub fn remove_game_files(steam: Option<&Path>) {
-    if let Some(steam) = steam {
-        cs2::remove_files(&cs2::config_folders(steam));
+    for game in Game::ALL {
+        remove_files(game, steam);
     }
 }
 
-/// Waits until the setting for CS2 is `wanted`.
-async fn until(handle: &EngineHandle, changes: &mut watch::Receiver<()>, wanted: bool) {
-    while handle.get_config().auto_clips.cs2 != wanted {
+fn remove_files(game: Game, steam: Option<&Path>) {
+    if let Some(steam) = steam {
+        let files = game.integration();
+        integration::remove_files(&integration::config_folders(steam, files), files);
+    }
+}
+
+/// Waits until the setting for `game` is `wanted`.
+async fn until(game: Game, handle: &EngineHandle, changes: &mut watch::Receiver<()>, wanted: bool) {
+    while game.is_wanted(&handle.get_config()) != wanted {
         if changes.changed().await.is_err() {
             std::future::pending::<()>().await;
         }
@@ -107,39 +190,46 @@ enum SetupError {
 }
 
 /// Runs until the setting is turned off.
-async fn follow_cs2(
+async fn follow(
+    game: Game,
     handle: &EngineHandle,
     steam: Option<PathBuf>,
     timing: Timing,
     changes: &mut watch::Receiver<()>,
     just_changed: bool,
 ) {
-    let (listener, is_new) = match prepare(steam).await {
+    let (listener, is_new) = match prepare(game, steam).await {
         Ok(ready) => ready,
         Err(err) => {
-            tracing::warn!(?err, "no automatic clips from CS2");
+            tracing::warn!(?err, ?game, "no automatic clips");
+            let name = game.name();
             if just_changed {
                 let text = match err {
-                    SetupError::NoGame => tr(
-                        "CS2 was not found on this computer. After installing it, turn this off and on again.",
-                        "CS2 bu bilgisayarda bulunamadı. Kurduktan sonra bu ayarı kapatıp yeniden aç.",
-                    )
-                    .to_string(),
+                    SetupError::NoGame => tr!(
+                        "{name} was not found on this computer. After installing it, turn this off and on again.",
+                        "{name} bu bilgisayarda bulunamadı. Kurduktan sonra bu ayarı kapatıp yeniden aç.",
+                    ),
                     SetupError::Io(err) => RetraceError::Io(err).explain(),
                 };
                 let title = tr("No automatic clips yet", "Otomatik klip açılamadı");
                 handle.notify_error(title, &text);
             }
-            return until(handle, changes, false).await;
+            return until(game, handle, changes, false).await;
         }
     };
     if just_changed && is_new {
         handle.notify_info(
             tr("Automatic clips are on", "Otomatik klip açık"),
-            tr(
-                "If CS2 is running, start it again.",
-                "CS2 açıksa kapatıp yeniden aç.",
-            ),
+            match game {
+                Game::Cs2 => tr(
+                    "If CS2 is running, start it again.",
+                    "CS2 açıksa kapatıp yeniden aç.",
+                ),
+                Game::Dota2 => tr(
+                    "Add the launch option in Steam, then start Dota 2 again.",
+                    "Steam'de başlatma seçeneğini ekle, sonra Dota 2'yi yeniden aç.",
+                ),
+            },
         );
     }
 
@@ -147,14 +237,14 @@ async fn follow_cs2(
     let (tx, mut messages) = mpsc::channel(16);
     let mut receiving = tokio::task::JoinSet::new();
     receiving.spawn(receiver::receive(listener, tx));
-    let mut tracker = KillTracker::default();
+    let mut tracker = game.tracker();
     let mut heard = false;
     loop {
         let config = handle.get_config();
-        if !config.auto_clips.cs2 {
+        if !game.is_wanted(&config) {
             return;
         }
-        let rules = timing.rules(&config);
+        let rules = timing.rules(game, &config);
         let next = tracker.next_poll(&rules);
         let wake = tokio::time::sleep_until(next.unwrap_or_else(Instant::now).into());
         tokio::select! {
@@ -162,7 +252,17 @@ async fn follow_cs2(
                 let state = GameState::parse(&body).filter(|state| state.has_token(&token));
                 if let Some(state) = state {
                     if !std::mem::replace(&mut heard, true) {
-                        tracing::info!("CS2 is connected");
+                        let name = game.name();
+                        tracing::info!("{name} is connected");
+                        if just_changed {
+                            handle.notify_info(
+                                &tr!("{name} is connected", "{name} bağlandı"),
+                                tr(
+                                    "Good moments are saved by themselves.",
+                                    "İyi anlar kendiliğinden kaydedilir.",
+                                ),
+                            );
+                        }
                     }
                     tracker.update(Instant::now(), &state);
                 }
@@ -171,26 +271,30 @@ async fn follow_cs2(
             changed = changes.changed() => if changed.is_err() { return },
         }
         while let Some(moment) = tracker.poll(Instant::now(), &rules) {
-            save(handle, moment, &rules);
+            save(game, handle, moment, &rules);
         }
     }
 }
 
 /// Listens, and tells the game where. Returns whether the game has to be started again.
-async fn prepare(steam: Option<PathBuf>) -> Result<((TcpListener, String), bool), SetupError> {
+async fn prepare(
+    game: Game,
+    steam: Option<PathBuf>,
+) -> Result<((TcpListener, String), bool), SetupError> {
+    let files = game.integration();
     let folders = tokio::task::spawn_blocking(move || {
-        steam.map_or_else(Vec::new, |steam| cs2::config_folders(&steam))
+        steam.map_or_else(Vec::new, |steam| integration::config_folders(&steam, files))
     })
     .await
     .unwrap_or_default();
     if folders.is_empty() {
         return Err(SetupError::NoGame);
     }
-    let listener = listen().await.map_err(SetupError::Io)?;
+    let listener = listen(game.ports()).await.map_err(SetupError::Io)?;
     let port = listener.local_addr().map_err(SetupError::Io)?.port();
     let written = tokio::task::spawn_blocking(move || {
-        let token = cs2::read_token(&folders).unwrap_or_else(cs2::new_token);
-        cs2::write_files(&folders, port, &token).map(|is_new| (token, is_new))
+        let token = integration::read_token(&folders).unwrap_or_else(integration::new_token);
+        integration::write_files(&folders, files, port, &token).map(|is_new| (token, is_new))
     })
     .await
     .unwrap_or_else(|err| Err(io::Error::other(err)));
@@ -198,9 +302,9 @@ async fn prepare(steam: Option<PathBuf>) -> Result<((TcpListener, String), bool)
     Ok(((listener, token), is_new))
 }
 
-async fn listen() -> io::Result<TcpListener> {
+async fn listen(ports: std::ops::Range<u16>) -> io::Result<TcpListener> {
     let mut last = io::Error::from(io::ErrorKind::AddrInUse);
-    for port in PORTS {
+    for port in ports {
         match TcpListener::bind(("127.0.0.1", port)).await {
             Ok(listener) => return Ok(listener),
             Err(err) => last = err,
@@ -209,15 +313,15 @@ async fn listen() -> io::Result<TcpListener> {
     Err(last)
 }
 
-fn save(handle: &EngineHandle, moment: Moment, rules: &Rules) {
+fn save(game: Game, handle: &EngineHandle, moment: Moment, rules: &Rules) {
     let (length, end) = moment.part(Instant::now(), rules);
-    tracing::info!(kills = moment.kills, ?length, "saving a clip of this round");
+    tracing::info!(kills = moment.kills, ?length, "saving a clip");
     let handle = handle.clone();
     tokio::spawn(async move {
         // A failed save has already been reported.
-        let saved = handle.save_moment(cs2::APP_NAME, moment.kills, length, end);
+        let saved = handle.save_moment(game.app_name(), moment.kills, length, end);
         if let Err(err) = saved.await {
-            tracing::warn!(error = %err, "no clip of this round");
+            tracing::warn!(error = %err, "no automatic clip");
         }
     });
 }

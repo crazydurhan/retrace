@@ -1,12 +1,12 @@
 //! Clips that games save by themselves.
 
-use gpui_kit::{Context, IntoElement, ParentElement, Styled, div, px};
-use retrace_config::MIN_KILLS_RANGE;
-use retrace_core::tr;
+use gpui_kit::{ClipboardItem, Context, IntoElement, ParentElement, Styled, div, px};
+use retrace_config::{MIN_KILLS_RANGE, RetraceConfig};
+use retrace_core::{DOTA2_LAUNCH_OPTION, tr};
 use retrace_ui::theme;
 
 use crate::app::RetraceApp;
-use crate::views::widgets::{note, option, option_group};
+use crate::views::widgets::{key, note, option, option_group};
 
 use super::rows::{change, field_row, section, setting_switch_row, space_limit};
 
@@ -28,16 +28,6 @@ pub(super) fn render_auto_clips_section(
         |config| &mut config.auto_clips.cs2,
     ));
     if auto_clips.cs2 {
-        let kills = MIN_KILLS_RANGE
-            .map(|kills| {
-                option(
-                    ("auto-cs2-kills", kills as usize),
-                    kills.to_string(),
-                    auto_clips.cs2_min_kills == kills,
-                    change(cx, move |config| config.auto_clips.cs2_min_kills = kills),
-                )
-            })
-            .collect::<Vec<_>>();
         cs2 = cs2.child(field_row(
             tr("Kills in one round", "Bir raunttaki leş sayısı"),
             Some(tr(
@@ -45,8 +35,57 @@ pub(super) fn render_auto_clips_section(
                 "Bu kadar ya da daha fazla leş aldığın raunt tek klip olur. İlk leşten 10 saniye önce başlar, son leşten 5 saniye sonra biter. Ölünce ya da raunt bitince kaydedilir.",
             )),
             app.settings.field_error("auto_clips.cs2_min_kills"),
-            option_group(kills),
+            kill_options("auto-cs2-kills", auto_clips.cs2_min_kills, cx, |config, kills| {
+                config.auto_clips.cs2_min_kills = kills;
+            }),
         ));
+    }
+
+    let mut dota2 = section("Dota 2").child(setting_switch_row(
+        "auto-dota2",
+        tr("Save multi-kills", "Çoklu leşleri kaydet"),
+        tr(
+            "Works like in CS2, but also needs a launch option in Steam. It may make Dota 2 run a little slower.",
+            "CS2'deki gibi çalışır, ama Steam'de bir başlatma seçeneği de ister. Dota 2'yi biraz yavaşlatabilir.",
+        ),
+        auto_clips.dota2,
+        cx,
+        |config| &mut config.auto_clips.dota2,
+    ));
+    if auto_clips.dota2 {
+        dota2 = dota2
+            .child(field_row(
+                tr("Launch option", "Başlatma seçeneği"),
+                Some(tr(
+                    "In Steam, right-click Dota 2, choose Properties, and paste this under Launch options. Then start Dota 2 again.",
+                    "Steam'de Dota 2'ye sağ tıkla, Özellikler'i aç ve bunu Başlatma Seçenekleri'ne yapıştır. Sonra Dota 2'yi yeniden aç.",
+                )),
+                None,
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(theme::space_md()))
+                    .child(div().text_sm().child(DOTA2_LAUNCH_OPTION))
+                    .child(
+                        key("copy-dota2-option", tr("Copy", "Kopyala")).on_click(|_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                DOTA2_LAUNCH_OPTION.to_string(),
+                            ));
+                        }),
+                    ),
+            ))
+            .child(field_row(
+                tr("Kills in a row", "Art arda leş sayısı"),
+                Some(tr(
+                    "Kills count together while the next one comes within about 18 seconds, as in the game. 3 is a triple kill, 5 a rampage.",
+                    "Bir sonraki leş yaklaşık 18 saniye içinde gelirse birlikte sayılır, oyundaki gibi. 3 triple kill, 5 rampage demek.",
+                )),
+                app.settings.field_error("auto_clips.dota2_min_kills"),
+                kill_options("auto-dota2-kills", auto_clips.dota2_min_kills, cx, |config, kills| {
+                    config.auto_clips.dota2_min_kills = kills;
+                }),
+            ));
     }
 
     let limit = Some(auto_clips.max_gb).filter(|&gb| gb > 0);
@@ -67,9 +106,28 @@ pub(super) fn render_auto_clips_section(
         .flex_col()
         .gap(px(theme::space_lg()))
         .child(cs2)
+        .child(dota2)
         .child(space)
         .child(note(tr(
-            "This only works while Retrace is recording. Warmup, Deathmatch, and Arms Race do not count.",
-            "Yalnızca Retrace kayıttayken çalışır. Isınma, Ölüm Maçı ve Silahlanma Yarışı sayılmaz.",
+            "This only works while Retrace is recording. In CS2, warmup, Deathmatch, and Arms Race do not count.",
+            "Yalnızca Retrace kayıttayken çalışır. CS2'de ısınma, Ölüm Maçı ve Silahlanma Yarışı sayılmaz.",
         )))
+}
+
+/// Chooses how many kills are worth a clip.
+fn kill_options(
+    id: &'static str,
+    current: u32,
+    cx: &mut Context<RetraceApp>,
+    set: fn(&mut RetraceConfig, u32),
+) -> impl IntoElement + use<> {
+    let options = MIN_KILLS_RANGE.map(|kills| {
+        option(
+            (id, kills as usize),
+            kills.to_string(),
+            current == kills,
+            change(cx, move |config| set(config, kills)),
+        )
+    });
+    option_group(options.collect::<Vec<_>>())
 }

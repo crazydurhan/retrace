@@ -1676,7 +1676,7 @@ async fn a_damaged_gallery_does_not_stop_the_engine() {
 
 /// Sends a message as CS2 does, to the address in the file that Retrace gave it.
 #[cfg(feature = "ffmpeg")]
-async fn cs2_says(file: &Path, phase: &str, kills: u32, token: Option<&str>) {
+async fn game_says(file: &Path, state: &str, token: Option<&str>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let text = std::fs::read_to_string(file).unwrap();
@@ -1686,16 +1686,22 @@ async fn cs2_says(file: &Path, phase: &str, kills: u32, token: Option<&str>) {
     };
     let address = after("http://");
     let token = token.map_or_else(|| after("\"token\" \""), str::to_string);
-    let body = format!(
-        r#"{{"provider":{{"steamid":"1"}},"map":{{"mode":"competitive","phase":"live"}},
-            "round":{{"phase":"{phase}"}},"auth":{{"token":"{token}"}},
-            "player":{{"steamid":"1","state":{{"health":90,"round_kills":{kills}}}}}}}"#
-    );
+    let body = format!(r#"{{"auth":{{"token":"{token}"}},{state}}}"#);
     let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
     let head = format!("POST / HTTP/1.1\r\nContent-Length: {}\r\n\r\n", body.len());
     stream.write_all((head + &body).as_bytes()).await.unwrap();
     let mut answer = [0; 64];
     assert!(stream.read(&mut answer).await.unwrap() > 0);
+}
+
+#[cfg(feature = "ffmpeg")]
+async fn cs2_says(file: &Path, phase: &str, kills: u32, token: Option<&str>) {
+    let state = format!(
+        r#""provider":{{"steamid":"1"}},"map":{{"mode":"competitive","phase":"live"}},
+            "round":{{"phase":"{phase}"}},
+            "player":{{"steamid":"1","state":{{"health":90,"round_kills":{kills}}}}}"#
+    );
+    game_says(file, &state, token).await;
 }
 
 #[cfg(feature = "ffmpeg")]
@@ -1758,6 +1764,67 @@ async fn cs2_kills_save_a_clip_only_while_that_is_wanted() {
     let update = IpcRequest::UpdateConfig(config);
     env.client.request(update).await.unwrap();
     wait_until("the file is gone", || !file.exists()).await;
+
+    env.handle.request_shutdown();
+    tokio::time::timeout(Duration::from_secs(5), service)
+        .await
+        .expect("ends with the engine")
+        .unwrap();
+    env.shutdown().await;
+}
+
+#[cfg(feature = "ffmpeg")]
+#[tokio::test]
+async fn dota_2_kills_save_a_clip_next_to_cs2() {
+    use retrace_engine::auto_clip::{self, Timing};
+
+    let mut env = TestEngineHarness::start_with_mock_h264_aac_stream().await;
+    let steam = env._temp.path().join("Steam");
+    let cs2 = steam.join("steamapps/common/Counter-Strike Global Offensive/game/csgo/cfg");
+    let dota2 = steam.join("steamapps/common/dota 2 beta/game/dota/cfg");
+    std::fs::create_dir_all(&cs2).unwrap();
+    std::fs::create_dir_all(&dota2).unwrap();
+    let name = "gamestate_integration_retrace.cfg";
+    let (cs2, dota2) = (
+        cs2.join(name),
+        dota2.join("gamestate_integration").join(name),
+    );
+    // Fills almost the whole replay, so that the moment cannot wait long for more kills.
+    let timing = Timing {
+        lead: Duration::from_secs(12),
+        tail: Duration::from_millis(100),
+    };
+    let service = tokio::spawn(auto_clip::run(env.handle.clone(), Some(steam), timing));
+
+    let mut config = env.handle.get_config();
+    config.replay.duration_secs = 15;
+    config.auto_clips.cs2 = true;
+    config.auto_clips.dota2 = true;
+    let update = IpcRequest::UpdateConfig(config.clone());
+    env.client.request(update).await.unwrap();
+    wait_until("the files", || cs2.exists() && dota2.exists()).await;
+
+    env.feed_seconds(15).await;
+    let kills = |kills| format!(r#""player":{{"activity":"playing","kills":{kills}}}"#);
+    game_says(&dota2, &kills(7), None).await;
+    game_says(&dota2, &kills(10), None).await;
+    let notifier = env.notifier.clone();
+    for _ in 0..60 {
+        if !notifier.saved_notifications().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let saved = notifier.saved_notifications();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].app_name, "dota2");
+    assert_eq!(saved[0].auto_kills, Some(3));
+
+    config.auto_clips.dota2 = false;
+    let update = IpcRequest::UpdateConfig(config);
+    env.client.request(update).await.unwrap();
+    wait_until("its file is gone", || !dota2.exists()).await;
+    assert!(cs2.exists(), "each game has its own switch");
 
     env.handle.request_shutdown();
     tokio::time::timeout(Duration::from_secs(5), service)

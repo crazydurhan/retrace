@@ -109,12 +109,18 @@ pub fn validate_config(cfg: &RetraceConfig) -> Result<(), Vec<ConfigValidationEr
 }
 
 fn validate_auto_clips(cfg: &RetraceConfig, errors: &mut Vec<ConfigValidationError>) {
-    let kills = cfg.auto_clips.cs2_min_kills;
-    if !MIN_KILLS_RANGE.contains(&kills) {
+    let clips = &cfg.auto_clips;
+    for (field, kills) in [
+        ("auto_clips.cs2_min_kills", clips.cs2_min_kills),
+        ("auto_clips.dota2_min_kills", clips.dota2_min_kills),
+    ] {
+        if MIN_KILLS_RANGE.contains(&kills) {
+            continue;
+        }
         errors.push(ConfigValidationError::new(
-            "auto_clips.cs2_min_kills",
+            field,
             format!(
-                "cs2_min_kills {kills} must be within {}..={}",
+                "{kills} kills must be within {}..={}",
                 MIN_KILLS_RANGE.start(),
                 MIN_KILLS_RANGE.end()
             ),
