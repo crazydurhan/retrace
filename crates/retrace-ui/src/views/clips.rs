@@ -945,8 +945,8 @@ fn render_actions(
                     key("discord-btn", tr("Fit for Discord", "Discord'a sığdır"))
                         .off_when(!can_trim)
                         .tooltip(tr(
-                            "Makes a copy of the marked part under 10 MB, ready to paste",
-                            "İşaretli kısmın 10 MB altı bir kopyasını yapar, yapıştırman yeter",
+                            "Makes a copy of the marked part under 20 MB, ready to paste",
+                            "İşaretli kısmın 20 MB altı bir kopyasını yapar, yapıştırman yeter",
                         ))
                         .on_click(cx.listener(|this, _, _, cx| this.fit_for_discord(cx)))
                 }))

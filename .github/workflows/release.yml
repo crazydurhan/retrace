@@ -86,6 +86,7 @@ jobs:
 
           - Select several clips and press "Join" to make one clip of them, even if they differ in size or format
           - Play clips from quarter to double speed. Voices keep their pitch
+          - "Fit for Discord" uses the new limit of 20 MB, so clips look better
 
           If you have 0.3.0 or newer, Retrace offers this version itself. If you have 0.2.0 or older, download and run it by hand once. Your settings and clips are kept.
 

@@ -77,8 +77,8 @@ impl RetraceApp {
         if trim.selected_duration_ms() > longest_ms {
             let longest = format_duration_ms(longest_ms);
             self.report(Problem::new(tr!(
-                "At most {longest} fit in the 10 MB that Discord allows. Mark a shorter part on the timeline.",
-                "Discord'un 10 MB sınırına en fazla {longest} sığar. Zaman çizelgesinde daha kısa bir kısım işaretle.",
+                "At most {longest} fit in the 20 MB that Discord allows. Mark a shorter part on the timeline.",
+                "Discord'un 20 MB sınırına en fazla {longest} sığar. Zaman çizelgesinde daha kısa bir kısım işaretle.",
             )));
             cx.notify();
             return;

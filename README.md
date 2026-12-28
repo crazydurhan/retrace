@@ -33,7 +33,7 @@ The yellow strip is the recording held in memory, with the present at the right 
 - Browse clips by day as a list or a grid, sort them, and find them by app or name.
 - Play and trim clips in the app, from quarter to double speed. Trimming keeps the original quality, or re-encodes the video to start at the exact frame. It shows its progress, and closing the window does not lose it.
 - Choose which audio tracks to export, combined or separate.
-- Make a copy under 10 MB for Discord with one press. It is on the clipboard when it is ready.
+- Make a copy under 20 MB for Discord with one press. It is on the clipboard when it is ready.
 - Join several clips into one, even if they differ in size or format.
 - Drag clips into a chat, or copy and paste them.
 - Give a clip a name. Its file gets the same name.

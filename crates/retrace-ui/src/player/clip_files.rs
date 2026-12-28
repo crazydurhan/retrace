@@ -10,7 +10,7 @@ use retrace_media::{AudioExportMode, LosslessTrimmer, TrimProgress, TrimVideo, j
 use crate::library::recorded_at;
 
 /// What Discord accepts in one message without a subscription.
-pub const DISCORD_MAX_BYTES: u64 = 10_000_000;
+pub const DISCORD_MAX_BYTES: u64 = 20_000_000;
 
 /// Snapshot returned from a background `GalleryStore` query.
 #[derive(Debug, Clone, Default)]
