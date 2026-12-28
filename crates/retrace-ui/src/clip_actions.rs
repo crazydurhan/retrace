@@ -12,7 +12,7 @@ use retrace_gallery::ClipRecord;
 use retrace_ui::drag::drag_files;
 use retrace_ui::library::{ClipSort, Direction, Library};
 use retrace_ui::player::{
-    SPEEDS, TrimRangeState, copy_files_to_clipboard, delete_clips_from_store,
+    ClipGroup, SPEEDS, TrimRangeState, copy_files_to_clipboard, delete_clips_from_store,
     load_gallery_snapshot, reveal_in_file_manager, set_clips_kept,
 };
 use retrace_ui::state::{AppTab, load_recent_clips_from_store};
@@ -128,13 +128,13 @@ impl RetraceApp {
                 }
                 match result {
                     Ok(snapshot) => {
-                        let mut apps = snapshot.apps;
-                        app.hide_deleted(&mut apps);
+                        let (mut apps, mut automatic) = (snapshot.apps, snapshot.automatic);
+                        app.hide_deleted(&mut apps, &mut automatic);
                         let mut clips = snapshot.clips;
                         clips.retain(|clip| !app.is_deleted(clip.id));
                         app.show_clips(Library::new(clips, app.library.view.sort), to_top);
                         app.thumbnails.forget_files();
-                        app.set_clips_apps(apps, cx);
+                        app.set_clips_groups(apps, automatic, cx);
                         if sync_dir {
                             app.refresh_recent_clips(cx);
                         }
@@ -272,34 +272,39 @@ impl RetraceApp {
         }
     }
 
-    /// Takes over the apps in the gallery and drops the app filter if its last clip is gone.
-    fn set_clips_apps(&mut self, apps: Vec<(String, u64)>, cx: &mut Context<Self>) {
-        if self.clips_apps == apps {
+    /// Takes over what the filter offers, and drops the filter if its last clip is gone.
+    fn set_clips_groups(
+        &mut self,
+        apps: Vec<(String, u64)>,
+        automatic: u64,
+        cx: &mut Context<Self>,
+    ) {
+        if self.clips_apps == apps && self.clips_automatic == automatic {
             return;
         }
         self.clips_apps = apps;
-        self.clips_app_select_stale = true;
-        let gone = self.clips_filter.selected_app.as_ref().is_some_and(|app| {
-            !self
+        self.clips_automatic = automatic;
+        self.clips_group_select_stale = true;
+        let gone = match &self.clips_filter.group {
+            ClipGroup::All => false,
+            ClipGroup::Automatic => automatic == 0,
+            ClipGroup::App(app) => !self
                 .clips_apps
                 .iter()
-                .any(|(name, _)| name.eq_ignore_ascii_case(app))
-        });
+                .any(|(name, _)| name.eq_ignore_ascii_case(app)),
+        };
         if gone {
-            self.set_clips_app_filter(None, cx);
+            self.set_clips_group(ClipGroup::All, cx);
         }
     }
 
-    pub(crate) fn set_clips_app_filter(
-        &mut self,
-        app_name: Option<String>,
-        cx: &mut Context<Self>,
-    ) {
-        if self.clips_filter.selected_app == app_name {
+    /// Shows only some of the clips.
+    pub(crate) fn set_clips_group(&mut self, group: ClipGroup, cx: &mut Context<Self>) {
+        if self.clips_filter.group == group {
             return;
         }
-        self.clips_filter.set_selected_app(app_name);
-        self.clips_app_select_stale = true;
+        self.clips_filter.group = group;
+        self.clips_group_select_stale = true;
         self.apply_filter(cx);
     }
 
@@ -446,7 +451,13 @@ impl RetraceApp {
 
     /// Whether protecting the clip changes anything, because it could be deleted automatically.
     pub(crate) fn can_keep(&self, clip: &ClipRecord) -> bool {
-        clip.kept || (clip.recorded && self.state.config.replay.max_clips_gb.is_some())
+        let config = &self.state.config;
+        let limited = if clip.auto_kills.is_some() {
+            config.auto_clips.max_gb > 0 && !clip.named
+        } else {
+            config.replay.max_clips_gb.is_some()
+        };
+        clip.kept || (clip.recorded && limited)
     }
 
     /// Which of the clips [`Self::toggle_keep`] changes, and whether it protects them.
@@ -492,9 +503,12 @@ impl RetraceApp {
         trash.chain(&self.deleting)
     }
 
-    /// Takes deleted clips out of the number of clips of each app.
-    fn hide_deleted(&self, apps: &mut Vec<(String, u64)>) {
+    /// Takes deleted clips out of the number of clips of each app and of the automatic ones.
+    fn hide_deleted(&self, apps: &mut Vec<(String, u64)>, automatic: &mut u64) {
         for clip in self.deleted_clips() {
+            if clip.auto_kills.is_some() {
+                *automatic = automatic.saturating_sub(1);
+            }
             let app = apps
                 .iter_mut()
                 .find(|(name, _)| name.eq_ignore_ascii_case(clip.app_name.trim()));

@@ -56,6 +56,9 @@ pub struct ClipRecord {
     pub kept: bool,
     /// Whether the user named this clip. The name is its file name.
     pub named: bool,
+    /// Kills in the round that this clip was saved for without a key press. `None` if the user
+    /// saved it.
+    pub auto_kills: Option<u32>,
 }
 
 /// Persistent SQLite-backed clip gallery index and thumbnail cache manager.
@@ -158,10 +161,31 @@ impl GalleryStore {
         path: &Path,
         app_name: &str,
     ) -> Result<ClipRecord, RetraceError> {
+        self.register_new_clip(path, app_name, None)
+    }
+
+    /// Registers a clip that the recorder just wrote because of `kills`, without a key press. It
+    /// counts toward the limit of [`Self::delete_oldest_automatic`] instead.
+    pub fn register_automatic_clip(
+        &mut self,
+        path: &Path,
+        app_name: &str,
+        kills: u32,
+    ) -> Result<ClipRecord, RetraceError> {
+        self.register_new_clip(path, app_name, Some(kills))
+    }
+
+    fn register_new_clip(
+        &mut self,
+        path: &Path,
+        app_name: &str,
+        auto_kills: Option<u32>,
+    ) -> Result<ClipRecord, RetraceError> {
         let record = self.register_clip(path, app_name)?;
-        db::mark_recorded(&self.conn, record.id)?;
+        db::mark_recorded(&self.conn, record.id, auto_kills)?;
         Ok(ClipRecord {
             recorded: true,
+            auto_kills,
             ..record
         })
     }
@@ -210,14 +234,14 @@ impl GalleryStore {
         db::mark_named(&self.conn, id)
     }
 
-    /// Protects a clip from [`Self::delete_oldest_recorded`], or stops protecting it.
+    /// Protects a clip from automatic deletion, or stops protecting it.
     pub fn set_kept(&self, id: i64, kept: bool) -> Result<(), RetraceError> {
         db::set_kept(&self.conn, id, kept)
     }
 
     /// Permanently deletes the oldest recorded clips until the rest fit in `max_bytes`, and
-    /// returns how many. Kept clips and files that the recorder did not write are neither counted
-    /// nor deleted, and `newest` always stays.
+    /// returns how many. Kept clips, automatic clips, and files that the recorder did not write
+    /// are neither counted nor deleted, and `newest` always stays.
     ///
     /// Stops at the first file that cannot be deleted, so that one stuck file does not cost the
     /// user every newer clip.
@@ -226,10 +250,29 @@ impl GalleryStore {
         max_bytes: u64,
         newest: &Path,
     ) -> Result<usize, RetraceError> {
+        self.delete_oldest(max_bytes, newest, false)
+    }
+
+    /// Like [`Self::delete_oldest_recorded`], but for clips that were saved without a key press.
+    /// Those that the user named are neither counted nor deleted either.
+    pub fn delete_oldest_automatic(
+        &mut self,
+        max_bytes: u64,
+        newest: &Path,
+    ) -> Result<usize, RetraceError> {
+        self.delete_oldest(max_bytes, newest, true)
+    }
+
+    fn delete_oldest(
+        &mut self,
+        max_bytes: u64,
+        newest: &Path,
+        automatic: bool,
+    ) -> Result<usize, RetraceError> {
         let newest = scanner::canonicalize_clean(newest);
         // Files on a disconnected drive take no space here, and a file with another size has been
         // replaced since it was indexed.
-        let clips: Vec<_> = db::oldest_recorded(&self.conn)?
+        let clips: Vec<_> = db::oldest_recorded(&self.conn, automatic)?
             .into_iter()
             .filter(|(_, path, size)| {
                 std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() == *size)
@@ -267,6 +310,11 @@ impl GalleryStore {
         let canon_path = scanner::canonicalize_clean(path);
         let canon_path_str = scanner::path_to_utf8(&canon_path)?;
         db::get_clip_by_path(&self.conn, &canon_path_str)
+    }
+
+    /// Returns how many clips were saved without a key press.
+    pub fn count_automatic(&self) -> Result<u64, RetraceError> {
+        db::count_automatic(&self.conn)
     }
 
     /// Returns every app that has clips with the number of its clips, sorted by name.

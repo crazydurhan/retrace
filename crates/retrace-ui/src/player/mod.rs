@@ -29,7 +29,7 @@ pub use self::clip_files::{
     set_clips_kept, strip_windows_verbatim_prefix, trim_and_register_clip,
 };
 pub use self::selection::{
-    ClipsFilterState, DEFAULT_DOWNMIX_BITRATE_KBPS, MIN_TRIM_WINDOW_MS, TrimRangeState,
+    ClipGroup, ClipsFilterState, DEFAULT_DOWNMIX_BITRATE_KBPS, MIN_TRIM_WINDOW_MS, TrimRangeState,
     format_timestamp_ms,
 };
 

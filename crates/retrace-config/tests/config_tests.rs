@@ -868,3 +868,18 @@ fn automatic_clips_are_off_until_wanted_and_need_a_sensible_number_of_kills() {
         assert!(errors.iter().all(|e| e.field == "auto_clips.cs2_min_kills"));
     }
 }
+
+#[test]
+fn automatic_clips_may_take_10_gb_until_the_user_says_otherwise() {
+    let mut cfg: RetraceConfig = toml::from_str("version = 1").unwrap();
+    assert_eq!(cfg.auto_clips.max_gb, 10);
+    // Without a limit. It has to survive being written to the file.
+    cfg.auto_clips.max_gb = 0;
+    assert!(validate_config(&cfg).is_ok());
+    let text = toml::to_string(&cfg).unwrap();
+    let read: RetraceConfig = toml::from_str(&text).unwrap();
+    assert_eq!(read.auto_clips.max_gb, 0);
+    cfg.auto_clips.max_gb = 100_001;
+    let errors = validate_config(&cfg).unwrap_err();
+    assert_eq!(errors[0].field, "auto_clips.max_gb");
+}

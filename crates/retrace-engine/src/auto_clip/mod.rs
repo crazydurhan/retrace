@@ -215,7 +215,8 @@ fn save(handle: &EngineHandle, moment: Moment, rules: &Rules) {
     let handle = handle.clone();
     tokio::spawn(async move {
         // A failed save has already been reported.
-        if let Err(err) = handle.save_moment(cs2::APP_NAME, length, end).await {
+        let saved = handle.save_moment(cs2::APP_NAME, moment.kills, length, end);
+        if let Err(err) = saved.await {
             tracing::warn!(error = %err, "no clip of this round");
         }
     });

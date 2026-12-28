@@ -5,9 +5,9 @@ use std::time::{Duration, Instant};
 use retrace_core::ClockUs;
 use retrace_media::{AudioExportMode, DecodedVideoFrame};
 use retrace_ui::player::{
-    AudioSampleQueue, ClipPlayerController, ClipsFilterState, MIN_TRIM_WINDOW_MS, PlayerSnapshot,
-    PlayerStatus, TrimRangeState, format_timestamp_ms, frame_to_render_image, next_discord_path,
-    next_trimmed_path, scale_f32_samples_into, strip_windows_verbatim_prefix,
+    AudioSampleQueue, ClipGroup, ClipPlayerController, ClipsFilterState, MIN_TRIM_WINDOW_MS,
+    PlayerSnapshot, PlayerStatus, TrimRangeState, format_timestamp_ms, frame_to_render_image,
+    next_discord_path, next_trimmed_path, scale_f32_samples_into, strip_windows_verbatim_prefix,
 };
 
 #[test]
@@ -161,17 +161,21 @@ fn clips_filter_state_maps_to_gallery_filter_cleanly() {
     assert_eq!(gf.offset, 0);
 
     filter.set_search_query("  Valorant  ");
-    filter.set_selected_app(Some("  CS2  ".to_string()));
+    filter.group = ClipGroup::App("CS2".to_string());
     let gf = filter.to_gallery_filter();
     assert_eq!(gf.search.as_deref(), Some("Valorant"));
     assert_eq!(gf.app_name.as_deref(), Some("CS2"));
 
-    filter.set_selected_app(Some("   ".to_string()));
-    assert_eq!(filter.selected_app, None);
+    assert!(!gf.automatic);
+
+    filter.group = ClipGroup::Automatic;
+    let gf = filter.to_gallery_filter();
+    assert_eq!((gf.app_name, gf.automatic), (None, true));
 
     filter.clear();
     assert_eq!(filter.search_query, "");
-    assert_eq!(filter.selected_app, None);
+    assert_eq!(filter.group, ClipGroup::All);
+    assert!(!filter.is_active());
 }
 
 #[test]

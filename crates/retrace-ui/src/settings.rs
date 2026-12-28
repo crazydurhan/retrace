@@ -611,7 +611,7 @@ impl SettingsEditorState {
                 }
                 fields
             }
-            SettingsSection::AutoClips => vec!["cs2", "cs2_min_kills"],
+            SettingsSection::AutoClips => vec!["cs2", "cs2_min_kills", "max_gb"],
             SettingsSection::Hotkeys => {
                 let mut fields = vec!["save_replay", "save_last"];
                 if adv {

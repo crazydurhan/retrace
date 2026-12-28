@@ -84,7 +84,10 @@ impl Notifier for WindowsNotifier {
         {
             toast.show_saved(notification, notif_cfg.corner, notif_cfg.duration_ms);
         }
-        self.play(Sound::Saved);
+        // Nobody waits for an answer to a clip that saved itself, and the game goes on.
+        if notification.auto_kills.is_none() {
+            self.play(Sound::Saved);
+        }
     }
 
     fn notify_error(&self, title: &str, message: &str) {

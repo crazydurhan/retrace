@@ -19,6 +19,8 @@ pub struct GallerySnapshot {
     pub clips: Vec<ClipRecord>,
     /// Every app with clips and how many it has, sorted by name and regardless of the filter.
     pub apps: Vec<(String, u64)>,
+    /// How many clips were saved without a key press, regardless of the filter.
+    pub automatic: u64,
 }
 
 /// Path for a trimmed copy next to `src`, such as `<stem>_trimmed.<ext>`, or
@@ -74,7 +76,12 @@ pub fn load_gallery_snapshot(
     }
     let clips = store.query(filter)?;
     let apps = store.list_apps()?;
-    Ok(GallerySnapshot { clips, apps })
+    let automatic = store.count_automatic()?;
+    Ok(GallerySnapshot {
+        clips,
+        apps,
+        automatic,
+    })
 }
 
 /// A part of a clip that becomes a clip of its own.

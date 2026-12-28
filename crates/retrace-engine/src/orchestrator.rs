@@ -204,6 +204,8 @@ struct ClipPart {
     skipped_us: ClockUs,
     /// `None` for the app in front.
     app_name: Option<&'static str>,
+    /// Kills that it is saved for without a key press.
+    auto_kills: Option<u32>,
 }
 
 struct EngineState {
@@ -526,11 +528,16 @@ impl EngineState {
         );
     }
 
-    /// Deletes the oldest recorded clips when they take more space than the user allows.
-    async fn enforce_clip_limit(&self, newest: &Path) {
+    /// Deletes the oldest clips when they take more space than the user allows. Automatic clips
+    /// have a limit of their own, so that they never cost the user a clip they saved themselves.
+    async fn enforce_clip_limit(&self, newest: &Path, automatic: bool) {
         let limit_gb = {
             let cfg = self.config.read().unwrap_or_else(|e| e.into_inner());
-            cfg.replay.max_clips_gb
+            if automatic {
+                Some(cfg.auto_clips.max_gb).filter(|&gb| gb > 0)
+            } else {
+                cfg.replay.max_clips_gb
+            }
         };
         let Some(limit_gb) = limit_gb else {
             return;
@@ -539,7 +546,12 @@ impl EngineState {
         let newest = newest.to_path_buf();
         let result = tokio::task::spawn_blocking(move || {
             let mut store = gallery.lock().unwrap_or_else(|e| e.into_inner());
-            store.delete_oldest_recorded(u64::from(limit_gb) * 1024 * 1024 * 1024, &newest)
+            let max_bytes = u64::from(limit_gb) * 1024 * 1024 * 1024;
+            if automatic {
+                store.delete_oldest_automatic(max_bytes, &newest)
+            } else {
+                store.delete_oldest_recorded(max_bytes, &newest)
+            }
         })
         .await;
         match result {
@@ -624,7 +636,11 @@ impl EngineState {
                     let mut store = gallery.lock().unwrap_or_else(|e| e.into_inner());
                     // The clip is already safe on disk. The next gallery sync picks it up, so an
                     // indexing problem must not be reported as a failed save.
-                    if let Err(err) = store.register_recorded_clip(&meta.path, &app_name) {
+                    let added = match part.auto_kills {
+                        Some(kills) => store.register_automatic_clip(&meta.path, &app_name, kills),
+                        None => store.register_recorded_clip(&meta.path, &app_name),
+                    };
+                    if let Err(err) = added {
                         tracing::warn!(
                             path = %meta.path.display(),
                             error = %err,
@@ -653,6 +669,7 @@ impl EngineState {
             app_name: saved_meta.app_name.clone(),
             duration_ms: saved_meta.duration_ms,
             size_bytes: saved_meta.size_bytes,
+            auto_kills: part.auto_kills,
         };
         self.notifier.notify_clip_saved(&notification);
         let in_chosen_dir = other_dir.is_none();
@@ -666,7 +683,8 @@ impl EngineState {
                 ),
             );
         }
-        self.enforce_clip_limit(&saved_meta.path).await;
+        self.enforce_clip_limit(&saved_meta.path, part.auto_kills.is_some())
+            .await;
         if in_chosen_dir {
             let state = Arc::clone(self);
             let _ = tokio::task::spawn_blocking(move || state.check_free_space()).await;
@@ -819,15 +837,17 @@ impl EngineHandle {
         self.state.save_replay(duration_override_secs).await
     }
 
-    /// Saves `length` of an app, up to `ended` ago. If nothing was recorded then, only the caller
+    /// Saves `length` of an app, up to `ended` ago, because of `kills` in it. If nothing was recorded then, only the caller
     /// learns that, as the user asked for nothing.
     pub async fn save_moment(
         &self,
         app_name: &'static str,
+        kills: u32,
         length: Duration,
         ended: Duration,
     ) -> Result<SavedReplayInfo, RetraceError> {
         let part = ClipPart {
+            auto_kills: Some(kills),
             duration_secs: Some(length.as_secs_f64().ceil().max(1.0) as u32),
             skipped_us: ClockUs(ended.as_micros().try_into().unwrap_or(i64::MAX)),
             app_name: Some(app_name),

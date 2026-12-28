@@ -109,6 +109,9 @@ pub struct SaveNotification {
     pub app_name: String,
     pub duration_ms: u64,
     pub size_bytes: u64,
+    /// Kills that the clip was saved for without a key press.
+    #[serde(default)]
+    pub auto_kills: Option<u32>,
 }
 
 /// Hardware or mock video encoder consuming [`VideoFrame`]s and emitting compressed packets.
@@ -226,6 +229,7 @@ impl Notifier for TracingNotifier {
             app = %notification.app_name,
             duration_ms = notification.duration_ms,
             size_bytes = notification.size_bytes,
+            auto_kills = notification.auto_kills,
             "replay clip saved"
         );
     }

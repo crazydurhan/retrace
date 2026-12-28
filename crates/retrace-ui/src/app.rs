@@ -46,7 +46,9 @@ use crate::views::clips::{
     SpeedChoice, SpeedSelect, render_clips, render_fullscreen_player, speed_select,
 };
 use crate::views::dashboard::render_dashboard;
-use crate::views::library::{AppChoices, Browser, DragOut, SortChoice, app_choices, render_grid};
+use crate::views::library::{
+    Browser, DragOut, GroupChoices, SortChoice, group_choices, render_grid,
+};
 use crate::views::motion::{self, Flight, Glide, PlaybackMark, Shift, Thumbnails};
 use crate::views::notices::NoticeBoard;
 use crate::views::settings::render_settings;
@@ -123,9 +125,11 @@ pub struct RetraceApp {
     pub(crate) library: Browser,
     /// Every app with clips and how many it has.
     pub(crate) clips_apps: Vec<(String, u64)>,
-    pub(crate) clips_app_select: Entity<SelectState<AppChoices>>,
-    /// Whether [`Self::clips_app_select`] still has to take over the apps or the filter.
-    pub(crate) clips_app_select_stale: bool,
+    /// How many clips were saved without a key press.
+    pub(crate) clips_automatic: u64,
+    pub(crate) clips_group_select: Entity<SelectState<GroupChoices>>,
+    /// Whether [`Self::clips_group_select`] still has to take over the clips or the filter.
+    pub(crate) clips_group_select_stale: bool,
     pub(crate) clips_notices: NoticeBoard,
     pub(crate) clips_loading: bool,
     pub(crate) selected_clip: Option<ClipRecord>,
@@ -253,13 +257,13 @@ impl RetraceApp {
             },
         );
 
-        let clips_app_select =
-            cx.new(|cx| SelectState::new(app_choices(&[]), None, window, cx).searchable(true));
-        let app_select_sub = cx.subscribe(
-            &clips_app_select,
-            |this, _, event: &SelectEvent<AppChoices>, cx| {
-                let SelectEvent::Confirm(app) = event;
-                this.set_clips_app_filter(app.clone().flatten(), cx);
+        let clips_group_select =
+            cx.new(|cx| SelectState::new(group_choices(&[], 0), None, window, cx).searchable(true));
+        let group_select_sub = cx.subscribe(
+            &clips_group_select,
+            |this, _, event: &SelectEvent<GroupChoices>, cx| {
+                let SelectEvent::Confirm(group) = event;
+                this.set_clips_group(group.clone().unwrap_or_default(), cx);
             },
         );
 
@@ -299,10 +303,10 @@ impl RetraceApp {
         let inputs = SettingsInputs::new(window, cx);
         let hotkey_focus_handle = cx.focus_handle();
 
-        let mut subscriptions = vec![search_sub, app_select_sub, sort_sub, speed_sub, vol_sub];
+        let mut subscriptions = vec![search_sub, group_select_sub, sort_sub, speed_sub, vol_sub];
         // After a choice, keys go to the page again.
         subscriptions.push(cx.subscribe_in(
-            &clips_app_select,
+            &clips_group_select,
             window,
             |this, _, _: &DismissEvent, window, cx| this.hotkey_focus_handle.focus(window, cx),
         ));
@@ -356,8 +360,9 @@ impl RetraceApp {
             clips_filter: ClipsFilterState::default(),
             library: Browser::new(view, sort_select),
             clips_apps: Vec::new(),
-            clips_app_select,
-            clips_app_select_stale: false,
+            clips_automatic: 0,
+            clips_group_select,
+            clips_group_select_stale: false,
             clips_notices: NoticeBoard::default(),
             clips_loading: false,
             selected_clip: None,
@@ -1212,10 +1217,10 @@ impl Render for RetraceApp {
         if self.state.active_tab == AppTab::Settings {
             self.sync_settings_inputs(window, cx);
         }
-        if std::mem::take(&mut self.clips_app_select_stale) {
-            let choices = app_choices(&self.clips_apps);
-            let chosen = self.clips_filter.selected_app.clone();
-            self.clips_app_select.update(cx, |select, cx| {
+        if std::mem::take(&mut self.clips_group_select_stale) {
+            let choices = group_choices(&self.clips_apps, self.clips_automatic);
+            let chosen = self.clips_filter.group.clone();
+            self.clips_group_select.update(cx, |select, cx| {
                 select.set_items(choices, window, cx);
                 select.set_selected_value(&chosen, window, cx);
             });

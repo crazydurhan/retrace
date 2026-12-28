@@ -270,7 +270,7 @@ impl RetraceApp {
         });
         self.library.follow_language(window, cx);
         show_speed(&self.speed_select, self.player_snapshot.speed, window, cx);
-        self.clips_app_select_stale = true;
+        self.clips_group_select_stale = true;
         // These were written in the language from before.
         self.clips_notice = None;
         self.state.problem = None;

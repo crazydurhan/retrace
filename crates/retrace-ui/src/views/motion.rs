@@ -12,10 +12,12 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::{
     Animation, AnimationElement, AnimationExt, AnyElement, App, Bounds, Corners, Div, ElementId,
-    ImgResourceLoader, InteractiveElement, IntoElement, ObjectFit, ParentElement, PathBuilder,
-    Pixels, Point, RenderImage, RenderOnce, Resource, Rgba, SpringAnimation, SpringConfig,
-    Stateful, StatefulInteractiveElement, Styled, Window, canvas, div, fill, point, px, size,
+    FontWeight, ImgResourceLoader, InteractiveElement, IntoElement, ObjectFit, ParentElement,
+    PathBuilder, Pixels, Point, RenderImage, RenderOnce, Resource, Rgba, SpringAnimation,
+    SpringConfig, Stateful, StatefulInteractiveElement, Styled, Window, canvas, div, fill, point,
+    px, size,
 };
+use retrace_core::kills;
 use retrace_gallery::ClipRecord;
 use retrace_ui::library::Slot;
 use retrace_ui::theme;
@@ -638,9 +640,11 @@ pub struct Thumbnail {
     pictures: Pictures,
     frame: Div,
     picture: Option<PathBuf>,
+    kills: Option<u32>,
 }
 
-/// Puts a clip's thumbnail into `frame`, which stays empty if there is none.
+/// Puts a clip's thumbnail into `frame`, which stays empty if there is none. A clip that was saved
+/// without a key press says why.
 pub fn thumbnail(thumbnails: &Thumbnails, clip: &ClipRecord, frame: Div) -> Thumbnail {
     Thumbnail {
         id: ("thumbnail", clip.id as usize).into(),
@@ -651,14 +655,16 @@ pub fn thumbnail(thumbnails: &Thumbnails, clip: &ClipRecord, frame: Div) -> Thum
             .bg(theme::bg_well())
             .child(thumbnails.note(clip.id)),
         picture: thumbnails.file(clip),
+        kills: clip.auto_kills,
     }
 }
 
 impl RenderOnce for Thumbnail {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         const ZOOM: f32 = 0.08;
+        let label = self.kills.map(kills_label);
         let Some(path) = self.picture else {
-            return self.frame.into_any_element();
+            return self.frame.children(label).into_any_element();
         };
         let hovered = window.use_keyed_state((self.id.clone(), "hovered"), cx, |_, _| false);
         let zoom = if *hovered.read(cx) { ZOOM } else { 0.0 };
@@ -676,8 +682,23 @@ impl RenderOnce for Thumbnail {
                 SpringAnimation::new(HOVER).to(zoom).with_epsilon(0.0005),
                 move |layer, zoom: f32| layer.child(picture(pictures, path, theme::radius(), zoom)),
             ))
+            .children(label)
             .into_any_element()
     }
+}
+
+fn kills_label(count: u32) -> Div {
+    div()
+        .absolute()
+        .right(px(4.0))
+        .bottom(px(4.0))
+        .px(px(5.0))
+        .rounded(px(theme::radius()))
+        .bg(theme::bg_panel())
+        .text_size(px(12.0))
+        .line_height(px(16.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(kills(count))
 }
 
 /// A row that lights up while the pointer is on it.

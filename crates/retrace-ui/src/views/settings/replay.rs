@@ -10,7 +10,7 @@ use retrace_ui::trouble::Remedy;
 use crate::app::RetraceApp;
 use crate::views::widgets::{key, option, option_group};
 
-use super::rows::{change, field_row, input_field_box, section};
+use super::rows::{change, field_row, input_field_box, section, space_limit};
 
 pub(super) fn render_replay_section(
     app: &RetraceApp,
@@ -27,27 +27,6 @@ pub(super) fn render_replay_section(
                 format_span(secs),
                 replay.duration_secs == secs,
                 change(cx, move |config| config.replay.duration_secs = secs),
-            )
-        })
-        .collect::<Vec<_>>();
-
-    let space_chips = [None, Some(10), Some(25), Some(50), Some(100), Some(250)]
-        .into_iter()
-        // A value written into the config file by hand.
-        .chain(
-            replay
-                .max_clips_gb
-                .filter(|gb| ![10, 25, 50, 100, 250].contains(gb))
-                .map(Some),
-        )
-        .map(|limit: Option<u32>| {
-            option(
-                ("rep-space-chip", limit.unwrap_or(0) as usize),
-                limit.map_or(tr("No limit", "Sınırsız").to_string(), |gb| {
-                    format!("{gb} GB")
-                }),
-                replay.max_clips_gb == limit,
-                change(cx, move |config| config.replay.max_clips_gb = limit),
             )
         })
         .collect::<Vec<_>>();
@@ -104,11 +83,13 @@ pub(super) fn render_replay_section(
             .child(field_row(
                 tr("Space for clips", "Klipler için yer"),
                 Some(tr(
-                    "Over the limit, saving a clip deletes the oldest ones for good, not to the Recycle Bin. Clips you keep, trimmed copies, and clips from older versions stay.",
-                    "Sınır aşılınca yeni klip kaydedilirken en eskiler kalıcı olarak silinir, Geri Dönüşüm Kutusu'na gitmez. Sakladığın, kırptığın ve eski sürümlerden kalan klipler durur.",
+                    "Over the limit, saving a clip deletes the oldest ones for good, not to the Recycle Bin. Clips you keep, trimmed copies, and clips from older versions stay. Automatic clips have their own limit.",
+                    "Sınır aşılınca yeni klip kaydedilirken en eskiler kalıcı olarak silinir, Geri Dönüşüm Kutusu'na gitmez. Sakladığın, kırptığın ve eski sürümlerden kalan klipler durur. Otomatik kliplerin sınırı ayrıdır.",
                 )),
                 app.settings.field_error("replay.max_clips_gb"),
-                option_group(space_chips),
+                space_limit("rep-space-chip", replay.max_clips_gb, cx, |config, gb| {
+                    config.replay.max_clips_gb = gb;
+                }),
             )),
     );
 

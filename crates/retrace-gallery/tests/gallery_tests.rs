@@ -819,6 +819,71 @@ fn limit_deletes_only_the_oldest_recorded_clips_that_are_not_kept() {
 
 #[cfg(feature = "ffmpeg")]
 #[test]
+fn automatic_clips_have_a_limit_of_their_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let clips = dir.path().join("clips");
+    std::fs::create_dir_all(&clips).unwrap();
+    let clip = |minute: u32| {
+        let name = format!("2026-12-22_20-0{minute}-00_cs2.mp4");
+        ffmpeg_fixtures::write_small_fixture_mp4(&clips, &name)
+    };
+    let pressed = clip(0);
+    let automatic: Vec<_> = (1..7).map(clip).collect();
+
+    let mut store =
+        GalleryStore::open(&dir.path().join("gallery.db"), &dir.path().join("thumbs")).unwrap();
+    let own = store.register_recorded_clip(&pressed, "cs2").unwrap();
+    assert_eq!(own.auto_kills, None);
+    let ids: Vec<_> = automatic
+        .iter()
+        .map(|path| {
+            let clip = store.register_automatic_clip(path, "cs2", 4).unwrap();
+            assert!(clip.recorded);
+            assert_eq!(clip.auto_kills, Some(4));
+            clip.id
+        })
+        .collect();
+    store.set_kept(ids[0], true).unwrap();
+    let named = store.rename_clip(ids[1], "Ace", 1_800_000_000).unwrap();
+    store.sync_directory(&clips).unwrap();
+    assert_eq!(store.get_clip(ids[1]).unwrap().unwrap(), named);
+    assert_eq!(named.auto_kills, Some(4));
+    assert_eq!(store.count_automatic().unwrap(), 6);
+    let only_automatic = GalleryFilter {
+        automatic: true,
+        ..Default::default()
+    };
+    let found = store.query(&only_automatic).unwrap();
+    assert_eq!(found.len(), 6);
+    assert!(found.iter().all(|clip| clip.id != own.id));
+
+    // Clips that the user kept or named do not count, and neither does the user's own.
+    let size = std::fs::metadata(&pressed).unwrap().len();
+    let newest = automatic.last().unwrap();
+    assert_eq!(store.delete_oldest_automatic(size * 4, newest).unwrap(), 0);
+    assert_eq!(store.delete_oldest_automatic(size * 3, newest).unwrap(), 1);
+    assert!(!automatic[2].exists() && automatic[3].exists());
+    assert_eq!(store.delete_oldest_automatic(0, newest).unwrap(), 2);
+    assert!(pressed.exists() && automatic[0].exists() && named.file_path.exists());
+    assert!(newest.exists(), "the clip that was just saved stays");
+
+    // The other limit leaves them alone too.
+    assert_eq!(store.delete_oldest_recorded(0, &clips).unwrap(), 1);
+    assert!(!pressed.exists() && newest.exists());
+
+    // Another file in the place of an automatic clip is not one.
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(newest)
+        .and_then(|mut file| std::io::Write::write_all(&mut file, &[0; 8]))
+        .unwrap();
+    store.sync_directory(&clips).unwrap();
+    let changed = store.get_clip(ids[5]).unwrap().unwrap();
+    assert_eq!((changed.recorded, changed.auto_kills), (false, None));
+}
+
+#[cfg(feature = "ffmpeg")]
+#[test]
 fn a_named_clip_stays_the_same_clip() {
     let dir = tempfile::tempdir().unwrap();
     let clips = dir.path().join("clips");
@@ -874,6 +939,7 @@ fn databases_from_older_versions_are_upgraded() {
             "ALTER TABLE clips DROP COLUMN recorded;
              ALTER TABLE clips DROP COLUMN kept;
              ALTER TABLE clips DROP COLUMN named;
+             ALTER TABLE clips DROP COLUMN auto_kills;
              INSERT INTO clips (file_path, file_name, app_name, created_at_unix, mtime_secs,
                  mtime_nanos, duration_ms, size_bytes, width, height, fps, codec, audio_track_names)
              VALUES ('/old.mp4', 'old.mp4', 'Game', 1, 1, 0, 1, 1, 1, 1, 60, 'h264', '[]');",

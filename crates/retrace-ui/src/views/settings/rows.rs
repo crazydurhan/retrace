@@ -8,10 +8,11 @@ use gpui_kit::{
     StatefulInteractiveElement, Styled, Window, div, px,
 };
 use retrace_config::RetraceConfig;
+use retrace_core::tr;
 use retrace_ui::theme;
 
 use crate::app::RetraceApp;
-use crate::views::widgets::{group_title, note};
+use crate::views::widgets::{group_title, note, option, option_group};
 
 pub(super) const LABEL_WIDTH_PX: f32 = 232.0;
 
@@ -64,6 +65,29 @@ pub fn field_row(
                 .children(error.map(|e| note(e).text_color(theme::hex(theme::ERROR_TEXT)))),
         )
         .child(div().flex_1().min_w_0().child(control))
+}
+
+/// Chooses how much space clips may take in GB, or no limit.
+pub(super) fn space_limit(
+    id: &'static str,
+    current: Option<u32>,
+    cx: &mut Context<RetraceApp>,
+    set: fn(&mut RetraceConfig, Option<u32>),
+) -> impl IntoElement + use<> {
+    let choices = [None, Some(10), Some(25), Some(50), Some(100), Some(250)];
+    // A value written into the config file by hand.
+    let other = (!choices.contains(&current)).then_some(current);
+    let options = choices.into_iter().chain(other).map(|limit| {
+        option(
+            (id, limit.unwrap_or(0) as usize),
+            limit.map_or(tr("No limit", "Sınırsız").to_string(), |gb| {
+                format!("{gb} GB")
+            }),
+            current == limit,
+            change(cx, move |config| set(config, limit)),
+        )
+    });
+    option_group(options.collect::<Vec<_>>())
 }
 
 pub(super) fn input_field_box(

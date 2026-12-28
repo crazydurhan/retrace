@@ -82,6 +82,14 @@ pub fn percent(value: u32) -> String {
     tr!("{value}%", "%{value}")
 }
 
+/// Writes a number of kills in a game.
+pub fn kills(count: u32) -> String {
+    match count {
+        1 => tr("1 kill", "1 leş").to_string(),
+        _ => tr!("{count} kills", "{count} leş"),
+    }
+}
+
 /// Writes a file size, in GB from 1 GB on.
 pub fn file_size(bytes: u64) -> String {
     let mb = bytes as f64 / (1024.0 * 1024.0);

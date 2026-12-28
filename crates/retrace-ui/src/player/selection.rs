@@ -11,13 +11,25 @@ pub const MIN_TRIM_WINDOW_MS: u64 = 500;
 /// Default target bitrate in kbps for single-track stereo AAC-LC audio downmix exports.
 pub const DEFAULT_DOWNMIX_BITRATE_KBPS: u32 = 192;
 
+/// Clips that can be shown on their own.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum ClipGroup {
+    /// Every clip.
+    #[default]
+    All,
+    /// Clips that were saved without a key press.
+    Automatic,
+    /// Clips of one app.
+    App(String),
+}
+
 /// Decoupled sidebar search and application filter state for the Clip Gallery.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ClipsFilterState {
     /// Free-text substring matched against clip filename or application name.
     pub search_query: String,
-    /// Optional exact application filter (`None` means `All`).
-    pub selected_app: Option<String>,
+    /// Which clips the user chose to see.
+    pub group: ClipGroup,
 }
 
 impl ClipsFilterState {
@@ -26,27 +38,15 @@ impl ClipsFilterState {
         self.search_query = query.into();
     }
 
-    /// Updates the selected application filter, normalizing blank strings to `None`.
-    pub fn set_selected_app(&mut self, app: Option<String>) {
-        self.selected_app = app.and_then(|s| {
-            let trimmed = s.trim();
-            if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed.to_string())
-            }
-        });
-    }
-
     /// Whether the filter can leave out clips.
     pub fn is_active(&self) -> bool {
-        !self.search_query.trim().is_empty() || self.selected_app.is_some()
+        !self.search_query.trim().is_empty() || self.group != ClipGroup::All
     }
 
-    /// Clears both search query and application filter.
+    /// Shows every clip again.
     pub fn clear(&mut self) {
         self.search_query.clear();
-        self.selected_app = None;
+        self.group = ClipGroup::All;
     }
 
     /// Converts this UI filter state into a [`GalleryFilter`] for `GalleryStore::query`.
@@ -59,17 +59,14 @@ impl ClipsFilterState {
                 Some(trimmed.to_string())
             }
         };
-        let app_name = self.selected_app.as_deref().and_then(|app| {
-            let trimmed = app.trim();
-            if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed.to_string())
-            }
-        });
+        let app_name = match &self.group {
+            ClipGroup::App(name) => Some(name.clone()),
+            ClipGroup::All | ClipGroup::Automatic => None,
+        };
         GalleryFilter {
             search,
             app_name,
+            automatic: self.group == ClipGroup::Automatic,
             limit: usize::MAX,
             offset: 0,
         }

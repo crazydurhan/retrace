@@ -1742,6 +1742,7 @@ async fn cs2_kills_save_a_clip_only_while_that_is_wanted() {
     let saved = notifier.saved_notifications();
     assert_eq!(saved.len(), 1);
     assert_eq!(saved[0].app_name, "cs2", "not whatever is in front");
+    assert_eq!(saved[0].auto_kills, Some(2));
     assert!((900..3_000).contains(&saved[0].duration_ms), "{saved:?}");
 
     // Nobody pressed a key, so there is nothing to complain about.

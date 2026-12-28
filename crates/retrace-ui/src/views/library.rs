@@ -23,6 +23,7 @@ use retrace_ui::layout;
 use retrace_ui::library::{
     ClipSort, Library, LibraryView, Marks, Shelf, Slot, day_label, moment_label, recorded_at,
 };
+use retrace_ui::player::ClipGroup;
 use retrace_ui::state::{clip_title, format_bytes, format_clip_subtitle};
 use retrace_ui::theme;
 
@@ -46,23 +47,24 @@ const LIST_BAR_PX: f32 = 96.0;
 const LIST_BAR_ROW_PX: f32 = 42.0;
 const GRID_BAR_PX: f32 = 60.0;
 
-/// Choices of the app filter.
-pub type AppChoices = SearchableVec<AppChoice>;
+/// Choices of the filter.
+pub type GroupChoices = SearchableVec<GroupChoice>;
 
-/// One app in the filter, or all of them.
+/// Clips that the filter can show on their own, or all of them.
 #[derive(Clone)]
-pub struct AppChoice {
-    app: Option<String>,
+pub struct GroupChoice {
+    group: ClipGroup,
     clips: u64,
 }
 
-impl SelectItem for AppChoice {
-    type Value = Option<String>;
+impl SelectItem for GroupChoice {
+    type Value = ClipGroup;
 
     fn title(&self) -> SharedString {
-        match &self.app {
-            Some(app) => app.clone().into(),
-            None => tr("All apps", "Tüm uygulamalar").into(),
+        match &self.group {
+            ClipGroup::App(app) => app.clone().into(),
+            ClipGroup::All => tr("All clips", "Tüm klipler").into(),
+            ClipGroup::Automatic => tr("Automatic", "Otomatik").into(),
         }
     }
 
@@ -82,21 +84,33 @@ impl SelectItem for AppChoice {
     }
 
     fn value(&self) -> &Self::Value {
-        &self.app
+        &self.group
     }
 }
 
-/// Builds the filter's choices from every app and its number of clips.
-pub fn app_choices(apps: &[(String, u64)]) -> AppChoices {
-    let all = AppChoice {
-        app: None,
+/// Builds the filter's choices from every app and its number of clips, and the number of clips
+/// that were saved without a key press.
+pub fn group_choices(apps: &[(String, u64)], automatic: u64) -> GroupChoices {
+    let all = GroupChoice {
+        group: ClipGroup::All,
         clips: apps.iter().map(|(_, clips)| clips).sum(),
     };
-    let each = apps.iter().map(|(name, clips)| AppChoice {
-        app: Some(name.clone()),
+    let automatic = (automatic > 0).then_some(GroupChoice {
+        group: ClipGroup::Automatic,
+        clips: automatic,
+    });
+    let each = apps.iter().map(|(name, clips)| GroupChoice {
+        group: ClipGroup::App(name.clone()),
         clips: *clips,
     });
-    SearchableVec::new(std::iter::once(all).chain(each).collect::<Vec<_>>())
+    let choices = std::iter::once(all).chain(automatic).chain(each);
+    SearchableVec::new(choices.collect::<Vec<_>>())
+}
+
+/// Whether some choice of the filter shows other clips than another one.
+fn has_groups(apps: &[(String, u64)], automatic: u64) -> bool {
+    let all: u64 = apps.iter().map(|(_, clips)| clips).sum();
+    apps.len() > 1 || (automatic > 0 && automatic < all)
 }
 
 /// One order of the clips.
@@ -349,7 +363,7 @@ pub fn render_list(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoE
                         .flex()
                         .gap(px(theme::space_sm()))
                         .children(
-                            app_filter(app).map(|select| div().flex_1().min_w_0().child(select)),
+                            group_filter(app).map(|select| div().flex_1().min_w_0().child(select)),
                         )
                         .child(div().flex_1().min_w_0().child(sort_filter(app))),
                 ),
@@ -382,7 +396,7 @@ pub fn render_grid(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoE
                 .max_w(px(320.0))
                 .child(Input::new(&app.clips_search_input).cleanable(true)),
         )
-        .children(app_filter(app).map(|select| div().w(px(200.0)).min_w_0().child(select)))
+        .children(group_filter(app).map(|select| div().w(px(200.0)).min_w_0().child(select)))
         .child(div().w(px(130.0)).flex_shrink_0().child(sort_filter(app)));
     div()
         .relative()
@@ -421,11 +435,13 @@ fn clip_count(app: &RetraceApp) -> Div {
     })
 }
 
-/// Filters by app. One app needs no filter.
-fn app_filter(app: &RetraceApp) -> Option<impl IntoElement + use<>> {
-    (app.clips_apps.len() > 1).then(|| {
-        Select::new(&app.clips_app_select)
-            .accessibility_label(tr("App", "Uygulama"))
+/// Shows only some of the clips. It is not there if it could change nothing.
+fn group_filter(app: &RetraceApp) -> Option<impl IntoElement + use<>> {
+    let useful = has_groups(&app.clips_apps, app.clips_automatic)
+        || app.clips_filter.group != ClipGroup::All;
+    useful.then(|| {
+        Select::new(&app.clips_group_select)
+            .accessibility_label(tr("Clips to show", "Gösterilen klipler"))
             .search_placeholder(tr("Search apps", "Uygulama ara"))
             .menu_width(px(320.0))
             .empty(|_, _| {
@@ -950,19 +966,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn all_apps_come_first_with_the_total() {
-        let choices = app_choices(&[("Apex".to_string(), 3), ("Valorant".to_string(), 4)]);
-        let rows: Vec<_> = (0..choices.items_count(0))
-            .filter_map(|row| choices.item(IndexPath::default().row(row)))
-            .map(|choice| (choice.title().to_string(), choice.app.clone(), choice.clips))
-            .collect();
+    fn all_clips_come_first_and_then_the_automatic_ones() {
+        let apps = [("Apex".to_string(), 3), ("Valorant".to_string(), 4)];
+        let rows = |automatic| {
+            let choices = group_choices(&apps, automatic);
+            (0..choices.items_count(0))
+                .filter_map(|row| choices.item(IndexPath::default().row(row)))
+                .map(|choice| (choice.title().to_string(), choice.clips))
+                .collect::<Vec<_>>()
+        };
+        let row = |name: &str, clips| (name.to_string(), clips);
         assert_eq!(
-            rows,
+            rows(0),
+            [row("All clips", 7), row("Apex", 3), row("Valorant", 4)]
+        );
+        assert_eq!(
+            rows(2),
             [
-                ("All apps".to_string(), None, 7),
-                ("Apex".to_string(), Some("Apex".to_string()), 3),
-                ("Valorant".to_string(), Some("Valorant".to_string()), 4),
+                row("All clips", 7),
+                row("Automatic", 2),
+                row("Apex", 3),
+                row("Valorant", 4)
             ]
         );
+    }
+
+    #[test]
+    fn a_filter_that_changes_nothing_is_not_offered() {
+        let apps = |names: &[&str]| -> Vec<(String, u64)> {
+            names.iter().map(|name| (name.to_string(), 2)).collect()
+        };
+        assert!(!has_groups(&apps(&["cs2"]), 0));
+        assert!(!has_groups(&apps(&["cs2"]), 2));
+        assert!(has_groups(&apps(&["cs2"]), 1));
+        assert!(has_groups(&apps(&["Apex", "cs2"]), 0));
     }
 }

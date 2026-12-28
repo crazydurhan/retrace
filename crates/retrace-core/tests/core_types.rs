@@ -190,6 +190,7 @@ fn core_data_types_serialize_and_deserialize_roundtrip() {
         app_name: "Valorant".to_string(),
         duration_ms: 60_000,
         size_bytes: 38_400_000,
+        auto_kills: None,
     };
     assert_json_roundtrip(&notification);
 
@@ -389,6 +390,7 @@ fn core_traits_are_object_safe_and_usable_as_trait_objects() {
         app_name: "Valorant".to_string(),
         duration_ms: 60_000,
         size_bytes: 38_400_000,
+        auto_kills: None,
     });
     notifier.notify_hotkey_conflict("Alt+F10", "in use");
     assert_eq!(spy.saved.lock().unwrap().len(), 1);
@@ -400,6 +402,7 @@ fn core_traits_are_object_safe_and_usable_as_trait_objects() {
         app_name: "Desktop".to_string(),
         duration_ms: 30_000,
         size_bytes: 12_000_000,
+        auto_kills: None,
     });
     tracing_notifier.notify_hotkey_conflict("Alt+F10", "in use");
     tracing_notifier.notify_encoder_fallback(

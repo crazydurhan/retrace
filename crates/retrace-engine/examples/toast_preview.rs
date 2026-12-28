@@ -1,6 +1,6 @@
 //! Writes the corner notification to stdout as raw BGRA video on a flat background, 60 frames per
-//! second. The size is printed to stderr. Arguments: display scale, title, detail, accent
-//! (`saved`, `warning`, or `error`).
+//! second. The size is printed to stderr. Arguments: display scale, title, detail (empty for the
+//! small notification), accent (`saved`, `warning`, or `error`).
 
 use std::io::Write;
 
@@ -15,12 +15,12 @@ fn main() -> std::io::Result<()> {
         "error" => PillAccent::Error,
         _ => PillAccent::Success,
     };
-    let art = ToastArt::new(
-        arg(1, "Saved the last 60 s"),
-        arg(2, "Hades II, 38.4 MB"),
-        accent.rgb(),
-        arg(0, "1").parse().unwrap_or(1.0),
-    );
+    let scale = arg(0, "1").parse().unwrap_or(1.0);
+    let title = arg(1, "Saved the last 60 s");
+    let art = match arg(2, "Hades II, 38.4 MB") {
+        "" => ToastArt::small(title, accent.rgb(), scale),
+        detail => ToastArt::new(title, detail, accent.rgb(), scale),
+    };
     eprintln!("{}x{}", art.width(), art.height());
 
     const HOLD_MS: f32 = 1_800.0;

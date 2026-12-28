@@ -12,7 +12,7 @@ use crate::ClipRecord;
 /// Canonical column projection shared across all `SELECT` queries returning [`ClipRecord`].
 pub(crate) const CLIP_SELECT_COLUMNS: &str = "id, file_path, file_name, app_name, \
     created_at_unix, duration_ms, size_bytes, width, height, fps, codec, \
-    audio_track_names, thumbnail_path, recorded, kept, named";
+    audio_track_names, thumbnail_path, recorded, kept, named, auto_kills";
 
 /// Busy timeout applied to SQLite connections so concurrent `retrace-engine` writes and
 /// `retrace-ui` reads wait briefly instead of failing immediately with `SQLITE_BUSY`.
@@ -68,6 +68,7 @@ impl UpsertClipParams {
             recorded: false,
             kept: false,
             named: false,
+            auto_kills: None,
         }
     }
 }
@@ -176,7 +177,8 @@ pub(crate) fn init_schema(conn: &Connection) -> Result<(), RetraceError> {
             thumbnail_path TEXT,
             recorded INTEGER NOT NULL DEFAULT 0,
             kept INTEGER NOT NULL DEFAULT 0,
-            named INTEGER NOT NULL DEFAULT 0
+            named INTEGER NOT NULL DEFAULT 0,
+            auto_kills INTEGER NOT NULL DEFAULT 0
         );
 
         CREATE INDEX IF NOT EXISTS idx_clips_created_at
@@ -188,7 +190,7 @@ pub(crate) fn init_schema(conn: &Connection) -> Result<(), RetraceError> {
     .map_err(|err| sqlite_err("failed to initialize gallery schema", err))?;
 
     // Databases from older versions lack these.
-    for column in ["recorded", "kept", "named"] {
+    for column in ["recorded", "kept", "named", "auto_kills"] {
         if has_column(conn, column)? {
             continue;
         }
@@ -215,9 +217,17 @@ fn has_column(conn: &Connection, column: &str) -> Result<bool, RetraceError> {
 }
 
 /// Marks a clip as written by the recorder, which allows [`oldest_recorded`] to offer it.
-pub(crate) fn mark_recorded(conn: &Connection, id: i64) -> Result<(), RetraceError> {
-    conn.execute("UPDATE clips SET recorded = 1 WHERE id = ?1", params![id])
-        .map_err(|err| sqlite_err("failed to mark clip as recorded", err))?;
+/// `auto_kills` is there if it was saved without a key press.
+pub(crate) fn mark_recorded(
+    conn: &Connection,
+    id: i64,
+    auto_kills: Option<u32>,
+) -> Result<(), RetraceError> {
+    conn.execute(
+        "UPDATE clips SET recorded = 1, auto_kills = ?1 WHERE id = ?2",
+        params![auto_kills.unwrap_or(0), id],
+    )
+    .map_err(|err| sqlite_err("failed to mark clip as recorded", err))?;
     Ok(())
 }
 
@@ -269,18 +279,23 @@ pub(crate) fn rename_clip(
     change.commit().map_err(failed)
 }
 
-/// Returns `(id, file_path, size_bytes)` of recorded clips that are not kept, oldest first.
-pub(crate) fn oldest_recorded(conn: &Connection) -> Result<Vec<(i64, PathBuf, u64)>, RetraceError> {
+/// Returns `(id, file_path, size_bytes)` of recorded clips that are not kept, oldest first: either
+/// those that the user saved, or the `automatic` ones that the user has not named either.
+pub(crate) fn oldest_recorded(
+    conn: &Connection,
+    automatic: bool,
+) -> Result<Vec<(i64, PathBuf, u64)>, RetraceError> {
     let context = "failed to list recorded clips";
     let mut stmt = conn
         .prepare(
             "SELECT id, file_path, size_bytes FROM clips
              WHERE recorded = 1 AND kept = 0
+                AND CASE WHEN ?1 THEN auto_kills > 0 AND named = 0 ELSE auto_kills = 0 END
              ORDER BY created_at_unix ASC, id ASC",
         )
         .map_err(|err| sqlite_err(context, err))?;
     let rows = stmt
-        .query_map([], |row| {
+        .query_map(params![automatic], |row| {
             let path: String = row.get(1)?;
             let size: i64 = row.get(2)?;
             Ok((row.get(0)?, PathBuf::from(path), size.max(0) as u64))
@@ -328,7 +343,9 @@ pub(crate) fn upsert_clip(conn: &Connection, p: &UpsertClipParams) -> Result<i64
             thumbnail_path = excluded.thumbnail_path,
             -- A file that changed since it was recorded is now the user's own.
             recorded = recorded AND size_bytes = excluded.size_bytes
-                AND mtime_secs = excluded.mtime_secs AND mtime_nanos = excluded.mtime_nanos
+                AND mtime_secs = excluded.mtime_secs AND mtime_nanos = excluded.mtime_nanos,
+            auto_kills = auto_kills * (size_bytes = excluded.size_bytes
+                AND mtime_secs = excluded.mtime_secs AND mtime_nanos = excluded.mtime_nanos)
         RETURNING id",
         params![
             p.file_path,
@@ -490,6 +507,18 @@ pub(crate) fn count_clips(conn: &Connection) -> Result<usize, RetraceError> {
     })
 }
 
+/// Returns how many clips were saved without a key press.
+pub(crate) fn count_automatic(conn: &Connection) -> Result<u64, RetraceError> {
+    let count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM clips WHERE auto_kills > 0",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|err| sqlite_err("failed to count automatic clips", err))?;
+    Ok(count.max(0) as u64)
+}
+
 /// Returns every non-empty app name with its number of clips, sorted by name. Names that differ
 /// only in case count as one, as they do in the app filter.
 pub(crate) fn list_apps(conn: &Connection) -> Result<Vec<(String, u64)>, RetraceError> {
@@ -569,6 +598,7 @@ pub(crate) fn row_to_clip_record(row: &Row<'_>) -> rusqlite::Result<ClipRecord> 
         recorded: row.get(13)?,
         kept: row.get(14)?,
         named: row.get(15)?,
+        auto_kills: Some(row.get(16)?).filter(|&kills| kills > 0),
     })
 }
 

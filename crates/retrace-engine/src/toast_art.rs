@@ -4,7 +4,7 @@
 //! The motion is the flyback the product is named after. A beam runs from right to left and leaves
 //! the notification behind it, then writes the mark, which ends in the status color.
 
-use retrace_core::{file_size, tr};
+use retrace_core::{file_size, kills, tr};
 use rustybuzz::{Face, UnicodeBuffer, ttf_parser};
 use tiny_skia::{FillRule, Mask, Path, PathBuilder, Transform};
 
@@ -14,11 +14,36 @@ const TITLE_FONT: &[u8] = include_bytes!("../../retrace-ui/assets/fonts/Barlow-S
 const DETAIL_FONT: &[u8] = include_bytes!("../../retrace-ui/assets/fonts/Barlow-Medium.ttf");
 
 // Layout in pixels at 100 % display scale.
-const CELL_WIDTH: f32 = 62.0;
-const MARK_SIZE: f32 = 32.0;
-const TEXT_LEFT: f32 = CELL_WIDTH + 16.0;
-const TEXT_RIGHT: f32 = 22.0;
-const TEXT_MIN: f32 = 170.0;
+/// What differs between the two sizes of the notification.
+#[derive(Clone, Copy)]
+struct Layout {
+    cell: f32,
+    mark: f32,
+    text_left: f32,
+    text_right: f32,
+    text_min: f32,
+}
+
+/// A title over details.
+const LARGE: Layout = Layout {
+    cell: 62.0,
+    mark: 32.0,
+    text_left: 78.0,
+    text_right: 22.0,
+    text_min: 170.0,
+};
+/// One line.
+const SMALL: Layout = Layout {
+    cell: 38.0,
+    mark: 20.0,
+    text_left: 49.0,
+    text_right: 14.0,
+    text_min: 0.0,
+};
+const SMALL_HEIGHT: f32 = 36.0;
+const SMALL_SIZE: f32 = 14.0;
+const SMALL_BASELINE: f32 = 22.0;
+
 const TEXT_MAX: f32 = 340.0;
 const TITLE_SIZE: f32 = 16.0;
 const DETAIL_SIZE: f32 = 13.5;
@@ -116,6 +141,12 @@ pub fn saved_clip_text(app_name: &str, duration_ms: u64, size_bytes: u64) -> (St
     (title, detail)
 }
 
+/// The line for a clip that was saved without a key press, e.g. `"4 kills saved"`.
+pub fn automatic_clip_text(count: u32) -> String {
+    let kills = kills(count);
+    tr!("{kills} saved", "{kills} kaydedildi")
+}
+
 /// Whether the interface font has every character of `text`.
 fn can_draw(text: &str) -> bool {
     Face::from_slice(DETAIL_FONT, 0)
@@ -128,6 +159,7 @@ pub struct ToastArt {
     width: u32,
     height: u32,
     scale: f32,
+    layout: Layout,
     accent: (u8, u8, u8),
     /// Plate and text as straight color with coverage, four values per pixel.
     still: Vec<[f32; 4]>,
@@ -136,36 +168,56 @@ pub struct ToastArt {
 impl ToastArt {
     /// Lays out `title` over `detail`. `scale` is the display scale, `1.0` for 100 %.
     pub fn new(title: &str, detail: &str, accent: (u8, u8, u8), scale: f32) -> Self {
-        let scale = if scale.is_finite() {
-            scale.clamp(1.0, 4.0)
-        } else {
-            1.0
-        };
         let title_line = fit(TITLE_FONT, title, TITLE_SIZE);
         let detail_lines = wrap(DETAIL_FONT, detail, DETAIL_SIZE);
         let text_width = detail_lines
             .iter()
             .map(|line| text_width(DETAIL_FONT, line, DETAIL_SIZE))
             .fold(text_width(TITLE_FONT, &title_line, TITLE_SIZE), f32::max)
-            .clamp(TEXT_MIN, TEXT_MAX);
+            .min(TEXT_MAX);
         let extra_lines = detail_lines.len().saturating_sub(1) as f32;
         let logical_height = FIRST_BASELINE + DETAIL_GAP + extra_lines * LINE_HEIGHT + BOTTOM;
-
-        let width = ((TEXT_LEFT + text_width + TEXT_RIGHT) * scale).ceil() as u32;
-        let height = (logical_height * scale).round() as u32;
-        let mut art = Self {
-            width,
-            height,
-            scale,
-            accent,
-            still: Vec::new(),
-        };
-        art.still = art.draw_plate();
+        let mut art = Self::plate(LARGE, text_width, logical_height, accent, scale);
         art.draw_text(TITLE_FONT, &title_line, TITLE_SIZE, FIRST_BASELINE, TEXT);
         for (i, line) in detail_lines.iter().enumerate() {
             let baseline = FIRST_BASELINE + DETAIL_GAP + i as f32 * LINE_HEIGHT;
             art.draw_text(DETAIL_FONT, line, DETAIL_SIZE, baseline, DETAIL);
         }
+        art
+    }
+
+    /// Lays out a single line on a plate that covers little of a game.
+    pub fn small(text: &str, accent: (u8, u8, u8), scale: f32) -> Self {
+        let line = fit(TITLE_FONT, text, SMALL_SIZE);
+        let text_width = text_width(TITLE_FONT, &line, SMALL_SIZE);
+        let mut art = Self::plate(SMALL, text_width, SMALL_HEIGHT, accent, scale);
+        art.draw_text(TITLE_FONT, &line, SMALL_SIZE, SMALL_BASELINE, TEXT);
+        art
+    }
+
+    /// An empty notification with space for text of `text_width`.
+    fn plate(
+        layout: Layout,
+        text_width: f32,
+        height: f32,
+        accent: (u8, u8, u8),
+        scale: f32,
+    ) -> Self {
+        let scale = if scale.is_finite() {
+            scale.clamp(1.0, 4.0)
+        } else {
+            1.0
+        };
+        let width = layout.text_left + text_width.max(layout.text_min) + layout.text_right;
+        let mut art = Self {
+            width: (width * scale).ceil() as u32,
+            height: (height * scale).round() as u32,
+            scale,
+            layout,
+            accent,
+            still: Vec::new(),
+        };
+        art.still = art.draw_plate();
         art
     }
 
@@ -181,7 +233,7 @@ impl ToastArt {
 
     fn draw_plate(&self) -> Vec<[f32; 4]> {
         let (w, h) = (self.width as f32, self.height as f32);
-        let cell_right = (CELL_WIDTH * self.scale).round();
+        let cell_right = (self.layout.cell * self.scale).round();
         let edge_top = h - (LOWER_EDGE * self.scale).round();
         let mut pixels = Vec::with_capacity((self.width * self.height) as usize);
         for y in 0..self.height {
@@ -212,7 +264,7 @@ impl ToastArt {
     ) {
         /// Glyph edges are averaged from this many samples per axis.
         const FINE: u32 = 4;
-        let left = (TEXT_LEFT * self.scale).round();
+        let left = (self.layout.text_left * self.scale).round();
         let baseline = (baseline * self.scale).round();
         let Some(path) = text_path(font, text, size * self.scale) else {
             return;
@@ -251,8 +303,8 @@ impl ToastArt {
     pub fn draw(&self, motion: Motion, out: &mut [u8]) {
         let (w, h) = (self.width as usize, self.height as usize);
         assert_eq!(out.len(), w * h * 4, "frame buffer size");
-        let mark_size = MARK_SIZE * self.scale;
-        let mark_left = ((CELL_WIDTH * self.scale - mark_size) * 0.5).round();
+        let mark_size = self.layout.mark * self.scale;
+        let mark_left = ((self.layout.cell * self.scale - mark_size) * 0.5).round();
         let mark_top = ((h as f32 - LOWER_EDGE * self.scale - mark_size) * 0.5).round();
         let beam_width = BEAM_WIDTH * self.scale;
         let trail = BEAM_TRAIL * self.scale;
@@ -441,6 +493,23 @@ mod tests {
     }
 
     #[test]
+    fn a_clip_that_saved_itself_gets_one_small_line() {
+        assert_eq!(automatic_clip_text(1), "1 kill saved");
+        assert_eq!(automatic_clip_text(4), "4 kills saved");
+        let large = ToastArt::new("4 kills saved", "cs2, 38.4 MB", brand::SIGNAL_RGB, 1.0);
+        let small = ToastArt::small("4 kills saved", brand::SIGNAL_RGB, 1.0);
+        let area = |art: &ToastArt| art.width() * art.height();
+        assert!(area(&small) * 5 < area(&large) * 2);
+
+        let pixels = frame(&small, Motion::REST);
+        let has = |(r, g, b): (u8, u8, u8)| pixels.as_chunks::<4>().0.contains(&[b, g, r, 255]);
+        assert!(
+            has(brand::SIGNAL_RGB) && has(TEXT),
+            "the mark and the text fit"
+        );
+    }
+
+    #[test]
     fn size_follows_the_display_scale_and_long_text_is_wrapped_and_cut() {
         let one = ToastArt::new("Title", "Detail", brand::SIGNAL_RGB, 1.0);
         let two = ToastArt::new("Title", "Detail", brand::SIGNAL_RGB, 2.0);
@@ -449,7 +518,7 @@ mod tests {
 
         let long = "word ".repeat(200);
         let art = ToastArt::new(&long, &long, brand::ERROR_RGB, 1.0);
-        assert!(art.width() as f32 <= TEXT_LEFT + TEXT_MAX + TEXT_RIGHT + 1.0);
+        assert!(art.width() as f32 <= LARGE.text_left + TEXT_MAX + LARGE.text_right + 1.0);
         assert_eq!(art.height(), one.height() + 2 * LINE_HEIGHT as u32);
         let lines = wrap(DETAIL_FONT, &long, DETAIL_SIZE);
         assert_eq!(lines.len(), MAX_DETAIL_LINES);

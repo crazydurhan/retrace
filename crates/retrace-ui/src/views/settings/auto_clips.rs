@@ -8,7 +8,7 @@ use retrace_ui::theme;
 use crate::app::RetraceApp;
 use crate::views::widgets::{note, option, option_group};
 
-use super::rows::{change, field_row, section, setting_switch_row};
+use super::rows::{change, field_row, section, setting_switch_row, space_limit};
 
 pub(super) fn render_auto_clips_section(
     app: &RetraceApp,
@@ -49,11 +49,25 @@ pub(super) fn render_auto_clips_section(
         ));
     }
 
+    let limit = Some(auto_clips.max_gb).filter(|&gb| gb > 0);
+    let space = section(tr("Space", "Yer")).child(field_row(
+        tr("Space for automatic clips", "Otomatik klipler için yer"),
+        Some(tr(
+            "Over the limit, a new automatic clip deletes the oldest ones for good, not to the Recycle Bin. Clips that you saved, kept, or named stay.",
+            "Sınır aşılınca yeni otomatik klip en eskilerini kalıcı olarak siler, Geri Dönüşüm Kutusu'na gitmez. Kendi kaydettiğin, sakladığın ve ad verdiğin klipler durur.",
+        )),
+        app.settings.field_error("auto_clips.max_gb"),
+        space_limit("auto-space-chip", limit, cx, |config, gb| {
+            config.auto_clips.max_gb = gb.unwrap_or(0);
+        }),
+    ));
+
     div()
         .flex()
         .flex_col()
         .gap(px(theme::space_lg()))
         .child(cs2)
+        .child(space)
         .child(note(tr(
             "This only works while Retrace is recording. Warmup, Deathmatch, and Arms Race do not count.",
             "Yalnızca Retrace kayıttayken çalışır. Isınma, Ölüm Maçı ve Silahlanma Yarışı sayılmaz.",

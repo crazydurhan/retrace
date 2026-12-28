@@ -90,7 +90,9 @@ mod win_impl {
     use windows::core::{BOOL, PCWSTR};
 
     use super::{PillAccent, compute_pill_origin};
-    use crate::toast_art::{ENTER_MS, EXIT_MS, Motion, ToastArt, saved_clip_text};
+    use crate::toast_art::{
+        ENTER_MS, EXIT_MS, Motion, ToastArt, automatic_clip_text, saved_clip_text,
+    };
 
     static PILL_CLASS_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -104,7 +106,8 @@ mod win_impl {
     #[derive(Debug, Clone)]
     struct ToastPayload {
         title: String,
-        detail: String,
+        /// Without it, the title is alone on a small notification.
+        detail: Option<String>,
         accent: PillAccent,
         corner: NotificationCorner,
         duration_ms: u32,
@@ -131,7 +134,11 @@ mod win_impl {
         fn new(payload: &ToastPayload) -> Option<Self> {
             let monitor = primary_monitor();
             let scale = monitor_scale(monitor);
-            let art = ToastArt::new(&payload.title, &payload.detail, payload.accent.rgb(), scale);
+            let accent = payload.accent.rgb();
+            let art = match &payload.detail {
+                Some(detail) => ToastArt::new(&payload.title, detail, accent, scale),
+                None => ToastArt::small(&payload.title, accent, scale),
+            };
             let (width, height) = (art.width() as i32, art.height() as i32);
             let (x, y) = compute_pill_origin(
                 work_area(monitor),
@@ -470,11 +477,17 @@ mod win_impl {
             corner: NotificationCorner,
             duration_ms: u32,
         ) {
-            let (title, detail) = saved_clip_text(
-                &notification.app_name,
-                notification.duration_ms,
-                notification.size_bytes,
-            );
+            let (title, detail) = match notification.auto_kills {
+                Some(kills) => (automatic_clip_text(kills), None),
+                None => {
+                    let (title, detail) = saved_clip_text(
+                        &notification.app_name,
+                        notification.duration_ms,
+                        notification.size_bytes,
+                    );
+                    (title, Some(detail))
+                }
+            };
             self.show(ToastPayload {
                 title,
                 detail,
@@ -496,7 +509,7 @@ mod win_impl {
         ) {
             self.show(ToastPayload {
                 title: title.to_string(),
-                detail: message.to_string(),
+                detail: Some(message.to_string()),
                 accent,
                 corner,
                 duration_ms,

@@ -86,6 +86,8 @@ pub struct AutoClipsConfig {
     pub cs2: bool,
     /// Kills in one round that are worth a clip (`1..=5`).
     pub cs2_min_kills: u32,
+    /// Space for automatic clips in GB. Over it, a new one deletes the oldest. `0` is no limit.
+    pub max_gb: u32,
 }
 
 impl Default for AutoClipsConfig {
@@ -93,6 +95,7 @@ impl Default for AutoClipsConfig {
         Self {
             cs2: false,
             cs2_min_kills: 3,
+            max_gb: 10,
         }
     }
 }

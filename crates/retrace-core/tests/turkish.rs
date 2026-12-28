@@ -1,6 +1,6 @@
 //! The language is one for the whole process, so these checks have a process of their own.
 
-use retrace_core::{Language, RetraceError, decimal, file_size, percent, set_language, tr};
+use retrace_core::{Language, RetraceError, decimal, file_size, kills, percent, set_language, tr};
 
 #[test]
 fn texts_and_numbers_follow_the_language() {
@@ -28,6 +28,7 @@ fn texts_and_numbers_follow_the_language() {
         ("1,2".into(), "%40".into())
     );
     assert_eq!(file_size(1536 * 1024 * 1024), "1,5 GB");
+    assert_eq!(kills(3), "3 leş");
     assert!(full().explain().starts_with("Disk dolu."));
     assert_eq!(full().code(), "DISK_FULL");
 }

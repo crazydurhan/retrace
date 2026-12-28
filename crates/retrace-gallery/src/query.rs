@@ -17,6 +17,8 @@ pub struct GalleryFilter {
     pub search: Option<String>,
     /// Optional exact application name filter (matched case-insensitively).
     pub app_name: Option<String>,
+    /// Whether to return only clips that were saved without a key press.
+    pub automatic: bool,
     /// Maximum number of records to return (default: [`DEFAULT_QUERY_LIMIT`]).
     pub limit: usize,
     /// Number of matching records to skip for pagination (default: `0`).
@@ -28,6 +30,7 @@ impl Default for GalleryFilter {
         Self {
             search: None,
             app_name: None,
+            automatic: false,
             limit: DEFAULT_QUERY_LIMIT,
             offset: 0,
         }
@@ -72,6 +75,10 @@ pub(crate) fn query_clips(
             clauses.push("app_name = ? COLLATE NOCASE");
             bind_values.push(Value::Text(trimmed.to_string()));
         }
+    }
+
+    if filter.automatic {
+        clauses.push("auto_kills > 0");
     }
 
     let mut sql = format!("SELECT {CLIP_SELECT_COLUMNS} FROM clips");

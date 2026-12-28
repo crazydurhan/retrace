@@ -120,6 +120,13 @@ fn validate_auto_clips(cfg: &RetraceConfig, errors: &mut Vec<ConfigValidationErr
             ),
         ));
     }
+    let (gb, most) = (cfg.auto_clips.max_gb, *MAX_CLIPS_GB_RANGE.end());
+    if gb > most {
+        errors.push(ConfigValidationError::new(
+            "auto_clips.max_gb",
+            format!("max_gb {gb} must be within 0..={most}"),
+        ));
+    }
 }
 
 fn validate_general(cfg: &RetraceConfig, errors: &mut Vec<ConfigValidationError>) {
