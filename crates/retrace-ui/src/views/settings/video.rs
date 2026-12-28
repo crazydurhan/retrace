@@ -91,6 +91,15 @@ pub(super) fn render_video_section(
         })
         .collect::<Vec<_>>();
 
+    let refresh_note = hw
+        .refresh_rate_below(&cfg.capture_target, cfg.fps)
+        .map(|hz| {
+            div().pb(px(theme::space_md())).child(note(tr!(
+                "This monitor shows {hz} frames per second, so {hz} is the most that can be recorded.",
+                "Bu monitör saniyede {hz} kare gösteriyor. Kayıtta da en çok {hz} farklı kare olur.",
+            )))
+        });
+
     let card = section(tr("Capture", "Yakalama"))
         .child(field_row(
             tr("Monitor", "Monitör"),
@@ -104,12 +113,13 @@ pub(super) fn render_video_section(
         .child(field_row(
             tr("Frame rate", "Kare hızı"),
             Some(tr(
-                "15 to 240 frames per second.",
-                "Saniyede 15 ile 240 kare arası.",
+                "Going above the game's own FPS only repeats frames. A higher rate needs more memory and more of the graphics card.",
+                "Oyunun kendi FPS'inden fazlası yalnızca kare tekrarı olur. Yüksek hız daha çok bellek ve ekran kartı gücü ister.",
             )),
             app.settings.field_error("video.fps"),
             option_group(fps_chips),
         ))
+        .children(refresh_note)
         .child(field_row(
             tr("Resolution", "Çözünürlük"),
             Some(tr(

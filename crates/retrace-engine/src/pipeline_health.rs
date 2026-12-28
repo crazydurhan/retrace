@@ -3,7 +3,10 @@
 //! Kept free of platform APIs so the rules that decide when recording has really stopped can be
 //! tested everywhere.
 
+use std::collections::VecDeque;
 use std::time::Duration;
+
+use retrace_core::ClockUs;
 
 /// Detects an encoder that is still being fed frames but no longer produces video.
 ///
@@ -175,9 +178,72 @@ impl OutageAlert {
     }
 }
 
+/// Counts the recorded frames that show something new. The others repeat the frame before, because
+/// the game or the monitor gave less than the chosen frame rate.
+#[derive(Debug, Clone, Default)]
+pub struct NewFrameCounter {
+    second: Option<(ClockUs, u32)>,
+    /// New frames per second in each of the last seconds.
+    seconds: VecDeque<u32>,
+}
+
+impl NewFrameCounter {
+    /// Long enough to read the number after leaving the game.
+    const KEPT_SECS: usize = 60;
+
+    /// Registers a frame recorded at `at`. Once a second it returns the best second of the last
+    /// minute.
+    pub fn on_frame(&mut self, at: ClockUs, is_new: bool) -> Option<u32> {
+        let (start, count) = self.second.get_or_insert((at, 0));
+        let passed = at.0.saturating_sub(start.0);
+        if passed < ClockUs::MICROS_PER_SEC {
+            *count += u32::from(is_new);
+            return None;
+        }
+        let per_second = i64::from(*count) * ClockUs::MICROS_PER_SEC / passed;
+        self.second = Some((at, u32::from(is_new)));
+        if self.seconds.len() == Self::KEPT_SECS {
+            self.seconds.pop_front();
+        }
+        self.seconds.push_back(per_second as u32);
+        self.seconds.iter().max().copied()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Records `secs` at 240 fps, where every `every`th frame is new. Returns the last count.
+    fn record(counter: &mut NewFrameCounter, from: i64, secs: i64, every: i64) -> Option<u32> {
+        (from * 240..(from + secs) * 240)
+            .filter_map(|n| counter.on_frame(ClockUs(n * 1_000_000 / 240), n % every == 0))
+            .last()
+    }
+
+    #[test]
+    fn repeated_frames_do_not_count_as_new() {
+        assert_eq!(record(&mut NewFrameCounter::default(), 0, 3, 2), Some(120));
+        assert_eq!(record(&mut NewFrameCounter::default(), 0, 3, 1), Some(240));
+        assert_eq!(record(&mut NewFrameCounter::default(), 0, 1, 1), None);
+    }
+
+    #[test]
+    fn the_best_second_is_kept_for_a_minute() {
+        let mut counter = NewFrameCounter::default();
+        record(&mut counter, 0, 5, 2);
+        assert_eq!(record(&mut counter, 5, 50, 240), Some(120));
+        assert_eq!(record(&mut counter, 55, 20, 240), Some(1));
+    }
+
+    #[test]
+    fn a_pause_in_the_recording_does_not_raise_the_count() {
+        let mut counter = NewFrameCounter::default();
+        for n in 0..120 {
+            counter.on_frame(ClockUs(n * 1_000_000 / 240), true);
+        }
+        assert_eq!(counter.on_frame(ClockUs(10_000_000), true), Some(12));
+    }
 
     #[test]
     fn persistent_encoder_errors_trip_after_one_second_of_frames() {

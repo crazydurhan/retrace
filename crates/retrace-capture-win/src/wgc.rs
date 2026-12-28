@@ -9,6 +9,7 @@ use std::time::Duration;
 use retrace_core::{
     CaptureTarget, ClockUs, FrameSource, FrameSurface, MonitorInfo, RetraceError, VideoFrame,
 };
+use windows::Foundation::TimeSpan;
 use windows::Graphics::Capture::{
     Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
 };
@@ -183,6 +184,13 @@ impl WgcMonitorCapture {
 
         // Best-effort border suppression on Windows 11 / 10 21H1+ (ignored on older builds).
         let _ = session.SetIsBorderRequired(false);
+
+        // Windows may otherwise deliver no more than 60 frames per second. Versions before
+        // Windows 11 24H2 do not know this setting. The unit is 100 nanoseconds.
+        let shortest = TimeSpan {
+            Duration: i64::from(config.nominal_frame_duration_us()) * 10,
+        };
+        let _ = session.SetMinUpdateInterval(shortest);
 
         if let Err(err) = session.SetIsCursorCaptureEnabled(config.capture_cursor) {
             tracing::warn!(error = %err, "cursor capture setting is not supported on this system");

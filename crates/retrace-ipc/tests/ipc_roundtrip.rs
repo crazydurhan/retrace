@@ -28,6 +28,7 @@ fn sample_telemetry() -> EngineTelemetry {
         width: 1920,
         height: 1080,
         fps: 60,
+        new_frames_per_sec: 58,
         buffered_secs: 59.5,
         target_secs: 60,
         buffer_ram_mb: 134.25,

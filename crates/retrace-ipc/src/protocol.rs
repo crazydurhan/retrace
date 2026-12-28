@@ -189,6 +189,10 @@ pub struct EngineTelemetry {
     pub height: u32,
     /// Active capture/encode target frame rate in frames per second (`0` when stopped).
     pub fps: u32,
+    /// Frames a second that show something new, in the best second of the last minute (`0` while
+    /// unknown). The rest of [`Self::fps`] repeats the frame before.
+    #[serde(default)]
+    pub new_frames_per_sec: u32,
     /// Current buffered replay duration in seconds.
     pub buffered_secs: f32,
     /// Configured target replay duration ceiling in seconds.
@@ -221,6 +225,7 @@ impl Default for EngineTelemetry {
             width: 0,
             height: 0,
             fps: 0,
+            new_frames_per_sec: 0,
             buffered_secs: 0.0,
             target_secs: 0,
             buffer_ram_mb: 0.0,

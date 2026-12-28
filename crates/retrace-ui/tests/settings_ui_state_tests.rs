@@ -333,6 +333,18 @@ fn hardware_inventory_filters_devices_backends_and_codecs() {
     let not_loaded = HardwareInventory::default();
     assert_eq!(not_loaded.missing_monitor(&chosen("mon-2")), None);
 
+    let above = |target: &CaptureTarget, fps| hw.refresh_rate_below(target, fps);
+    assert_eq!(above(&CaptureTarget::PrimaryMonitor, 240), None);
+    assert_eq!(above(&CaptureTarget::PrimaryMonitor, 241), None);
+    assert_eq!(above(&CaptureTarget::PrimaryMonitor, 242), Some(240));
+    assert_eq!(above(&chosen("mon-1"), 300), Some(240));
+    // The primary monitor is recorded while the chosen one is not connected.
+    assert_eq!(above(&chosen("mon-2"), 300), Some(240));
+    assert_eq!(
+        not_loaded.refresh_rate_below(&CaptureTarget::PrimaryMonitor, 240),
+        None
+    );
+
     assert_eq!(hw.output_devices().count(), 1);
     assert_eq!(hw.input_devices().count(), 1);
     assert!(hw.has_vendor(GpuVendor::Amd));

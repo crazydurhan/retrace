@@ -19,7 +19,9 @@ use retrace_core::{
 };
 use retrace_encode_win::{EncoderFactory, EncoderInitParams, WindowsEncoderProvider};
 use retrace_engine::orchestrator::EngineHandle;
-use retrace_engine::pipeline_health::{EncodeWatchdog, OutageAlert, RebuildPolicy};
+use retrace_engine::pipeline_health::{
+    EncodeWatchdog, NewFrameCounter, OutageAlert, RebuildPolicy,
+};
 use retrace_engine::sound_keeper::{SoundKeeper, SoundNews};
 use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, S_FALSE, S_OK};
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
@@ -323,6 +325,8 @@ impl Recorder {
         let mut supervisor = CaptureSupervisor::new(100, 500);
         let mut pacer = FramePacer::new(fps);
         let mut watchdog = EncodeWatchdog::new(fps);
+        let mut new_frames = NewFrameCounter::default();
+        handle.report_new_frames(0);
         let mut last_state = ReplayState::Buffering;
         let mut last_hdr = capture.is_hdr_active();
         let mut last_resyncs = 0u64;
@@ -405,6 +409,9 @@ impl Recorder {
                 continue;
             };
 
+            if let Some(count) = new_frames.on_frame(emit_pts, pending_frame.is_some()) {
+                handle.report_new_frames(count);
+            }
             let frame_opt = match pending_frame.take() {
                 Some(mut f) => {
                     f.pts_us = emit_pts;

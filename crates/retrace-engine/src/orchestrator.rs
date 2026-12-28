@@ -804,6 +804,16 @@ impl EngineHandle {
         tel.dropped_frames = tel.dropped_frames.saturating_add(delta);
     }
 
+    /// Reports how many different frames a second the recording holds.
+    pub fn report_new_frames(&self, per_second: u32) {
+        let mut tel = self
+            .state
+            .telemetry
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        tel.new_frames_per_sec = per_second;
+    }
+
     /// Records a global hotkey conflict in telemetry, invokes [`Notifier::notify_hotkey_conflict`],
     /// and broadcasts [`EngineEvent::HotkeyConflict`] to all connected IPC clients.
     pub fn report_hotkey_conflict(&self, hotkey: impl Into<String>, reason: impl Into<String>) {

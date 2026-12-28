@@ -537,6 +537,16 @@ impl UiAppState {
             });
             facts.push((gpu.to_string(), detail));
         }
+        if tel.new_frames_per_sec > 0 {
+            facts.push((
+                tel.new_frames_per_sec.to_string(),
+                tr(
+                    "different frames per second (best of the last minute)",
+                    "farklı kare, saniyede (son 1 dakikanın en iyisi)",
+                )
+                .to_string(),
+            ));
+        }
         facts.push((
             format!("{} MB", rounded_non_negative_u64(tel.buffer_ram_mb)),
             tr("of memory", "bellek").to_string(),

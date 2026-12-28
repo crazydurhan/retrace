@@ -20,6 +20,7 @@ fn sample_rtx5060_telemetry(hdr_tonemap: bool, conflict_hotkey: Option<&str>) ->
         width: 1920,
         height: 1080,
         fps: 60,
+        new_frames_per_sec: 0,
         buffered_secs: 60.0,
         target_secs: 60,
         buffer_ram_mb: 134.0,
@@ -301,6 +302,13 @@ fn telemetry_facts_and_held_length_tolerate_bad_readings() {
             "Monitor 1",
         ]
     );
+
+    let mut in_game = sample_rtx5060_telemetry(false, None);
+    in_game.new_frames_per_sec = 57;
+    st.apply_event(EngineEvent::TelemetryTick(in_game));
+    let (count, detail) = &st.telemetry_facts()[2];
+    assert_eq!(count, "57");
+    assert!(detail.starts_with("different frames per second"));
 
     let mut over = sample_rtx5060_telemetry(false, None);
     over.audio_mode = AudioMode::MultiTrack;
