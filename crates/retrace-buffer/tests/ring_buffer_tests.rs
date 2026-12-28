@@ -836,3 +836,38 @@ fn a_long_session_keeps_its_length_and_memory() {
     let a_second = 60 * 400 + 2 * 47 * 64;
     assert!(most_bytes <= 64 * a_second, "{most_bytes}");
 }
+
+#[test]
+fn a_part_ends_before_the_newest_frame() {
+    let mut rb = ReplayRingBuffer::new(
+        60,
+        64 * 1024 * 1024,
+        default_video_extradata(),
+        default_audio_tracks(),
+    );
+    for half in 0..40 {
+        let at = half * 500_000;
+        rb.push_video(fake_video_pkt(at, half % 4 == 0, 1024));
+        rb.push_audio(fake_audio_pkt(0, at, 64));
+    }
+    // The newest frame is at 19.5 s. Four seconds up to 14.5 s begin at the keyframe at 10 s.
+    let part = rb.snapshot_part(4, ClockUs(5_000_000)).unwrap();
+    assert_eq!(part.anchor_pts_us, ClockUs(10_000_000));
+    assert_eq!(
+        part.video_packets.last().unwrap().pts_us,
+        ClockUs(14_500_000)
+    );
+    assert_eq!(
+        part.audio_packets.last().unwrap().pts_us,
+        ClockUs(14_500_000)
+    );
+
+    assert_eq!(
+        rb.snapshot_part(4, ClockUs(0)).unwrap(),
+        rb.snapshot(4).unwrap()
+    );
+    assert!(matches!(
+        rb.snapshot_part(4, ClockUs(30_000_000)),
+        Err(RetraceError::NoKeyframeAvailable)
+    ));
+}

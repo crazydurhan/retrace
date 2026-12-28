@@ -321,15 +321,27 @@ impl ReplayRingBuffer {
     /// # Errors
     /// Returns [`RetraceError::NoKeyframeAvailable`] when no IDR keyframe has been buffered yet.
     pub fn snapshot(&self, requested_duration_secs: u32) -> Result<ReplaySnapshot, RetraceError> {
+        self.snapshot_part(requested_duration_secs, ClockUs(0))
+    }
+
+    /// Like [`Self::snapshot`], but ends `skipped_us` before the newest frame and counts the
+    /// duration back from there.
+    ///
+    /// # Errors
+    /// Returns [`RetraceError::NoKeyframeAvailable`] when nothing that old is buffered.
+    pub fn snapshot_part(
+        &self,
+        requested_duration_secs: u32,
+        skipped_us: ClockUs,
+    ) -> Result<ReplaySnapshot, RetraceError> {
         if self.gops.is_empty() {
             return Err(RetraceError::NoKeyframeAvailable);
         }
 
         let requested_us =
             i64::from(requested_duration_secs).saturating_mul(ClockUs::MICROS_PER_SEC);
-        let target_start_pts = self
-            .latest_video_pts_us
-            .saturating_sub(ClockUs(requested_us));
+        let end_pts = self.latest_video_pts_us.saturating_sub(skipped_us);
+        let target_start_pts = end_pts.saturating_sub(ClockUs(requested_us));
 
         let anchor_gop_idx = self
             .gops
@@ -338,14 +350,27 @@ impl ReplayRingBuffer {
             .unwrap_or(0);
         let anchor_gop = self.gops[anchor_gop_idx];
         let anchor_pts_us = anchor_gop.keyframe_pts_us;
+        let is_cut = skipped_us > ClockUs(0);
+        if is_cut && anchor_pts_us > end_pts {
+            return Err(RetraceError::NoKeyframeAvailable);
+        }
         let start_video_idx = (anchor_gop.start_seq - self.evicted_video_count) as usize;
 
         let video_count = self.video_packets.len().saturating_sub(start_video_idx);
         let mut video_packets = Vec::with_capacity(video_count);
-        video_packets.extend(self.video_packets.range(start_video_idx..).cloned());
+        video_packets.extend(
+            self.video_packets
+                .range(start_video_idx..)
+                .take_while(|pkt| !is_cut || pkt.dts_us <= end_pts)
+                .cloned(),
+        );
         debug_assert!(video_packets.first().is_some_and(|p| p.is_keyframe));
 
-        let audio_end = self.latest_video_end_pts_us.saturating_add(MAX_STILL_US);
+        let audio_end = if is_cut {
+            end_pts
+        } else {
+            self.latest_video_end_pts_us.saturating_add(MAX_STILL_US)
+        };
         let audio_ranges: Vec<_> = self
             .audio_queues
             .values()

@@ -5945,6 +5945,7 @@ dependencies = [
  "retrace-media",
  "rusqlite",
  "rustybuzz",
+ "serde_json",
  "tempfile",
  "tiny-skia",
  "tokio",

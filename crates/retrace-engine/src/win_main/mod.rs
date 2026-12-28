@@ -14,7 +14,6 @@ use std::time::{Duration, Instant};
 
 use retrace_config::{InstallUpdates, RetraceConfig};
 use retrace_core::{Language, Notifier, ReplayState, RetraceError, set_language, tr, update};
-use retrace_engine::autostart;
 use retrace_engine::crash_restart::{self, Cause, Takeover};
 use retrace_engine::hotkey::{GlobalHotkeyService, HotkeyAction, HotkeyEvent};
 use retrace_engine::mic_mute::MicMute;
@@ -25,6 +24,7 @@ use retrace_engine::startup_settings;
 use retrace_engine::tray::{
     TrayAction, TrayController, TrayStatus, format_tray_tooltip, spawn_retrace_ui,
 };
+use retrace_engine::{auto_clip, autostart};
 use retrace_ipc::EngineEvent;
 use tokio::sync::broadcast;
 use windows::Win32::Foundation::{
@@ -117,6 +117,10 @@ fn install_update_if_wanted(config: &RetraceConfig, when: &str) {
 const TAKEOVER_TIMEOUT: Duration = Duration::from_secs(20);
 
 pub async fn run() -> Result<(), RetraceError> {
+    if std::env::args_os().any(|arg| arg == auto_clip::REMOVE_FILES_ARG) {
+        auto_clip::remove_game_files(auto_clip::steam_folder().as_deref());
+        return Ok(());
+    }
     let args = std::env::args_os().map(|arg| arg.to_string_lossy().into_owned());
     let takeover = crash_restart::takeover(args);
     let mut singleton_guard = SingleInstanceMutex::try_acquire()?;
@@ -515,6 +519,11 @@ pub async fn run() -> Result<(), RetraceError> {
     }
 
     background_tasks.push(tokio::spawn(record_in_games(handle.clone())));
+    background_tasks.push(tokio::spawn(auto_clip::run(
+        handle.clone(),
+        auto_clip::steam_folder(),
+        auto_clip::Timing::default(),
+    )));
 
     tracing::info!(endpoint = %endpoint, "retrace-engine listening");
     let run_result = orchestrator.run().await;

@@ -45,6 +45,9 @@ pub const NOTIFICATION_DURATION_MS_RANGE: RangeInclusive<u32> = 500..=10_000;
 /// Permitted confirmation chime volume range.
 pub const CHIME_VOLUME_RANGE: RangeInclusive<f32> = 0.0..=1.0;
 
+/// Permitted kills in one round for an automatic clip.
+pub const MIN_KILLS_RANGE: RangeInclusive<u32> = 1..=5;
+
 const SUPPORTED_AUDIO_SAMPLE_RATES: [u32; 2] = [44_100, 48_000];
 const FORBIDDEN_TEMPLATE_CHARS: [char; 10] = ['/', '\\', '<', '>', ':', '"', '|', '?', '*', '\0'];
 
@@ -96,11 +99,26 @@ pub fn validate_config(cfg: &RetraceConfig) -> Result<(), Vec<ConfigValidationEr
     validate_replay(cfg, &mut errors);
     validate_hotkeys(cfg, &mut errors);
     validate_notifications(cfg, &mut errors);
+    validate_auto_clips(cfg, &mut errors);
 
     if errors.is_empty() {
         Ok(())
     } else {
         Err(errors)
+    }
+}
+
+fn validate_auto_clips(cfg: &RetraceConfig, errors: &mut Vec<ConfigValidationError>) {
+    let kills = cfg.auto_clips.cs2_min_kills;
+    if !MIN_KILLS_RANGE.contains(&kills) {
+        errors.push(ConfigValidationError::new(
+            "auto_clips.cs2_min_kills",
+            format!(
+                "cs2_min_kills {kills} must be within {}..={}",
+                MIN_KILLS_RANGE.start(),
+                MIN_KILLS_RANGE.end()
+            ),
+        ));
     }
 }
 

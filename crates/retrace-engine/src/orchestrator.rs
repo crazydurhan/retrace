@@ -10,9 +10,10 @@ use chrono::Local;
 use retrace_buffer::ReplayRingBuffer;
 use retrace_config::{ConfigStore, RetraceConfig, validate_config};
 use retrace_core::{
-    AudioDeviceInfo, AudioTrackMetadata, CodecExtradata, EncodedAudioPacket, EncodedVideoPacket,
-    EncoderBackendKind, EncoderCapability, GpuAdapterInfo, Language, MonitorInfo, Notifier,
-    ReplayState, RetraceError, SaveNotification, VideoCodec, file_size, set_language, tr,
+    AudioDeviceInfo, AudioTrackMetadata, ClockUs, CodecExtradata, EncodedAudioPacket,
+    EncodedVideoPacket, EncoderBackendKind, EncoderCapability, GpuAdapterInfo, Language,
+    MonitorInfo, Notifier, ReplayState, RetraceError, SaveNotification, VideoCodec, file_size,
+    set_language, tr,
 };
 use retrace_gallery::GalleryStore;
 use retrace_ipc::{
@@ -194,6 +195,17 @@ pub struct EngineOrchestratorOptions {
     pub telemetry_tick_interval: Duration,
 }
 
+/// What to save.
+#[derive(Debug, Default, Clone, Copy)]
+struct ClipPart {
+    /// `None` for the length that the user chose.
+    duration_secs: Option<u32>,
+    /// How long before now the clip ends.
+    skipped_us: ClockUs,
+    /// `None` for the app in front.
+    app_name: Option<&'static str>,
+}
+
 struct EngineState {
     ring_buffer: Arc<Mutex<ReplayRingBuffer>>,
     gallery: Arc<Mutex<GalleryStore>>,
@@ -212,6 +224,8 @@ struct EngineState {
     /// Whether the user knows that the disk is almost full.
     low_space_reported: AtomicBool,
     shutdown_tx: watch::Sender<bool>,
+    /// Told whenever the settings change.
+    config_tx: watch::Sender<()>,
 }
 
 impl EngineState {
@@ -442,6 +456,7 @@ impl EngineState {
             let mut cfg_guard = self.config.write().unwrap_or_else(|e| e.into_inner());
             *cfg_guard = new_cfg.clone();
         }
+        self.config_tx.send_replace(());
 
         {
             let mut rb = self.ring_buffer.lock().unwrap_or_else(|e| e.into_inner());
@@ -467,7 +482,11 @@ impl EngineState {
         self: &Arc<Self>,
         duration_override_secs: Option<u32>,
     ) -> Result<SavedReplayInfo, RetraceError> {
-        match self.save_replay_inner(duration_override_secs).await {
+        let part = ClipPart {
+            duration_secs: duration_override_secs,
+            ..ClipPart::default()
+        };
+        match self.save_part(part).await {
             Ok(saved) => Ok(saved),
             Err(err) => {
                 tracing::warn!(error = %err, "clip not saved");
@@ -530,11 +549,8 @@ impl EngineState {
         }
     }
 
-    async fn save_replay_inner(
-        self: &Arc<Self>,
-        duration_override_secs: Option<u32>,
-    ) -> Result<SavedReplayInfo, RetraceError> {
-        if let Some(0) = duration_override_secs {
+    async fn save_part(self: &Arc<Self>, part: ClipPart) -> Result<SavedReplayInfo, RetraceError> {
+        if let Some(0) = part.duration_secs {
             return Err(RetraceError::InvalidArgument(
                 "duration_override_secs must be greater than 0".to_string(),
             ));
@@ -543,7 +559,7 @@ impl EngineState {
         let (requested_secs, output_dir, container, template) = {
             let cfg = self.config.read().unwrap_or_else(|e| e.into_inner());
             (
-                duration_override_secs.unwrap_or(cfg.replay.duration_secs),
+                part.duration_secs.unwrap_or(cfg.replay.duration_secs),
                 cfg.replay.output_dir.clone(),
                 cfg.replay.container,
                 cfg.replay.filename_template.clone(),
@@ -553,7 +569,7 @@ impl EngineState {
         // O(1) Arc-cloned snapshot so capture/encode threads are never stalled during disk I/O.
         let snapshot = {
             let rb = self.ring_buffer.lock().unwrap_or_else(|e| e.into_inner());
-            rb.snapshot(requested_secs)
+            rb.snapshot_part(requested_secs, part.skipped_us)
         };
         let snapshot = match snapshot {
             Err(RetraceError::NoKeyframeAvailable) if self.is_stopped() => {
@@ -571,7 +587,9 @@ impl EngineState {
         // clip is written, even when the caller stops waiting for it.
         let (saved_meta, other_dir) = tokio::task::spawn_blocking(
             move || -> Result<(SavedReplayInfo, Option<PathBuf>), RetraceError> {
-                let raw_app_name = hardware.active_app_name();
+                let raw_app_name = part
+                    .app_name
+                    .map_or_else(|| hardware.active_app_name(), str::to_string);
                 let app_name = {
                     let trimmed = raw_app_name.trim();
                     if trimmed.is_empty() {
@@ -801,6 +819,37 @@ impl EngineHandle {
         self.state.save_replay(duration_override_secs).await
     }
 
+    /// Saves `length` of an app, up to `ended` ago. If nothing was recorded then, only the caller
+    /// learns that, as the user asked for nothing.
+    pub async fn save_moment(
+        &self,
+        app_name: &'static str,
+        length: Duration,
+        ended: Duration,
+    ) -> Result<SavedReplayInfo, RetraceError> {
+        let part = ClipPart {
+            duration_secs: Some(length.as_secs_f64().ceil().max(1.0) as u32),
+            skipped_us: ClockUs(ended.as_micros().try_into().unwrap_or(i64::MAX)),
+            app_name: Some(app_name),
+        };
+        let result = self.state.save_part(part).await;
+        if let Err(err) = &result
+            && !matches!(
+                err,
+                RetraceError::NotRecording | RetraceError::NoKeyframeAvailable
+            )
+        {
+            let title = tr("Clip not saved", "Klip kaydedilemedi");
+            self.notify_error(title, &err.explain());
+        }
+        result
+    }
+
+    /// Is told whenever the settings change.
+    pub fn subscribe_config(&self) -> watch::Receiver<()> {
+        self.state.config_tx.subscribe()
+    }
+
     /// Delivers a non-fatal error alert to the configured [`Notifier`].
     pub fn notify_error(&self, title: &str, message: &str) {
         self.state.notifier.notify_error(title, message);
@@ -989,6 +1038,7 @@ impl EngineOrchestrator {
             fallback_dirs: options.fallback_dirs,
             low_space_reported: AtomicBool::new(false),
             shutdown_tx,
+            config_tx: watch::Sender::new(()),
         });
 
         Ok(Self {

@@ -27,6 +27,7 @@ fn the_window_speaks_turkish() {
             "Kodlayıcı",
             "Ses",
             "Klipler",
+            "Otomatik klip",
             "Kısayollar",
             "Bildirimler",
             "Güncellemeler",

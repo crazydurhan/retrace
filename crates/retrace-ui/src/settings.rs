@@ -46,6 +46,7 @@ pub enum SettingsSection {
     Encoder,
     Audio,
     ReplayBuffer,
+    AutoClips,
     Hotkeys,
     Notifications,
     Updates,
@@ -53,13 +54,14 @@ pub enum SettingsSection {
 
 impl SettingsSection {
     /// Ordered list of all settings sections.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::General,
         Self::Appearance,
         Self::Video,
         Self::Encoder,
         Self::Audio,
         Self::ReplayBuffer,
+        Self::AutoClips,
         Self::Hotkeys,
         Self::Notifications,
         Self::Updates,
@@ -74,6 +76,7 @@ impl SettingsSection {
             Self::Encoder => tr("Encoder", "Kodlayıcı"),
             Self::Audio => tr("Audio", "Ses"),
             Self::ReplayBuffer => tr("Clips", "Klipler"),
+            Self::AutoClips => tr("Automatic clips", "Otomatik klip"),
             Self::Hotkeys => tr("Shortcuts", "Kısayollar"),
             Self::Notifications => tr("Notifications", "Bildirimler"),
             Self::Updates => tr("Updates", "Güncellemeler"),
@@ -103,6 +106,10 @@ impl SettingsSection {
             Self::ReplayBuffer => tr(
                 "Length, folder, and file format.",
                 "Uzunluk, klasör ve dosya biçimi.",
+            ),
+            Self::AutoClips => tr(
+                "Good rounds are saved without a key press.",
+                "İyi rauntlar sen tuşa basmadan kaydedilir.",
             ),
             Self::Hotkeys => tr(
                 "Keys that work in every game and program.",
@@ -149,6 +156,7 @@ impl SettingsSection {
             Self::Encoder => "encoder",
             Self::Audio => "audio",
             Self::ReplayBuffer => "replay",
+            Self::AutoClips => "auto_clips",
             Self::Hotkeys => "hotkeys",
             Self::Notifications => "notifications",
             Self::Updates => "updates",
@@ -603,6 +611,7 @@ impl SettingsEditorState {
                 }
                 fields
             }
+            SettingsSection::AutoClips => vec!["cs2", "cs2_min_kills"],
             SettingsSection::Hotkeys => {
                 let mut fields = vec!["save_replay", "save_last"];
                 if adv {

@@ -323,6 +323,28 @@ function Test-Updates {
     Assert (Test-Autostart) "installing registers autostart"
     $engine = @(Start-Engine)[-1]
 
+    # Automatic clips: the engine tells CS2 its address and hears what the game sends there.
+    $steam = Join-Path $env:TEMP "smoke-steam"
+    $cs2 = Join-Path $steam "steamapps\common\Counter-Strike Global Offensive\game\csgo\cfg"
+    $game = Join-Path $cs2 "gamestate_integration_retrace.cfg"
+    New-Item -ItemType Directory -Force -Path $cs2 | Out-Null
+    New-Item -Force -Path "HKCU:\Software\Valve\Steam" | Out-Null
+    New-ItemProperty -Path "HKCU:\Software\Valve\Steam" -Name "SteamPath" -Value $steam.Replace("\", "/") | Out-Null
+    Get-Process -Name "retrace-engine" | Stop-Process -Force
+    $engine.WaitForExit()
+    Add-Content -Path $Config -Value "`n[auto_clips]`ncs2 = true"
+    $engine = @(Start-Engine)[-1]
+    Assert (Wait-Until { Test-Path -LiteralPath $game }) "CS2 gets a file"
+    $text = Get-Content -LiteralPath $game -Raw
+    Assert ($text -match '"uri" "(?<uri>[^"]+)"') "it has an address"
+    $uri = $Matches.uri
+    Assert ($text -match '"token" "(?<token>\w{32})"') "it has a token"
+    $body = @{ provider = @{ steamid = "1" }; auth = @{ token = $Matches.token } } | ConvertTo-Json
+    $answer = Invoke-WebRequest -Uri $uri -Method Post -Body $body -ContentType "application/json" -UseBasicParsing
+    Assert ($answer.StatusCode -eq 200) "the engine answers the game"
+    Assert (Wait-Until { @(Get-ChildItem -Path $Logs -Filter "retrace-engine.*.log" |
+        Select-String -SimpleMatch "CS2 is connected").Count -gt 0 }) "the engine understands the game"
+
     $stops = Get-CleanStops
     Remove-ItemProperty -Path $RunKey -Name "Retrace"
     Invoke-Setup $Setup
@@ -359,6 +381,8 @@ function Test-Updates {
     Assert (Wait-Until { -not (Test-Path -LiteralPath (Join-Path $App "retrace-engine.exe")) }) "uninstalling removes the app"
     Assert ($engine.WaitForExit(5000)) "uninstalling closes the engine"
     Assert (-not (Test-Autostart)) "uninstalling removes autostart"
+    Assert (-not (Test-Path -LiteralPath $game)) "uninstalling removes the file from CS2"
+    Remove-Item -Path "HKCU:\Software\Valve\Steam"
 }
 
 try {

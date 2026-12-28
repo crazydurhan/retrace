@@ -56,6 +56,8 @@ pub struct RetraceConfig {
     pub hotkeys: HotkeyConfig,
     /// Click-through corner notification pill and audio chime preferences.
     pub notifications: NotificationConfig,
+    /// Clips that are saved without a key press.
+    pub auto_clips: AutoClipsConfig,
 }
 
 impl Default for RetraceConfig {
@@ -71,6 +73,26 @@ impl Default for RetraceConfig {
             replay: ReplayConfig::default(),
             hotkeys: HotkeyConfig::default(),
             notifications: NotificationConfig::default(),
+            auto_clips: AutoClipsConfig::default(),
+        }
+    }
+}
+
+/// Games whose own reports save a clip.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AutoClipsConfig {
+    /// Put a file into the folder of Counter-Strike 2 so that it reports its rounds.
+    pub cs2: bool,
+    /// Kills in one round that are worth a clip (`1..=5`).
+    pub cs2_min_kills: u32,
+}
+
+impl Default for AutoClipsConfig {
+    fn default() -> Self {
+        Self {
+            cs2: false,
+            cs2_min_kills: 3,
         }
     }
 }

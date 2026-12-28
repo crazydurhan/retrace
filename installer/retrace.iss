@@ -105,6 +105,10 @@ Root: HKCU; Subkey: "{#RunRegKey}"; ValueType: string; ValueName: "{#AppName}"; 
 Filename: "{app}\{#EngineExe}"; Description: "{cm:StartEngine}"; Flags: nowait postinstall skipifsilent
 Filename: "{app}\{#UiExe}"; Description: "{cm:LaunchProgram,{#StringChange(AppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent unchecked
 
+[UninstallRun]
+; Takes Retrace's files out of the games.
+Filename: "{app}\{#EngineExe}"; Parameters: "--remove-game-files"; Flags: runhidden waituntilterminated; RunOnceId: "RemoveGameFiles"
+
 [UninstallDelete]
 ; Clean up leftover application directory only; NEVER touch %UserProfile%\Videos\Retrace clips.
 Type: filesandordirs; Name: "{app}\LICENSES"

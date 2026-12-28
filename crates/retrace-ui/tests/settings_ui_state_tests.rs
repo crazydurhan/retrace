@@ -44,6 +44,7 @@ fn sections_have_their_labels() {
             "Encoder",
             "Audio",
             "Clips",
+            "Automatic clips",
             "Shortcuts",
             "Notifications",
             "Updates",

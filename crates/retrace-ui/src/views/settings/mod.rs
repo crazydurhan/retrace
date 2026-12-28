@@ -3,6 +3,7 @@
 
 mod appearance;
 mod audio;
+mod auto_clips;
 mod general;
 mod hotkeys;
 mod notifications;
@@ -28,6 +29,7 @@ use retrace_ui::trouble::Remedy;
 
 use self::appearance::render_appearance_section;
 use self::audio::render_audio_section;
+use self::auto_clips::render_auto_clips_section;
 use self::general::render_general_section;
 use self::hotkeys::render_hotkeys_section;
 use self::notifications::render_notifications_section;
@@ -254,6 +256,7 @@ fn render_section_scroll_body(app: &RetraceApp, cx: &mut Context<RetraceApp>) ->
         SettingsSection::Encoder => render_encoder_section(app, cx).into_any_element(),
         SettingsSection::Audio => render_audio_section(app, cx).into_any_element(),
         SettingsSection::ReplayBuffer => render_replay_section(app, cx).into_any_element(),
+        SettingsSection::AutoClips => render_auto_clips_section(app, cx).into_any_element(),
         SettingsSection::Hotkeys => render_hotkeys_section(app, cx).into_any_element(),
         SettingsSection::Notifications => render_notifications_section(app, cx).into_any_element(),
         SettingsSection::Updates => render_updates_section(app, cx).into_any_element(),

@@ -1673,3 +1673,95 @@ async fn a_damaged_gallery_does_not_stop_the_engine() {
     engine.handle().sync_gallery().unwrap();
     assert!(!leftover.exists());
 }
+
+/// Sends a message as CS2 does, to the address in the file that Retrace gave it.
+#[cfg(feature = "ffmpeg")]
+async fn cs2_says(file: &Path, phase: &str, kills: u32, token: Option<&str>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let text = std::fs::read_to_string(file).unwrap();
+    let after = |start: &str| {
+        let rest = &text[text.find(start).unwrap() + start.len()..];
+        rest[..rest.find(['"', '/']).unwrap()].to_string()
+    };
+    let address = after("http://");
+    let token = token.map_or_else(|| after("\"token\" \""), str::to_string);
+    let body = format!(
+        r#"{{"provider":{{"steamid":"1"}},"map":{{"mode":"competitive","phase":"live"}},
+            "round":{{"phase":"{phase}"}},"auth":{{"token":"{token}"}},
+            "player":{{"steamid":"1","state":{{"health":90,"round_kills":{kills}}}}}}}"#
+    );
+    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+    let head = format!("POST / HTTP/1.1\r\nContent-Length: {}\r\n\r\n", body.len());
+    stream.write_all((head + &body).as_bytes()).await.unwrap();
+    let mut answer = [0; 64];
+    assert!(stream.read(&mut answer).await.unwrap() > 0);
+}
+
+#[cfg(feature = "ffmpeg")]
+async fn wait_until(what: &str, condition: impl Fn() -> bool) {
+    for _ in 0..200 {
+        if condition() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("never happened: {what}");
+}
+
+#[cfg(feature = "ffmpeg")]
+#[tokio::test]
+async fn cs2_kills_save_a_clip_only_while_that_is_wanted() {
+    use retrace_engine::auto_clip::{self, Timing};
+
+    let mut env = TestEngineHarness::start_with_mock_h264_aac_stream().await;
+    let steam = env._temp.path().join("Steam");
+    let cfg = steam.join("steamapps/common/Counter-Strike Global Offensive/game/csgo/cfg");
+    std::fs::create_dir_all(&cfg).unwrap();
+    let file = cfg.join("gamestate_integration_retrace.cfg");
+    let timing = Timing {
+        lead: Duration::from_secs(1),
+        tail: Duration::from_millis(100),
+    };
+    let service = tokio::spawn(auto_clip::run(env.handle.clone(), Some(steam), timing));
+
+    let mut config = env.handle.get_config();
+    config.auto_clips.cs2 = true;
+    config.auto_clips.cs2_min_kills = 2;
+    let update = IpcRequest::UpdateConfig(config.clone());
+    env.client.request(update).await.unwrap();
+    wait_until("the file for the game", || file.exists()).await;
+
+    env.feed_seconds(4).await;
+    cs2_says(&file, "freezetime", 0, None).await;
+    cs2_says(&file, "live", 5, Some("a web page")).await;
+    cs2_says(&file, "live", 2, None).await;
+    cs2_says(&file, "over", 2, None).await;
+    let notifier = env.notifier.clone();
+    wait_until("the clip", || !notifier.saved_notifications().is_empty()).await;
+    let saved = notifier.saved_notifications();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].app_name, "cs2", "not whatever is in front");
+    assert!((900..3_000).contains(&saved[0].duration_ms), "{saved:?}");
+
+    // Nobody pressed a key, so there is nothing to complain about.
+    env.client.request(IpcRequest::StopBuffer).await.unwrap();
+    cs2_says(&file, "freezetime", 0, None).await;
+    cs2_says(&file, "live", 3, None).await;
+    cs2_says(&file, "over", 3, None).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(env.notifier.saved_notifications().len(), 1);
+    assert_eq!(env.notifier.error_notifications(), []);
+
+    config.auto_clips.cs2 = false;
+    let update = IpcRequest::UpdateConfig(config);
+    env.client.request(update).await.unwrap();
+    wait_until("the file is gone", || !file.exists()).await;
+
+    env.handle.request_shutdown();
+    tokio::time::timeout(Duration::from_secs(5), service)
+        .await
+        .expect("ends with the engine")
+        .unwrap();
+    env.shutdown().await;
+}

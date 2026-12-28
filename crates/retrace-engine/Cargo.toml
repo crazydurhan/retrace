@@ -19,8 +19,9 @@ retrace-gallery = { path = "../retrace-gallery", default-features = false }
 retrace-ipc = { path = "../retrace-ipc" }
 retrace-media = { workspace = true }
 rustybuzz = "0.20"
+serde_json = { workspace = true }
 tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
-tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "signal", "sync", "time"] }
 tracing = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
