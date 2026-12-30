@@ -15,7 +15,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.6.1"
+version = "0.7.0"
 edition = "2024"
 # GPUI uses standard library features stabilized in this version. scripts/dev.ps1 reads it too.
 rust-version = "1.100"

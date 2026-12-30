@@ -84,14 +84,18 @@ jobs:
 
           ### What's new
 
-          - Select several clips and press "Join" to make one clip of them, even if they differ in size or format
-          - Play clips from quarter to double speed. Voices keep their pitch
-          - "Fit for Discord" uses the new limit of 20 MB, so clips look better
+          - Record whole matches to the disk, watch them on the Clips page, and cut clips from them. Turn it on in the settings under Clips
+          - Press \`Ctrl+Alt+K\` in any game to mark a moment of the match, and jump to it later
+          - Counter-Strike 2 and Dota 2: matches without the menus, a mark for each kill, and clips of multi-kills without a key press. Turn on the clips in the settings under Automatic clips
+          - See how many different frames per second are really recorded
+          - The player has symbols instead of words, and a simpler row of controls
+
+          Match recording and the support for these two games are new. If something does not work, please [open an issue](https://github.com/crazydurhan/retrace/issues).
 
           If you have 0.3.0 or newer, Retrace offers this version itself. If you have 0.2.0 or older, download and run it by hand once. Your settings and clips are kept.
 
           ### Highlights
-          - Continuous replay buffer in RAM, with no recording to disk until you save a clip
+          - Continuous replay buffer in RAM, with no recording to disk until you save a clip or turn on match recording
           - Press-to-set hotkeys with conflict detection (default: \`Ctrl+Alt+R\`)
           - Customizable theme, accent color, density, and dashboard layout
           - Hardware-accelerated encoding on all major graphics cards (H.264, HEVC, and AV1, depending on hardware)

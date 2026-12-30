@@ -22,13 +22,23 @@ The yellow strip is the recording held in memory, with the present at the right 
 - Captures the monitor you choose, in a game, a browser, or on the desktop.
 - Can record only while a game runs.
 - Has separate shortcuts for the last 30 seconds, minute, and 5 minutes.
-- Keeps video and audio in memory. Nothing is written to disk until you save a clip.
+- Keeps video and audio in memory. Nothing is written to disk until you save a clip, unless you turn on match recording.
 - Encodes on the graphics card in H.264, HEVC, or AV1, depending on what the card supports.
 - Works on laptops that combine integrated and dedicated graphics.
 - Converts HDR to SDR, so clips from an HDR monitor keep natural colors.
 - Records system audio and microphone to one track, or up to six tracks with per-app routing.
 
+**Matches**
+
+- Can record whole matches to the disk while a game runs. It is off by default, and saving clips works as before.
+- Press `Ctrl+Alt+K` in any game to mark a moment, and jump from mark to mark when you watch the match.
+- Splits Counter-Strike 2 and Dota 2 into matches without the menus and marks your kills.
+- Cut clips from a match without a loss of quality.
+- Set how much space matches may take. The oldest are deleted first.
+
 **Clips**
+
+- Can save your multi-kills in Counter-Strike 2 and Dota 2 without a key press. The games report them themselves, and their memory is not read.
 
 - Browse clips by day as a list or a grid, sort them, and find them by app or name.
 - Play and trim clips in the app, from quarter to double speed. Trimming keeps the original quality, or re-encodes the video to start at the exact frame. It shows its progress, and closing the window does not lose it.
@@ -63,6 +73,10 @@ The yellow strip is the recording held in memory, with the present at the right 
 
 <p align="center">
   <img src="docs/assets/clips.png" alt="Clips page with a trimmed range on the timeline" width="100%" />
+</p>
+
+<p align="center">
+  <img src="docs/assets/matches.png" alt="A recorded match with marks for kills and moments on the timeline" width="100%" />
 </p>
 
 <p align="center">
