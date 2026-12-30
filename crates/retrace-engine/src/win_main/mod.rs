@@ -156,7 +156,7 @@ pub async fn run() -> Result<(), RetraceError> {
         install_update_if_wanted(&config, update::WHEN_STARTED);
     }
     let save_hotkey = config.hotkeys.save_replay.clone();
-    let hotkey_cfg = config.hotkeys.clone();
+    let hotkey_cfg = config.active_hotkeys();
 
     let shared_config = Arc::new(RwLock::new(config.clone()));
     let notifier: Arc<dyn Notifier> = Arc::new(WindowsNotifier::new(Arc::clone(&shared_config)));
@@ -284,6 +284,9 @@ pub async fn run() -> Result<(), RetraceError> {
                                                             if let Err(err) = hk_handle.toggle_mic_mute() {
                                                                 tracing::warn!(error = %err, "hotkey ToggleMicMute failed");
                                                             }
+                                                        }
+                                                        HotkeyEvent::Triggered(HotkeyAction::MarkMoment) => {
+                                                            hk_handle.mark_moment();
                                                         }
                                                         HotkeyEvent::Conflict { hotkey, reason, .. } => {
                                                             hk_handle.report_hotkey_conflict(hotkey, reason);

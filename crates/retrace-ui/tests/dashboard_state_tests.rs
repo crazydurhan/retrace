@@ -53,6 +53,7 @@ fn sample_clip(id: i64, app_name: &str, duration_ms: u64, size_bytes: u64) -> Cl
         auto_kills: None,
         full_match: false,
         kill_marks: Vec::new(),
+        user_marks: Vec::new(),
     }
 }
 

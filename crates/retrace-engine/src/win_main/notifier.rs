@@ -101,6 +101,20 @@ impl Notifier for WindowsNotifier {
         self.alert(PillAccent::Success, 3_000, title, message);
     }
 
+    fn notify_marked(&self) {
+        TracingNotifier.notify_marked();
+        let shown = {
+            let config = self.config.read().unwrap_or_else(|e| e.into_inner());
+            config.notifications.clone()
+        };
+        if shown.overlay_enabled
+            && let Some(toast) = &self.toast
+        {
+            let title = tr("Moment marked", "An işaretlendi");
+            toast.show_done(title, shown.corner, shown.duration_ms);
+        }
+    }
+
     fn notify_hotkey_conflict(&self, hotkey: &str, reason: &str) {
         TracingNotifier.notify_hotkey_conflict(hotkey, reason);
         self.alert(

@@ -194,6 +194,11 @@ pub trait Notifier: Send + Sync {
         tracing::info!(title, message, "retrace notification");
     }
 
+    /// Confirms that the user marked a moment of the match that is being recorded.
+    fn notify_marked(&self) {
+        tracing::info!("moment marked");
+    }
+
     /// Notifies the user that a global hotkey is already owned by another application.
     fn notify_hotkey_conflict(&self, hotkey: &str, reason: &str) {
         self.notify_error(

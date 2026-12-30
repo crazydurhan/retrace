@@ -779,6 +779,21 @@ impl EngineHandle {
         self.state.matches.mark_kills(app, count);
     }
 
+    /// Marks the present moment in the recording of the match for the user, and tells them.
+    pub fn mark_moment(&self) {
+        if self.state.matches.mark_moment() {
+            self.state.notifier.notify_marked();
+        } else {
+            self.state.notifier.notify_info(
+                tr("Nothing to mark", "İşaretlenemedi"),
+                tr(
+                    "No match is being recorded now.",
+                    "Şu an maç kaydı yapılmıyor.",
+                ),
+            );
+        }
+    }
+
     /// Clears all buffered packets from the replay ring buffer.
     pub fn clear_buffer(&self) {
         let mut rb = self

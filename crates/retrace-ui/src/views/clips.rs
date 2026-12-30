@@ -19,7 +19,7 @@ use gpui_kit::{
 };
 use retrace_core::{decimal, tr};
 use retrace_ui::layout;
-use retrace_ui::player::{PlayerStatus, SPEEDS, TimelineView, format_timestamp_ms};
+use retrace_ui::player::{Mark, PlayerStatus, SPEEDS, TimelineView, format_timestamp_ms};
 use retrace_ui::state::{
     clip_title, format_clip_subtitle, format_duration_ms, format_resolution, track_label,
 };
@@ -540,14 +540,18 @@ fn playhead(at: f32) -> Div {
         .bg(theme::text_primary())
 }
 
-/// The user's kill at a place on a timeline.
-fn kill_mark(at: f32) -> Div {
-    div()
-        .absolute()
-        .top_0()
-        .left(relative(at.min(0.998)))
-        .w(px(2.0))
-        .bg(theme::signal())
+/// A marked moment at a place on a timeline. Kills are short, and the user's own marks go all the
+/// way down.
+fn mark_line(mark: Mark, at: f32, kill_height: f32) -> Div {
+    let line = div().absolute().top_0();
+    if mark.own {
+        line.bottom_0()
+    } else {
+        line.h(px(kill_height))
+    }
+    .left(relative(at.min(0.998)))
+    .w(px(2.0))
+    .bg(theme::signal())
 }
 
 fn shown_position(app: &RetraceApp) -> u64 {
@@ -596,9 +600,9 @@ fn render_visible_part(
             }),
         )
         .children(kept)
-        .children(app.kill_marks().iter().filter_map(|&kill| {
-            let at = view.ratio(kill);
-            (0.0..=1.0).contains(&at).then(|| kill_mark(at).h(px(14.0)))
+        .children(app.marks().into_iter().filter_map(|mark| {
+            let at = view.ratio(mark.at_ms);
+            (0.0..=1.0).contains(&at).then(|| mark_line(mark, at, 14.0))
         }))
         .children((0.0..=1.0).contains(&position).then(|| playhead(position)))
 }
@@ -628,9 +632,9 @@ fn render_overview(
             .bg(theme::key()),
     )
     .children(
-        app.kill_marks()
-            .iter()
-            .map(|&kill| kill_mark(whole(kill)).h(px(8.0))),
+        app.marks()
+            .into_iter()
+            .map(|mark| mark_line(mark, whole(mark.at_ms), 8.0)),
     )
     .children(app.trim_state.as_ref().map(|trim| {
         stretch(whole(trim.start_ms), whole(trim.end_ms))
@@ -689,6 +693,7 @@ pub fn show_speed(
 
 /// Play, position, volume, and speed.
 fn render_playback(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoElement {
+    let marks = app.marks();
     let snap = &app.player_snapshot;
     let duration_ms = app.clip_duration_ms();
     let position_ms = app
@@ -750,20 +755,24 @@ fn render_playback(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoE
                         .menu_width(px(110.0)),
                 ),
         )
-        .children((!app.kill_marks().is_empty()).then(|| {
+        .children((!marks.is_empty()).then(|| {
             let jump = |id, label, tooltip, forward| {
                 text_key(id, label)
                     .tooltip(tooltip)
-                    .off_when(app.kill_to_jump_to(forward).is_none())
-                    .on_click(cx.listener(move |this, _, _, cx| this.jump_to_kill(forward, cx)))
+                    .off_when(app.mark_to_jump_to(forward).is_none())
+                    .on_click(cx.listener(move |this, _, _, cx| this.jump_to_mark(forward, cx)))
             };
             // Read together with the one next to it.
             let before = tr("Previous", "Önceki");
-            let next = tr("Next kill", "Sonraki leş");
+            let next = if marks.iter().any(|mark| mark.own) {
+                tr("Next mark", "Sonraki an")
+            } else {
+                tr("Next kill", "Sonraki leş")
+            };
             div()
                 .flex()
-                .child(jump("previous-kill-btn", before, "B", false))
-                .child(jump("next-kill-btn", next, "N", true))
+                .child(jump("previous-mark-btn", before, "B", false))
+                .child(jump("next-mark-btn", next, "N", true))
         }))
 }
 

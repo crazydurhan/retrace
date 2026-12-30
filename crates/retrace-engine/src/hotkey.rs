@@ -21,6 +21,8 @@ pub enum HotkeyAction {
     ToggleBuffer,
     /// Toggle microphone mute state.
     ToggleMicMute,
+    /// Mark the present moment in the recording of a match.
+    MarkMoment,
 }
 
 impl fmt::Display for HotkeyAction {
@@ -30,6 +32,7 @@ impl fmt::Display for HotkeyAction {
             Self::SaveLast(secs) => write!(f, "save_last_{secs}"),
             Self::ToggleBuffer => write!(f, "toggle_buffer"),
             Self::ToggleMicMute => write!(f, "toggle_mic_mute"),
+            Self::MarkMoment => write!(f, "mark_moment"),
         }
     }
 }
@@ -373,6 +376,7 @@ mod win_impl {
     const HOTKEY_ID_SAVE_REPLAY: i32 = 1;
     const HOTKEY_ID_TOGGLE_BUFFER: i32 = 2;
     const HOTKEY_ID_TOGGLE_MIC_MUTE: i32 = 3;
+    const HOTKEY_ID_MARK_MOMENT: i32 = 4;
     /// IDs of the `save_last` hotkeys start here.
     const HOTKEY_ID_SAVE_LAST: i32 = 100;
 
@@ -431,6 +435,11 @@ mod win_impl {
                     HOTKEY_ID_TOGGLE_MIC_MUTE,
                     HotkeyAction::ToggleMicMute,
                     cfg.toggle_mic_mute.as_deref(),
+                ),
+                (
+                    HOTKEY_ID_MARK_MOMENT,
+                    HotkeyAction::MarkMoment,
+                    Some(cfg.mark_moment.as_str()),
                 ),
             ];
             entries.extend(

@@ -81,6 +81,21 @@ impl Default for RetraceConfig {
     }
 }
 
+/// The hotkey for marking a moment, unless the user chooses another.
+pub(crate) const DEFAULT_MARK_HOTKEY: &str = "Ctrl+Alt+K";
+
+impl RetraceConfig {
+    /// The hotkeys that work with these settings. The one for marking a moment is only needed while
+    /// matches are recorded, and its default gives way to a hotkey that the user chose.
+    pub fn active_hotkeys(&self) -> HotkeyConfig {
+        let mut hotkeys = self.hotkeys.clone();
+        if !self.match_recording.enabled || crate::validate::is_mark_hotkey_taken(&hotkeys) {
+            hotkeys.mark_moment.clear();
+        }
+        hotkeys
+    }
+}
+
 /// Games whose own reports save a clip.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -878,6 +893,9 @@ pub struct HotkeyConfig {
     pub toggle_buffer: Option<String>,
     /// Optional hotkey to mute/unmute configured microphone sources.
     pub toggle_mic_mute: Option<String>,
+    /// Hotkey that marks the present moment in the recording of a match, or empty for none. See
+    /// [`RetraceConfig::active_hotkeys`].
+    pub mark_moment: String,
     /// Enable `WM_INPUT` raw-input fallback alongside `RegisterHotKey` on Windows.
     pub use_raw_input_fallback: bool,
     /// Extra hotkeys that save a fixed length, shortest first.
@@ -909,6 +927,7 @@ impl Default for HotkeyConfig {
             save_replay: "Ctrl+Alt+R".to_string(),
             toggle_buffer: None,
             toggle_mic_mute: None,
+            mark_moment: DEFAULT_MARK_HOTKEY.to_string(),
             use_raw_input_fallback: true,
             save_last: Vec::new(),
         }

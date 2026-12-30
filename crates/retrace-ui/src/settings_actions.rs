@@ -485,6 +485,9 @@ impl RetraceApp {
                     }
                     HotkeyCaptureSlot::ToggleBuffer => hotkeys.toggle_buffer = keys,
                     HotkeyCaptureSlot::ToggleMicMute => hotkeys.toggle_mic_mute = keys,
+                    HotkeyCaptureSlot::MarkMoment => {
+                        hotkeys.mark_moment = keys.unwrap_or_default();
+                    }
                 }
             },
             cx,

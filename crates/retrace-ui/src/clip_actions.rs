@@ -12,8 +12,8 @@ use retrace_gallery::ClipRecord;
 use retrace_ui::drag::drag_files;
 use retrace_ui::library::{ClipSort, Direction, Library};
 use retrace_ui::player::{
-    ClipGroup, KILL_LEAD_MS, SPEEDS, TimelineView, TrimRangeState, copy_files_to_clipboard,
-    delete_clips_from_store, load_gallery_snapshot, next_kill_stop, reveal_in_file_manager,
+    ClipGroup, Mark, SPEEDS, TimelineView, TrimRangeState, copy_files_to_clipboard,
+    delete_clips_from_store, load_gallery_snapshot, next_mark, reveal_in_file_manager,
     set_clips_kept,
 };
 use retrace_ui::state::{AppTab, load_recent_clips_from_store};
@@ -242,7 +242,7 @@ impl RetraceApp {
         self.timeline_drag = None;
         self.scrub_preview_ms = None;
         self.last_seek = None;
-        self.last_kill = None;
+        self.last_mark = None;
         let same_path = self
             .selected_clip
             .as_ref()
@@ -811,23 +811,25 @@ impl RetraceApp {
         recent.unwrap_or(self.player_snapshot.position_ms)
     }
 
-    /// Places of the kills in the match that plays.
-    pub(crate) fn kill_marks(&self) -> &[u64] {
+    /// Kills and the user's own marks in the match that plays.
+    pub(crate) fn marks(&self) -> Vec<Mark> {
         let clip = self.selected_clip.as_ref();
-        clip.map_or(&[], |clip| &clip.kill_marks)
+        clip.map_or_else(Vec::new, |clip| {
+            Mark::in_order(&clip.kill_marks, &clip.user_marks)
+        })
     }
 
-    /// The kill that [`Self::jump_to_kill`] would go to.
-    pub(crate) fn kill_to_jump_to(&self, forward: bool) -> Option<u64> {
+    /// The mark that [`Self::jump_to_mark`] would go to.
+    pub(crate) fn mark_to_jump_to(&self, forward: bool) -> Option<Mark> {
         let from = self.settled_position();
-        next_kill_stop(self.kill_marks(), from, self.last_kill, forward)
+        next_mark(&self.marks(), from, self.last_mark, forward)
     }
 
-    /// Goes to shortly before the next or the previous kill.
-    pub(crate) fn jump_to_kill(&mut self, forward: bool, cx: &mut Context<Self>) {
-        if let Some(kill) = self.kill_to_jump_to(forward) {
-            self.last_kill = Some(kill);
-            self.seek_to(kill.saturating_sub(KILL_LEAD_MS), cx);
+    /// Goes to shortly before the next or the previous mark.
+    pub(crate) fn jump_to_mark(&mut self, forward: bool, cx: &mut Context<Self>) {
+        if let Some(mark) = self.mark_to_jump_to(forward) {
+            self.last_mark = Some(mark);
+            self.seek_to(mark.run_up_ms(), cx);
         }
     }
 
@@ -981,8 +983,8 @@ impl RetraceApp {
             "." if playing => self.change_speed(true, window, cx),
             "i" if playing => self.set_trim_bound_to_playhead(true, cx),
             "o" if playing => self.set_trim_bound_to_playhead(false, cx),
-            "b" if playing => self.jump_to_kill(false, cx),
-            "n" if playing => self.jump_to_kill(true, cx),
+            "b" if playing => self.jump_to_mark(false, cx),
+            "n" if playing => self.jump_to_mark(true, cx),
             // What follows would happen out of sight.
             _ if self.player_fullscreen => return false,
             "home" | "end" => {

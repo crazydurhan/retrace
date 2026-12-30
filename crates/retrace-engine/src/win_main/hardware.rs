@@ -219,7 +219,8 @@ impl EngineHardwareProvider for WindowsHardwareRuntime {
             old
         };
 
-        if prev.hotkeys != config.hotkeys
+        let hotkeys = config.active_hotkeys();
+        if prev.active_hotkeys() != hotkeys
             && let Some(svc) = self
                 .hotkey_service
                 .lock()
@@ -229,7 +230,7 @@ impl EngineHardwareProvider for WindowsHardwareRuntime {
             if let Some(handle) = self.current_engine_handle() {
                 handle.clear_hotkey_conflict();
             }
-            svc.update_config(&config.hotkeys);
+            svc.update_config(&hotkeys);
         }
 
         let picture_changed = prev.video != config.video || prev.encoder != config.encoder;
@@ -290,12 +291,12 @@ impl EngineHardwareProvider for WindowsHardwareRuntime {
             .shared_config
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .hotkeys
-            .clone();
+            .active_hotkeys();
         let own_bindings = [
             Some(current_cfg.save_replay.as_str()),
             current_cfg.toggle_buffer.as_deref(),
             current_cfg.toggle_mic_mute.as_deref(),
+            Some(current_cfg.mark_moment.as_str()),
         ];
         let save_last = current_cfg.save_last.iter().map(|e| e.hotkey.as_str());
         for bound in own_bindings.into_iter().flatten().chain(save_last) {

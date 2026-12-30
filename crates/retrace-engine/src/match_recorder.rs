@@ -4,7 +4,7 @@
 //! of its own: when the disk cannot keep up, the match ends, not the game or the replay.
 
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, mpsc};
 use std::thread::JoinHandle;
@@ -108,6 +108,8 @@ enum Message {
     Streams(CodecExtradata, Vec<AudioTrackMetadata>),
     /// This many kills of the user, just now.
     Kills(u32),
+    /// The user marks this moment.
+    Mark,
     /// What was recorded so far may only be the start of the game.
     NoMatchYet,
 }
@@ -117,7 +119,7 @@ impl Message {
         match self {
             Self::Video(pkt) => pkt.byte_len(),
             Self::Audio(pkt) => pkt.byte_len(),
-            Self::Streams(..) | Self::Kills(_) | Self::NoMatchYet => 0,
+            Self::Streams(..) | Self::Kills(_) | Self::Mark | Self::NoMatchYet => 0,
         }
     }
 }
@@ -209,6 +211,13 @@ impl MatchRecorder {
     pub(crate) fn being_written(&self) -> HashSet<PathBuf> {
         let files = self.being_written.lock();
         files.unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Marks the present moment for the user. Returns whether something is being recorded.
+    pub(crate) fn mark_moment(&self) -> bool {
+        let inner = self.lock();
+        let session = inner.session.as_ref();
+        session.is_some_and(|session| session.sender.send(Message::Mark).is_ok())
     }
 
     /// Takes a video packet as it was encoded. `replay` knows the streams.
@@ -351,6 +360,8 @@ struct Worker {
     split: bool,
     /// Places of the kills in the current file.
     kills: Vec<u64>,
+    /// Places that the user marked in it.
+    marks: Vec<u64>,
     /// Files that are complete.
     saved: Vec<SavedPart>,
 }
@@ -371,6 +382,7 @@ impl Worker {
             next_check: ClockUs::ZERO,
             split: false,
             kills: Vec::new(),
+            marks: Vec::new(),
             saved: Vec::new(),
         }
     }
@@ -438,29 +450,36 @@ impl Worker {
                 Ok(())
             }
             Message::Kills(count) => {
-                self.mark_kills(count);
+                let at = self.position_ms();
+                self.kills.extend((0..count).filter_map(|_| at));
+                self.remember_marks();
+                Ok(())
+            }
+            Message::Mark => {
+                // Before the first picture, it belongs to the start of the file.
+                self.marks.push(self.position_ms().unwrap_or(0));
+                self.remember_marks();
                 Ok(())
             }
             Message::NoMatchYet => self.drop_game_start(),
         }
     }
 
-    fn mark_kills(&mut self, count: u32) {
-        if !self.has_begun() {
-            return;
-        }
-        let at = self.end.saturating_sub(self.start).0 / 1_000;
-        let at = u64::try_from(at).unwrap_or(0);
-        self.kills.extend((0..count).map(|_| at));
-        if let Some(file) = &self.file {
-            self.remember_kills(file.path());
-        }
+    /// The present moment in the current file, if it has begun.
+    fn position_ms(&self) -> Option<u64> {
+        let position = self.end.saturating_sub(self.start).0 / 1_000;
+        self.has_begun()
+            .then(|| u64::try_from(position).unwrap_or(0))
     }
 
-    /// Writes them down now, so that they survive a crash.
-    fn remember_kills(&self, path: &Path) {
-        if let Err(err) = self.gallery().set_match_kills(path, &self.kills) {
-            tracing::warn!(error = %err, "kills of the match not marked");
+    /// Writes the marks down now, so that they survive a crash.
+    fn remember_marks(&self) {
+        let Some(file) = &self.file else {
+            return;
+        };
+        let (kills, marks) = (&self.kills, &self.marks);
+        if let Err(err) = self.gallery().set_match_marks(file.path(), kills, marks) {
+            tracing::warn!(error = %err, "moment of the match not marked");
         }
     }
 
@@ -559,9 +578,6 @@ impl Worker {
 
         self.files().insert(path.clone());
         self.gallery().match_begun(&path, &self.game)?;
-        if !self.kills.is_empty() {
-            self.remember_kills(&path);
-        }
         let sounding: HashSet<u8> = self.held_audio.iter().map(|pkt| pkt.track_index).collect();
         let tracks: Vec<_> = self
             .tracks
@@ -574,6 +590,7 @@ impl Worker {
         self.held_audio.clear();
         self.next_check = self.end.saturating_add(CHECK_EVERY);
         self.file = Some(file);
+        self.remember_marks();
         Ok(written?)
     }
 
@@ -583,6 +600,7 @@ impl Worker {
         self.held_audio.clear();
         self.split = false;
         self.kills.clear();
+        self.marks.clear();
         let Some(file) = self.file.take() else {
             return Ok(());
         };

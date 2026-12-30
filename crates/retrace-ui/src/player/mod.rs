@@ -33,7 +33,7 @@ pub use self::selection::{
     ClipGroup, ClipsFilterState, DEFAULT_DOWNMIX_BITRATE_KBPS, MIN_TRIM_WINDOW_MS, TrimRangeState,
     format_timestamp_ms,
 };
-pub use self::timeline::{KILL_LEAD_MS, TimelineView, next_kill_stop};
+pub use self::timeline::{Mark, TimelineView, next_mark};
 
 /// Largest frame that is drawn. Larger ones take too long to upload 60 times a second.
 pub const MAX_FRAME_SIZE: (u32, u32) = (2560, 1440);

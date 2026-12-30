@@ -12,7 +12,7 @@ use crate::ClipRecord;
 /// Canonical column projection shared across all `SELECT` queries returning [`ClipRecord`].
 pub(crate) const CLIP_SELECT_COLUMNS: &str = "id, file_path, file_name, app_name, \
     created_at_unix, duration_ms, size_bytes, width, height, fps, codec, \
-    audio_track_names, thumbnail_path, recorded, kept, named, auto_kills, full_match, kill_marks";
+    audio_track_names, thumbnail_path, recorded, kept, named, auto_kills, full_match, kill_marks, user_marks";
 
 /// Busy timeout applied to SQLite connections so concurrent `retrace-engine` writes and
 /// `retrace-ui` reads wait briefly instead of failing immediately with `SQLITE_BUSY`.
@@ -71,6 +71,7 @@ impl UpsertClipParams {
             auto_kills: None,
             full_match: false,
             kill_marks: Vec::new(),
+            user_marks: Vec::new(),
         }
     }
 }
@@ -182,13 +183,15 @@ pub(crate) fn init_schema(conn: &Connection) -> Result<(), RetraceError> {
             named INTEGER NOT NULL DEFAULT 0,
             auto_kills INTEGER NOT NULL DEFAULT 0,
             full_match INTEGER NOT NULL DEFAULT 0,
-            kill_marks TEXT NOT NULL DEFAULT '[]'
+            kill_marks TEXT NOT NULL DEFAULT '[]',
+            user_marks TEXT NOT NULL DEFAULT '[]'
         );
 
         CREATE TABLE IF NOT EXISTS unfinished_matches (
             file_path TEXT PRIMARY KEY,
             app_name TEXT NOT NULL,
-            kill_marks TEXT NOT NULL DEFAULT '[]'
+            kill_marks TEXT NOT NULL DEFAULT '[]',
+            user_marks TEXT NOT NULL DEFAULT '[]'
         );
 
         CREATE INDEX IF NOT EXISTS idx_clips_created_at
@@ -209,7 +212,9 @@ pub(crate) fn init_schema(conn: &Connection) -> Result<(), RetraceError> {
         ("clips", "auto_kills", number),
         ("clips", "full_match", number),
         ("clips", "kill_marks", list),
+        ("clips", "user_marks", list),
         ("unfinished_matches", "kill_marks", list),
+        ("unfinished_matches", "user_marks", list),
     ] {
         if has_column(conn, table, column)? {
             continue;
@@ -249,13 +254,15 @@ pub(crate) fn mark_recorded(
     Ok(())
 }
 
-/// Marks a clip as the recording of a whole game that the recorder wrote, and takes over the kills
+/// Marks a clip as the recording of a whole game that the recorder wrote, and takes over the marks
 /// that were noted meanwhile.
 pub(crate) fn mark_match(conn: &Connection, id: i64) -> Result<(), RetraceError> {
     conn.execute(
         "UPDATE clips SET recorded = 1, full_match = 1, kill_marks = COALESCE(
             (SELECT kill_marks FROM unfinished_matches AS m WHERE m.file_path = clips.file_path),
-            kill_marks)
+            kill_marks), user_marks = COALESCE(
+            (SELECT user_marks FROM unfinished_matches AS m WHERE m.file_path = clips.file_path),
+            user_marks)
          WHERE id = ?1",
         params![id],
     )
@@ -288,19 +295,23 @@ pub(crate) fn add_unfinished_match(
     Ok(())
 }
 
-/// Notes where the kills are in a match that is being written, in milliseconds.
-pub(crate) fn set_match_kills(
+/// Notes where the kills and the user's own marks are in a match that is being written, in
+/// milliseconds.
+pub(crate) fn set_match_marks(
     conn: &Connection,
     file_path: &str,
     kills: &[u64],
+    marks: &[u64],
 ) -> Result<(), RetraceError> {
-    let kills = serde_json::to_string(kills)
-        .map_err(|err| RetraceError::Gallery(format!("failed to serialize kills: {err}")))?;
+    let list = |places: &[u64]| {
+        serde_json::to_string(places)
+            .map_err(|err| RetraceError::Gallery(format!("failed to serialize marks: {err}")))
+    };
     conn.execute(
-        "UPDATE unfinished_matches SET kill_marks = ?1 WHERE file_path = ?2",
-        params![kills, file_path],
+        "UPDATE unfinished_matches SET kill_marks = ?1, user_marks = ?2 WHERE file_path = ?3",
+        params![list(kills)?, list(marks)?, file_path],
     )
-    .map_err(|err| sqlite_err("failed to note the kills of a match", err))?;
+    .map_err(|err| sqlite_err("failed to note the marks of a match", err))?;
     Ok(())
 }
 
@@ -734,6 +745,7 @@ pub(crate) fn row_to_clip_record(row: &Row<'_>) -> rusqlite::Result<ClipRecord> 
         full_match: row.get(17)?,
         // Not worth losing the whole list for.
         kill_marks: serde_json::from_str(&row.get::<_, String>(18)?).unwrap_or_default(),
+        user_marks: serde_json::from_str(&row.get::<_, String>(19)?).unwrap_or_default(),
     })
 }
 

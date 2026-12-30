@@ -620,7 +620,11 @@ impl SettingsEditorState {
                 let mut fields = vec!["duration_secs", "container", "output_dir", "max_clips_gb"];
                 fields.push("match_recording.enabled");
                 if self.draft.match_recording.enabled {
-                    fields.extend(["match_recording.kill_marks", "match_recording.max_gb"]);
+                    fields.extend([
+                        "match_recording.kill_marks",
+                        "match_recording.max_gb",
+                        "hotkeys.mark_moment",
+                    ]);
                 }
                 if adv {
                     fields.extend(["max_memory_mb", "filename_template"]);
@@ -632,6 +636,9 @@ impl SettingsEditorState {
             }
             SettingsSection::Hotkeys => {
                 let mut fields = vec!["save_replay", "save_last"];
+                if self.draft.match_recording.enabled {
+                    fields.push("mark_moment");
+                }
                 if adv {
                     fields.extend(["toggle_buffer", "toggle_mic_mute", "use_raw_input_fallback"]);
                 }
@@ -993,6 +1000,8 @@ pub enum HotkeyCaptureSlot {
     ToggleBuffer,
     /// Optional microphone mute toggle (`hotkeys.toggle_mic_mute`).
     ToggleMicMute,
+    /// Marks a moment of a match (`hotkeys.mark_moment`).
+    MarkMoment,
 }
 
 impl HotkeyCaptureSlot {
@@ -1025,6 +1034,7 @@ impl HotkeyCaptureSlot {
             Self::SaveLast300 => "hotkeys.save_last.300",
             Self::ToggleBuffer => "hotkeys.toggle_buffer",
             Self::ToggleMicMute => "hotkeys.toggle_mic_mute",
+            Self::MarkMoment => "hotkeys.mark_moment",
         }
     }
 }

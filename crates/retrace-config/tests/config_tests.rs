@@ -906,3 +906,35 @@ fn whole_matches_are_recorded_only_when_wanted_and_may_take_50_gb() {
     let errors = validate_config(&cfg).unwrap_err();
     assert_eq!(errors[0].field, "match_recording.max_gb");
 }
+
+#[test]
+fn the_key_for_marking_is_taken_only_while_matches_are_recorded() {
+    let mut cfg: RetraceConfig = toml::from_str("version = 1").unwrap();
+    assert_eq!(cfg.active_hotkeys().mark_moment, "");
+    cfg.match_recording.enabled = true;
+    assert_eq!(cfg.active_hotkeys().mark_moment, "Ctrl+Alt+K");
+    assert_eq!(cfg.active_hotkeys().save_replay, cfg.hotkeys.save_replay);
+
+    // Without a key. It has to survive being written to the file.
+    cfg.hotkeys.mark_moment = String::new();
+    assert!(validate_config(&cfg).is_ok());
+    let read: RetraceConfig = toml::from_str(&toml::to_string(&cfg).unwrap()).unwrap();
+    assert_eq!(read.active_hotkeys().mark_moment, "");
+}
+
+#[test]
+fn a_key_of_the_user_wins_over_the_default_one_for_marking() {
+    let mut cfg = RetraceConfig::default();
+    cfg.match_recording.enabled = true;
+    cfg.hotkeys.toggle_mic_mute = Some("Alt+Ctrl+K".to_string());
+    assert!(validate_config(&cfg).is_ok(), "nobody chose the other one");
+    assert_eq!(cfg.active_hotkeys().mark_moment, "");
+
+    cfg.hotkeys.toggle_mic_mute = None;
+    cfg.hotkeys.mark_moment = "Alt+Ctrl+R".to_string();
+    let errors = validate_config(&cfg).unwrap_err();
+    assert_eq!(errors[0].field, "hotkeys.mark_moment");
+    cfg.hotkeys.mark_moment = "Ctrl".to_string();
+    let errors = validate_config(&cfg).unwrap_err();
+    assert_eq!(errors[0].field, "hotkeys.mark_moment");
+}

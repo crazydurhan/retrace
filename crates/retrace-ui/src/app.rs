@@ -25,7 +25,7 @@ use retrace_ui::ipc_client::{IpcBridge, IpcIncoming};
 use retrace_ui::layout;
 use retrace_ui::library::LibraryView;
 use retrace_ui::player::{
-    ClipPlayerController, ClipsFilterState, PlayerSnapshot, PlayerStatus, TimelineView,
+    ClipPlayerController, ClipsFilterState, Mark, PlayerSnapshot, PlayerStatus, TimelineView,
     TrimRangeState,
 };
 use retrace_ui::settings::{
@@ -191,8 +191,8 @@ pub struct RetraceApp {
     pub(crate) drag_out: Option<DragOut>,
     /// When the last arrow key moved the playback position, and where to.
     pub(crate) last_seek: Option<(Instant, u64)>,
-    /// The kill that was jumped to last.
-    pub(crate) last_kill: Option<u64>,
+    /// The mark that was jumped to last.
+    pub(crate) last_mark: Option<Mark>,
     pub(crate) clips_search_input: Entity<InputState>,
     pub(crate) renaming: Renaming,
     pub(crate) volume_slider: Entity<SliderState>,
@@ -417,7 +417,7 @@ impl RetraceApp {
             last_undoable: Cell::new((Undo::Settings, 0)),
             drag_out: None,
             last_seek: None,
-            last_kill: None,
+            last_mark: None,
             clips_search_input,
             renaming: Renaming::new(window, cx),
             volume_slider,

@@ -4,7 +4,9 @@ use std::ops::RangeInclusive;
 use retrace_core::{AudioCodec, CaptureTarget};
 use serde::{Deserialize, Serialize};
 
-use crate::schema::{AudioSourceConfig, CURRENT_CONFIG_VERSION, RetraceConfig};
+use crate::schema::{
+    AudioSourceConfig, CURRENT_CONFIG_VERSION, DEFAULT_MARK_HOTKEY, HotkeyConfig, RetraceConfig,
+};
 
 /// Permitted replay ring buffer duration in seconds.
 pub const DURATION_SECS_RANGE: RangeInclusive<u32> = 15..=600;
@@ -598,6 +600,7 @@ fn validate_hotkeys(cfg: &RetraceConfig, errors: &mut Vec<ConfigValidationError>
             Err(msg) => errors.push(ConfigValidationError::new(field, msg)),
         }
     }
+    validate_mark_hotkey(&cfg.hotkeys, errors);
 }
 
 fn validate_notifications(cfg: &RetraceConfig, errors: &mut Vec<ConfigValidationError>) {
@@ -624,6 +627,35 @@ fn validate_notifications(cfg: &RetraceConfig, errors: &mut Vec<ConfigValidation
             ),
         ));
     }
+}
+
+fn validate_mark_hotkey(hotkeys: &HotkeyConfig, errors: &mut Vec<ConfigValidationError>) {
+    let mark = hotkeys.mark_moment.trim();
+    if mark.is_empty() {
+        return;
+    }
+    if let Err(msg) = parse_and_canonicalize_hotkey(mark) {
+        errors.push(ConfigValidationError::new("hotkeys.mark_moment", msg));
+    } else if mark != DEFAULT_MARK_HOTKEY && is_mark_hotkey_taken(hotkeys) {
+        errors.push(ConfigValidationError::new(
+            "hotkeys.mark_moment",
+            format!("{mark} is already used by another hotkey"),
+        ));
+    }
+}
+
+/// Whether another hotkey has the same keys as the one for marking a moment.
+pub(crate) fn is_mark_hotkey_taken(hotkeys: &HotkeyConfig) -> bool {
+    let Ok(mark) = parse_and_canonicalize_hotkey(&hotkeys.mark_moment) else {
+        return false;
+    };
+    let others = [&hotkeys.toggle_buffer, &hotkeys.toggle_mic_mute];
+    others
+        .into_iter()
+        .flatten()
+        .chain([&hotkeys.save_replay])
+        .chain(hotkeys.save_last.iter().map(|entry| &entry.hotkey))
+        .any(|other| parse_and_canonicalize_hotkey(other).is_ok_and(|other| other == mark))
 }
 
 /// Validates hotkey chord syntax using the exact rules enforced by `retrace-engine`'s

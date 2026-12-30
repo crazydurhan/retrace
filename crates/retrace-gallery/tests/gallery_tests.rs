@@ -1145,7 +1145,7 @@ fn matches_that_a_crash_interrupted_are_found_again() {
 
 #[cfg(feature = "ffmpeg")]
 #[test]
-fn a_match_keeps_the_places_of_its_kills() {
+fn a_match_keeps_its_marks() {
     let dir = tempfile::tempdir().unwrap();
     let matches = dir.path().join(MATCHES_FOLDER);
     std::fs::create_dir_all(&matches).unwrap();
@@ -1155,14 +1155,16 @@ fn a_match_keeps_the_places_of_its_kills() {
     let crashed = ffmpeg_fixtures::write_small_fixture_mp4(&matches, "2026-12-22_20-01-00_b.mp4");
     for (path, kills) in [(&finished, vec![200, 700]), (&crashed, vec![400])] {
         store.match_begun(path, "cs2").unwrap();
-        store.set_match_kills(path, &kills).unwrap();
+        store.set_match_marks(path, &kills, &[500]).unwrap();
     }
 
     let record = store.register_match(&finished, "cs2").unwrap();
     assert_eq!(record.kill_marks, [200, 700]);
+    assert_eq!(record.user_marks, [500]);
     store.sync_matches(&matches, &Default::default()).unwrap();
     let found = store.get_clip_by_path(&crashed).unwrap().unwrap();
     assert_eq!(found.kill_marks, [400], "also after a crash");
+    assert_eq!(found.user_marks, [500]);
     let named = store.rename_clip(record.id, "Final", 0).unwrap();
     store.sync_matches(&matches, &Default::default()).unwrap();
     let named = store.get_clip(named.id).unwrap().unwrap();
@@ -1171,7 +1173,7 @@ fn a_match_keeps_the_places_of_its_kills() {
 
 #[cfg(feature = "ffmpeg")]
 #[test]
-fn a_gallery_from_before_the_kill_marks_can_be_used() {
+fn a_gallery_from_before_the_marks_can_be_used() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("gallery.db");
     let thumbs = dir.path().join("thumbs");
@@ -1179,7 +1181,9 @@ fn a_gallery_from_before_the_kill_marks_can_be_used() {
     let conn = rusqlite::Connection::open(&db_path).unwrap();
     conn.execute_batch(
         "ALTER TABLE clips DROP COLUMN kill_marks;
-         ALTER TABLE unfinished_matches DROP COLUMN kill_marks;",
+         ALTER TABLE clips DROP COLUMN user_marks;
+         ALTER TABLE unfinished_matches DROP COLUMN kill_marks;
+         ALTER TABLE unfinished_matches DROP COLUMN user_marks;",
     )
     .unwrap();
     drop(conn);
@@ -1187,7 +1191,7 @@ fn a_gallery_from_before_the_kill_marks_can_be_used() {
     let mut store = GalleryStore::open(&db_path, &thumbs).unwrap();
     let path = ffmpeg_fixtures::write_small_fixture_mp4(dir.path(), "a.mp4");
     store.match_begun(&path, "cs2").unwrap();
-    store.set_match_kills(&path, &[100]).unwrap();
+    store.set_match_marks(&path, &[100], &[]).unwrap();
     assert_eq!(
         store.register_match(&path, "cs2").unwrap().kill_marks,
         [100]

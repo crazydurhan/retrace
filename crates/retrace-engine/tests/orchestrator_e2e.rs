@@ -31,6 +31,7 @@ use tokio::task::JoinHandle;
 #[derive(Default)]
 struct SpyNotifier {
     infos: Mutex<Vec<(String, String)>>,
+    marked: std::sync::atomic::AtomicUsize,
     saved: Mutex<Vec<SaveNotification>>,
     errors: Mutex<Vec<(String, String)>>,
     hotkey_conflicts: Mutex<Vec<(String, String)>>,
@@ -70,6 +71,11 @@ impl Notifier for SpyNotifier {
     fn notify_info(&self, title: &str, message: &str) {
         let text = (title.to_string(), message.to_string());
         self.infos.lock().unwrap().push(text);
+    }
+
+    fn notify_marked(&self) {
+        self.marked
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     fn notify_hotkey_conflict(&self, hotkey: &str, reason: &str) {
@@ -2108,5 +2114,41 @@ async fn matches_of_cs2_are_split_and_their_kills_marked() {
         .await
         .expect("ends with the engine")
         .unwrap();
+    env.shutdown().await;
+}
+
+#[cfg(feature = "ffmpeg")]
+#[tokio::test]
+async fn the_user_marks_moments_of_any_game() {
+    let env = TestEngineHarness::start_with_mock_h264_aac_stream().await;
+    env.feed_pairs(&[10]);
+    env.handle.mark_moment();
+    let infos = env.infos();
+    assert_eq!(infos.len(), 1, "it says why nothing happens");
+    assert_eq!(infos[0].0, "Nothing to mark");
+
+    env.handle.set_running_game(Some("Shooter"));
+    env.feed_pairs(&[12]);
+    env.handle.mark_moment();
+    env.feed_pairs(&[14, 16, 18]);
+    env.handle.mark_moment();
+    env.feed_pairs(&[20]);
+    env.handle.set_running_game(None);
+    wait_until("the end of the match", || env.infos().len() == 2).await;
+
+    let matches = env.matches();
+    let marks: Vec<_> = matches[0]
+        .user_marks
+        .iter()
+        .map(|ms| (ms + 500) / 1_000)
+        .collect();
+    assert_eq!(marks, [2, 8]);
+    assert!(matches[0].kill_marks.is_empty());
+    let marked = env
+        .notifier
+        .marked
+        .load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(marked, 2);
+    assert_eq!(env.notifier.error_notifications(), []);
     env.shutdown().await;
 }

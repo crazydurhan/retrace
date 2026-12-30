@@ -21,7 +21,7 @@ pub fn hotkey_recorder_row(
     description: &'static str,
     current_value: Option<&str>,
     cx: &mut Context<RetraceApp>,
-) -> impl IntoElement {
+) -> impl IntoElement + use<> {
     let listening = app.active_hotkey_capture == Some(slot);
     let capture_err = app
         .hotkey_capture_error
@@ -140,6 +140,33 @@ pub fn hotkey_recorder_row(
     )
 }
 
+/// The key that marks a moment of a match.
+pub(super) fn mark_key_row(
+    app: &RetraceApp,
+    cx: &mut Context<RetraceApp>,
+) -> impl IntoElement + use<> {
+    let shown = if app
+        .settings
+        .field_error(HotkeyCaptureSlot::MarkMoment.field_key())
+        .is_some()
+    {
+        app.settings.draft.hotkeys.mark_moment.clone()
+    } else {
+        app.settings.draft.active_hotkeys().mark_moment
+    };
+    hotkey_recorder_row(
+        app,
+        HotkeyCaptureSlot::MarkMoment,
+        tr("Mark a moment", "Anı işaretle"),
+        tr(
+            "Press it in the game when something good happens. In the match, N jumps to 15 seconds before the mark. Works in every game.",
+            "Oyunda güzel bir şey olunca bas. Maçı izlerken N tuşu işaretin 15 saniye öncesine atlar. Her oyunda çalışır.",
+        ),
+        Some(shown.as_str()).filter(|keys| !keys.is_empty()),
+        cx,
+    )
+}
+
 pub(super) fn render_hotkeys_section(
     app: &RetraceApp,
     cx: &mut Context<RetraceApp>,
@@ -219,6 +246,9 @@ pub(super) fn render_hotkeys_section(
         ));
     }
 
+    if app.settings.draft.match_recording.enabled {
+        card = card.child(mark_key_row(app, cx));
+    }
     if let Some(conflict) = app.state.hotkey_conflict_banner() {
         card = card.child(notice(
             "hotkey-section-conflict",
@@ -304,8 +334,8 @@ pub(super) fn clip_keys() -> [(&'static str, &'static str); 19] {
         (
             "B, N",
             tr(
-                "Previous or next kill in a match",
-                "Maçta önceki ya da sonraki leş",
+                "Previous or next kill or mark in a match",
+                "Maçta önceki ya da sonraki leş, işaret",
             ),
         ),
         ("F", tr("Full screen", "Tam ekran")),

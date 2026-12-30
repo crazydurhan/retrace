@@ -5,9 +5,9 @@ use std::time::{Duration, Instant};
 use retrace_core::ClockUs;
 use retrace_media::{AudioExportMode, DecodedVideoFrame};
 use retrace_ui::player::{
-    AudioSampleQueue, ClipGroup, ClipPlayerController, ClipsFilterState, MIN_TRIM_WINDOW_MS,
+    AudioSampleQueue, ClipGroup, ClipPlayerController, ClipsFilterState, MIN_TRIM_WINDOW_MS, Mark,
     PlayerSnapshot, PlayerStatus, TimelineView, TrimRangeState, format_timestamp_ms,
-    frame_to_render_image, next_cut_path, next_discord_path, next_kill_stop, next_trimmed_path,
+    frame_to_render_image, next_cut_path, next_discord_path, next_mark, next_trimmed_path,
     scale_f32_samples_into, strip_windows_verbatim_prefix,
 };
 
@@ -785,21 +785,45 @@ fn clips_play_slower_and_faster() {
 #[test]
 fn jumping_goes_from_kill_to_kill() {
     // The second and third are one fight.
-    let kills = [30_000, 60_000, 63_000, 90_000];
-    let next = |from, last| next_kill_stop(&kills, from, last, true);
-    let before = |from, last| next_kill_stop(&kills, from, last, false);
+    let marks = Mark::in_order(&[30_000, 60_000, 63_000, 90_000], &[]);
+    let kill = |at_ms| Some(Mark { at_ms, own: false });
+    let next = |from, last| next_mark(&marks, from, last, true);
+    let before = |from, last| next_mark(&marks, from, last, false);
 
-    assert_eq!(next(0, None), Some(30_000));
+    assert_eq!(next(0, None), kill(30_000));
+    assert_eq!(next(0, None).unwrap().run_up_ms(), 25_000);
     // A jump lands some seconds before the kill, at a place where the video can start.
-    assert_eq!(next(23_800, Some(30_000)), Some(60_000));
-    assert_eq!(next(54_000, Some(60_000)), Some(90_000));
-    assert_eq!(next(84_000, Some(90_000)), None);
-    assert_eq!(next(61_000, Some(60_000)), Some(90_000));
+    assert_eq!(next(23_800, kill(30_000)), kill(60_000));
+    assert_eq!(next(54_000, kill(60_000)), kill(90_000));
+    assert_eq!(next(84_000, kill(90_000)), None);
+    assert_eq!(next(61_000, kill(60_000)), kill(90_000));
 
-    assert_eq!(before(84_000, Some(90_000)), Some(60_000));
-    assert_eq!(before(70_000, None), Some(60_000));
-    assert_eq!(before(24_000, Some(30_000)), None);
+    assert_eq!(before(84_000, kill(90_000)), kill(60_000));
+    assert_eq!(before(70_000, None), kill(60_000));
+    assert_eq!(before(24_000, kill(30_000)), None);
     // The user went elsewhere in the meantime.
-    assert_eq!(next(5_000, Some(60_000)), Some(30_000));
-    assert_eq!(next_kill_stop(&[], 0, None, true), None);
+    assert_eq!(next(5_000, kill(60_000)), kill(30_000));
+    assert_eq!(next_mark(&[], 0, None, true), None);
+}
+
+#[test]
+fn the_users_own_marks_are_stops_with_a_longer_run_up() {
+    let marks = Mark::in_order(&[30_000, 58_000], &[8_000, 60_000]);
+    let own = |at_ms| Some(Mark { at_ms, own: true });
+    let kill = |at_ms| Some(Mark { at_ms, own: false });
+
+    // They press the key only after something happened.
+    let first = next_mark(&marks, 0, None, true);
+    assert_eq!(first, own(8_000));
+    assert_eq!(first.unwrap().run_up_ms(), 0);
+    assert_eq!(own(60_000).unwrap().run_up_ms(), 45_000);
+    let third = next_mark(&marks, 25_000, kill(30_000), true);
+    assert_eq!(third, kill(58_000));
+    assert_eq!(next_mark(&marks, 53_000, third, true), own(60_000));
+    assert_eq!(
+        next_mark(&marks, 36_000, own(60_000), true),
+        None,
+        "also from a far start"
+    );
+    assert_eq!(next_mark(&marks, 45_000, own(60_000), false), kill(58_000));
 }

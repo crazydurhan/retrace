@@ -11,6 +11,7 @@ use crate::app::RetraceApp;
 use crate::views::widgets::{key, option, option_group};
 
 use super::auto_clips::launch_option_row;
+use super::hotkeys::mark_key_row;
 use super::rows::{change, field_row, input_field_box, section, setting_switch_row, space_limit};
 
 pub(super) fn render_replay_section(
@@ -185,6 +186,7 @@ fn match_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoEle
             div().pt(px(7.0)).text_sm().child(per_hour),
         ));
     if matches.enabled {
+        out = out.child(mark_key_row(app, cx));
         out = out.child(setting_switch_row(
             "match-kill-marks",
             tr(

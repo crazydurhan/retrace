@@ -497,6 +497,17 @@ mod win_impl {
             });
         }
 
+        /// Displays one short line that something was done.
+        pub fn show_done(&self, title: &str, corner: NotificationCorner, duration_ms: u32) {
+            self.show(ToastPayload {
+                title: title.to_string(),
+                detail: None,
+                accent: PillAccent::Success,
+                corner,
+                duration_ms,
+            });
+        }
+
         /// Displays a warning or error pill (e.g. hotkey conflict or encoder fallback) without
         /// stealing focus.
         pub fn show_alert(

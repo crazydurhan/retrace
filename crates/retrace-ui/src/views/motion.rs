@@ -17,7 +17,7 @@ use gpui_kit::{
     SpringConfig, Stateful, StatefulInteractiveElement, Styled, Window, canvas, div, fill, point,
     px, size,
 };
-use retrace_core::kills;
+use retrace_core::{kills, tr};
 use retrace_gallery::ClipRecord;
 use retrace_ui::library::Slot;
 use retrace_ui::theme;
@@ -640,13 +640,24 @@ pub struct Thumbnail {
     pictures: Pictures,
     frame: Div,
     picture: Option<PathBuf>,
-    kills: Option<u32>,
+    label: Option<String>,
 }
 
 /// Puts a clip's thumbnail into `frame`, which stays empty if there is none. A clip that was saved
-/// without a key press says why, and a match says how many kills are marked in it.
+/// without a key press says why, and a match says how many kills or else own marks
+/// are in it.
 pub fn thumbnail(thumbnails: &Thumbnails, clip: &ClipRecord, frame: Div) -> Thumbnail {
-    let marked = u32::try_from(clip.kill_marks.len()).ok();
+    let label = match (
+        clip.auto_kills,
+        clip.kill_marks.len(),
+        clip.user_marks.len(),
+    ) {
+        (Some(count), ..) => Some(kills(count)),
+        (None, 0, 0) => None,
+        (None, 0, 1) => Some(tr("1 mark", "1 işaret").to_string()),
+        (None, 0, count) => Some(tr!("{count} marks", "{count} işaret")),
+        (None, count, _) => Some(kills(u32::try_from(count).unwrap_or(u32::MAX))),
+    };
     Thumbnail {
         id: ("thumbnail", clip.id as usize).into(),
         pictures: thumbnails.pictures.clone(),
@@ -656,14 +667,14 @@ pub fn thumbnail(thumbnails: &Thumbnails, clip: &ClipRecord, frame: Div) -> Thum
             .bg(theme::bg_well())
             .child(thumbnails.note(clip.id)),
         picture: thumbnails.file(clip),
-        kills: clip.auto_kills.or(marked).filter(|&kills| kills > 0),
+        label,
     }
 }
 
 impl RenderOnce for Thumbnail {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         const ZOOM: f32 = 0.08;
-        let label = self.kills.map(kills_label);
+        let label = self.label.map(corner_label);
         let Some(path) = self.picture else {
             return self.frame.children(label).into_any_element();
         };
@@ -688,7 +699,7 @@ impl RenderOnce for Thumbnail {
     }
 }
 
-fn kills_label(count: u32) -> Div {
+fn corner_label(text: String) -> Div {
     div()
         .absolute()
         .right(px(4.0))
@@ -699,7 +710,7 @@ fn kills_label(count: u32) -> Div {
         .text_size(px(12.0))
         .line_height(px(16.0))
         .font_weight(FontWeight::SEMIBOLD)
-        .child(kills(count))
+        .child(text)
 }
 
 /// A row that lights up while the pointer is on it.
