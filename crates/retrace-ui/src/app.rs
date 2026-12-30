@@ -1023,24 +1023,6 @@ impl RetraceApp {
         }
     }
 
-    pub(crate) fn nudge_trim_bound(
-        &mut self,
-        is_start: bool,
-        delta_ms: i64,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(trim) = self.trim_state.as_mut() {
-            if is_start {
-                let next = (trim.start_ms as i128 + delta_ms as i128).max(0) as u64;
-                trim.set_start_ms(next);
-            } else {
-                let next = (trim.end_ms as i128 + delta_ms as i128).max(0) as u64;
-                trim.set_end_ms(next);
-            }
-            cx.notify();
-        }
-    }
-
     pub(crate) fn set_trim_bound_to_playhead(&mut self, is_start: bool, cx: &mut Context<Self>) {
         let pos_ms = self.player_snapshot.position_ms;
         if let Some(trim) = self.trim_state.as_mut() {

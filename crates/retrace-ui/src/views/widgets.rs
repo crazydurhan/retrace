@@ -3,7 +3,7 @@
 use std::sync::{Arc, LazyLock};
 
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
-use gpui_kit::component::{Disableable, Selectable};
+use gpui_kit::component::{Disableable, Icon, Selectable};
 use gpui_kit::{
     App, ClickEvent, Div, ElementId, FontWeight, Image, ImageFormat, IntoElement, ParentElement,
     RenderOnce, SharedString, Styled, Window, div, img, px,
@@ -24,6 +24,27 @@ pub fn mark(size: f32) -> impl IntoElement {
     img(MARK.clone()).w(px(size)).h(px(size)).flex_shrink_0()
 }
 
+/// Symbols of the player. They take the color of the text around them.
+#[derive(Debug, Clone, Copy)]
+pub enum Symbol {
+    Play,
+    Pause,
+    Sound,
+    Muted,
+}
+
+impl Symbol {
+    fn icon(self) -> Icon {
+        let svg: &[u8] = match self {
+            Self::Play => include_bytes!("../../assets/icons/play.svg"),
+            Self::Pause => include_bytes!("../../assets/icons/pause.svg"),
+            Self::Sound => include_bytes!("../../assets/icons/sound.svg"),
+            Self::Muted => include_bytes!("../../assets/icons/muted.svg"),
+        };
+        Icon::default().data(svg).size(px(20.0))
+    }
+}
+
 /// The one main action of a view.
 pub fn main_key(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Button {
     raised(Button::new(id).primary().label(label), theme::BONE_EDGE)
@@ -36,6 +57,28 @@ pub fn key(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Button {
         Button::new(id).secondary().label(label),
         theme::current().key_edge,
     )
+}
+
+/// A [`key`] with a symbol. `name` says what it does to those who cannot see it.
+pub fn symbol_key(id: impl Into<ElementId>, symbol: Symbol, name: &'static str) -> Button {
+    raised(
+        Button::new(id).secondary().child(symbol.icon()),
+        theme::current().key_edge,
+    )
+    .w(px(44.0))
+    .px(px(0.0))
+    .accessibility_label(name)
+}
+
+/// A [`text_key`] with a symbol instead.
+pub fn quiet_symbol_key(id: impl Into<ElementId>, symbol: Symbol, name: &'static str) -> Button {
+    Button::new(id)
+        .ghost()
+        .child(symbol.icon())
+        .size(px(34.0))
+        .px(px(0.0))
+        .text_color(theme::text_secondary())
+        .accessibility_label(name)
 }
 
 /// A quiet action without a key around it.

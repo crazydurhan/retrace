@@ -13,8 +13,8 @@ use gpui_kit::component::slider::Slider;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnimationExt, AnyElement, AppContext, Bounds, ClickEvent, Context, Corners, Div, Entity,
-    FontWeight, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
-    ObjectFit, ParentElement, Pixels, RenderImage, SharedString, SpringAnimation, Stateful,
+    InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit,
+    ParentElement, Pixels, RenderImage, SharedString, SpringAnimation, Stateful,
     StatefulInteractiveElement, Styled, StyledImage, Window, canvas, div, img, px, relative,
 };
 use retrace_core::{decimal, tr};
@@ -32,7 +32,8 @@ use crate::views::notices::{NoticeKind, dismiss_key, notice, problem_notice};
 use crate::views::scroll::scroll_area;
 use crate::views::trimming::render_trim_progress;
 use crate::views::widgets::{
-    KeyExt, group_title, key, main_key, note, option, option_group, text_key,
+    KeyExt, Symbol, group_title, key, main_key, note, option, option_group, quiet_symbol_key,
+    symbol_key, text_key,
 };
 
 /// Below this height the page scrolls instead of shrinking the video.
@@ -44,7 +45,6 @@ const TIMELINE_HEIGHT_PX: f32 = 48.0;
 const CONTROLS_TRAVEL_PX: f32 = 180.0;
 /// Height of the bar for the whole match below the timeline.
 const OVERVIEW_HEIGHT_PX: f32 = 18.0;
-const TRIM_STEP_MS: i64 = 1_000;
 
 /// Renders the clip list next to the player and trimmer.
 pub fn render_clips(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoElement {
@@ -701,15 +701,15 @@ fn render_playback(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoE
         .unwrap_or(snap.position_ms)
         .min(duration_ms);
     let silent = snap.muted || snap.effective_volume() <= 0.0;
-    let play_label = if snap.is_playing() {
-        tr("Pause", "Duraklat")
+    let (play_symbol, play_label) = if snap.is_playing() {
+        (Symbol::Pause, tr("Pause", "Duraklat"))
     } else {
-        tr("Play", "Oynat")
+        (Symbol::Play, tr("Play", "Oynat"))
     };
-    let mute_label = if silent {
-        tr("Unmute", "Sesi aç")
+    let (sound_symbol, mute_label) = if silent {
+        (Symbol::Muted, tr("Unmute", "Sesi aç"))
     } else {
-        tr("Mute", "Sesi kapat")
+        (Symbol::Sound, tr("Mute", "Sesi kapat"))
     };
 
     div()
@@ -719,9 +719,8 @@ fn render_playback(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoE
         .items_center()
         .gap(px(theme::space_sm()))
         .child(
-            key("player-play-pause-btn", play_label)
-                .min_w(px(72.0))
-                .tooltip(tr("Space", "Boşluk"))
+            symbol_key("player-play-pause-btn", play_symbol, play_label)
+                .tooltip(format!("{play_label} ({})", tr("Space", "Boşluk")))
                 .off_when(
                     app.selected_clip.is_none() || matches!(snap.status, PlayerStatus::Error(_)),
                 )
@@ -733,9 +732,8 @@ fn render_playback(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoE
             format_duration_ms(duration_ms)
         )))
         .child(
-            text_key("player-mute-btn", mute_label)
-                .min_w(px(72.0))
-                .tooltip("M")
+            quiet_symbol_key("player-mute-btn", sound_symbol, mute_label)
+                .tooltip(format!("{mute_label} (M)"))
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_mute(cx))),
         )
         .child(
@@ -789,7 +787,6 @@ fn render_transport(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl Into
             div()
                 .flex()
                 .items_center()
-                .gap(px(theme::space_md()))
                 .child(trim_bound(
                     tr("Start", "Başlangıç"),
                     trim.start_ms,
@@ -800,7 +797,7 @@ fn render_transport(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl Into
         }))
 }
 
-/// One edge of the kept range: nudge it by a second, or move it to the playback position.
+/// One edge of the kept range. A click moves it to the playback position.
 fn trim_bound(
     label: &'static str,
     value_ms: u64,
@@ -808,57 +805,28 @@ fn trim_bound(
     cx: &mut Context<RetraceApp>,
 ) -> impl IntoElement {
     let id = if is_start { "trim-start" } else { "trim-end" };
-    let nudge = |slot: usize, text: &'static str, delta_ms: i64| {
-        text_key((id, slot), text)
-            .h(px(30.0))
-            .px(px(8.0))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.nudge_trim_bound(is_start, delta_ms, cx);
-            }))
-    };
-
-    div()
-        .flex()
-        .items_center()
-        .gap(px(6.0))
-        .child(
-            text_key((id, 2usize), label)
-                .h(px(30.0))
-                .px(px(6.0))
-                .tooltip(if is_start {
-                    tr(
-                        "Start the clip at the current position (I)",
-                        "Klibi bulunduğun yerden başlat (I)",
-                    )
-                } else {
-                    tr(
-                        "End the clip at the current position (O)",
-                        "Klibi bulunduğun yerde bitir (O)",
-                    )
-                })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.set_trim_bound_to_playhead(is_start, cx);
-                })),
+    let explanation = if is_start {
+        tr(
+            "Start the clip at the current position (I)",
+            "Klibi bulunduğun yerden başlat (I)",
         )
+    } else {
+        tr(
+            "End the clip at the current position (O)",
+            "Klibi bulunduğun yerde bitir (O)",
+        )
+    };
+    text_key(id, label)
         .child(
             div()
-                .flex()
-                .items_center()
-                .p(px(3.0))
-                .rounded(px(theme::radius()))
-                .bg(theme::bg_well())
-                .child(nudge(0, tr("−1 s", "−1 sn"), -TRIM_STEP_MS))
-                .child(
-                    div()
-                        .w(px(62.0))
-                        .flex()
-                        .justify_center()
-                        .text_sm()
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(format_timestamp_ms(value_ms)),
-                )
-                .child(nudge(1, tr("+1 s", "+1 sn"), TRIM_STEP_MS)),
+                .min_w(px(58.0))
+                .text_color(theme::text_primary())
+                .child(format_timestamp_ms(value_ms)),
         )
+        .tooltip(explanation)
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.set_trim_bound_to_playhead(is_start, cx);
+        }))
 }
 
 /// What the trimmed clip contains. `narrow` puts labels above their controls.
