@@ -1882,13 +1882,11 @@ async fn a_whole_game_is_recorded_next_to_the_replay() {
         game.duration_ms
     );
     assert_eq!(game.audio_track_names, ["Oyun"]);
+    let folder = game.file_path.parent().unwrap();
+    let in_clips = clip.path.parent().unwrap().join("Matches");
     assert_eq!(
-        game.file_path.parent().unwrap().file_name().unwrap(),
-        "Matches"
-    );
-    assert_eq!(
-        game.file_path.parent().unwrap().parent(),
-        std::fs::canonicalize(&clip.path).unwrap().parent()
+        std::fs::canonicalize(folder).unwrap(),
+        std::fs::canonicalize(in_clips).unwrap()
     );
     assert_eq!(env.gallery_count(), 1, "only the clip");
     let (title, text) = &env.infos()[0];
