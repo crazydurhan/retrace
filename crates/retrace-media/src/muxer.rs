@@ -3,6 +3,8 @@
 use std::path::{Path, PathBuf};
 
 use retrace_buffer::ReplaySnapshot;
+#[cfg(feature = "ffmpeg")]
+use retrace_core::{AudioTrackMetadata, CodecExtradata, EncodedAudioPacket, EncodedVideoPacket};
 use retrace_core::{ContainerFormat, RetraceError, VideoCodec};
 use serde::{Deserialize, Serialize};
 
@@ -71,19 +73,9 @@ fn write_snapshot_atomic_ffmpeg(
     container: ContainerFormat,
     dest_path: &Path,
 ) -> Result<SavedClipMeta, RetraceError> {
-    use std::collections::HashMap;
+    use std::collections::HashSet;
 
-    use ffmpeg_next::ffi;
-    use retrace_core::AudioCodec;
-
-    use crate::ff::{
-        audio_codec_id, av_err, container_format_name, copy_extradata_to_codecpar, init_ffmpeg,
-        rescale_from_us, set_stream_title, synthesize_aac_lc_extradata, video_codec_id,
-        write_header_for_container,
-    };
-    use crate::{MonotonicDtsTracker, TempFileGuard};
-
-    init_ffmpeg()?;
+    use crate::TempFileGuard;
 
     if snapshot.video_packets.is_empty()
         || !snapshot.video_packets[0].is_keyframe
@@ -98,9 +90,7 @@ fn write_snapshot_atomic_ffmpeg(
         ));
     }
 
-    // Validate unique audio track indices and build deterministic stream lookup.
-    let mut track_to_stream: HashMap<u8, usize> =
-        HashMap::with_capacity(snapshot.audio_tracks.len());
+    let mut track_indices = HashSet::new();
     for track in &snapshot.audio_tracks {
         if track.sample_rate == 0 || track.channels == 0 {
             return Err(RetraceError::InvalidArgument(format!(
@@ -108,18 +98,16 @@ fn write_snapshot_atomic_ffmpeg(
                 track.track_index, track.sample_rate, track.channels
             )));
         }
-        if track_to_stream.contains_key(&track.track_index) {
+        if !track_indices.insert(track.track_index) {
             return Err(RetraceError::InvalidArgument(format!(
                 "duplicate audio track_index {} in snapshot",
                 track.track_index
             )));
         }
-        // Placeholder; updated when FFmpeg stream is created below.
-        track_to_stream.insert(track.track_index, 0);
     }
 
     for pkt in &snapshot.audio_packets {
-        if !track_to_stream.contains_key(&pkt.track_index) {
+        if !track_indices.contains(&pkt.track_index) {
             return Err(RetraceError::InvalidArgument(format!(
                 "audio packet references unknown track_index {}",
                 pkt.track_index
@@ -154,16 +142,100 @@ fn write_snapshot_atomic_ffmpeg(
         .min(min_audio_pts);
 
     let guard = TempFileGuard::new(dest_path)?;
-    let fmt_name = container_format_name(container);
 
-    // Scope FFmpeg output context so its file handle is flushed and closed before atomic rename.
+    // Scope the writer so its file handle is flushed and closed before the atomic rename.
     let (video_packet_count, audio_packet_count) = {
-        let mut octx = ffmpeg_next::format::output_as(guard.tmp_path(), fmt_name).map_err(|e| {
-            av_err(
-                e.into(),
-                &format!("failed to open '{}'", guard.tmp_path().display()),
-            )
-        })?;
+        let mut writer = PacketWriter::create(
+            guard.tmp_path(),
+            FileFormat::Clip(container),
+            &snapshot.video_extradata,
+            &sounding_tracks,
+            base_us,
+        )?;
+        writer.write_interleaved(&snapshot.video_packets, &snapshot.audio_packets)?;
+        writer.finish()?
+    };
+
+    if video_packet_count == 0 {
+        return Err(RetraceError::Media(
+            "snapshot contained no non-empty video packets".into(),
+        ));
+    }
+
+    // Atomically move `<dest>.retrace.tmp` -> `dest_path`.
+    guard.flush_to_disk();
+    guard.commit()?;
+
+    let size_bytes = std::fs::metadata(dest_path)?.len();
+    let duration_ms = snapshot.duration_us() / 1_000;
+
+    Ok(SavedClipMeta {
+        path: dest_path.to_path_buf(),
+        container,
+        duration_ms,
+        size_bytes,
+        width: snapshot.video_extradata.width,
+        height: snapshot.video_extradata.height,
+        video_codec: snapshot.video_extradata.video_codec,
+        video_packet_count,
+        audio_track_count: sounding_tracks.len(),
+        audio_packet_count,
+    })
+}
+
+/// Kind of file that a [`PacketWriter`] creates.
+#[cfg(feature = "ffmpeg")]
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum FileFormat {
+    /// A clip whose packets are all there already.
+    Clip(ContainerFormat),
+    /// An MP4 that is written for hours.
+    Recording,
+}
+
+/// Writes packets into a container file, without encoding anything.
+#[cfg(feature = "ffmpeg")]
+pub(crate) struct PacketWriter {
+    octx: ffmpeg_next::format::context::Output,
+    video_stream_idx: usize,
+    track_to_stream: std::collections::HashMap<u8, usize>,
+    /// Time bases of the streams, which some containers choose themselves.
+    stream_tbs: Vec<ffmpeg_next::ffi::AVRational>,
+    dts_trackers: Vec<crate::MonotonicDtsTracker>,
+    /// Timestamp that becomes zero in the file.
+    base_us: i64,
+    video_written: usize,
+    audio_written: usize,
+}
+
+#[cfg(feature = "ffmpeg")]
+impl PacketWriter {
+    /// Creates the file with its streams and header.
+    pub(crate) fn create(
+        path: &Path,
+        format: FileFormat,
+        video: &CodecExtradata,
+        tracks: &[&AudioTrackMetadata],
+        base_us: i64,
+    ) -> Result<Self, RetraceError> {
+        use ffmpeg_next::ffi;
+        use retrace_core::AudioCodec;
+
+        use crate::MonotonicDtsTracker;
+        use crate::ff::{
+            audio_codec_id, av_err, container_format_name, copy_extradata_to_codecpar, init_ffmpeg,
+            set_stream_title, synthesize_aac_lc_extradata, video_codec_id,
+            write_header_for_container, write_recording_header,
+        };
+
+        init_ffmpeg()?;
+        let container = match format {
+            FileFormat::Clip(container) => container,
+            FileFormat::Recording => ContainerFormat::Fmp4,
+        };
+        let mut octx = ffmpeg_next::format::output_as(path, container_format_name(container))
+            .map_err(|e| av_err(e.into(), &format!("failed to open '{}'", path.display())))?;
+        let mut track_to_stream = std::collections::HashMap::with_capacity(tracks.len());
 
         // 1. Configure video stream without invoking any video encoder (strictly LGPL).
         let video_stream_idx = {
@@ -171,18 +243,18 @@ fn write_snapshot_atomic_ffmpeg(
                 .add_stream(None::<ffmpeg_next::Codec>)
                 .map_err(|e| RetraceError::Media(format!("failed to add video stream: {e}")))?;
             let idx = vstream.index();
-            let fps_num = snapshot.video_extradata.fps_num.max(1) as i32;
-            let fps_den = snapshot.video_extradata.fps_den.max(1) as i32;
+            let fps_num = video.fps_num.max(1) as i32;
+            let fps_den = video.fps_den.max(1) as i32;
             unsafe {
                 let st = vstream.as_mut_ptr();
                 let par = (*st).codecpar;
                 (*par).codec_type = ffi::AVMediaType::AVMEDIA_TYPE_VIDEO;
-                (*par).codec_id = video_codec_id(snapshot.video_extradata.video_codec);
+                (*par).codec_id = video_codec_id(video.video_codec);
                 (*par).codec_tag = 0;
-                (*par).width = snapshot.video_extradata.width as i32;
-                (*par).height = snapshot.video_extradata.height as i32;
+                (*par).width = video.width as i32;
+                (*par).height = video.height as i32;
                 (*par).format = ffi::AVPixelFormat::AV_PIX_FMT_YUV420P as i32;
-                copy_extradata_to_codecpar(par, &snapshot.video_extradata.header_bytes)?;
+                copy_extradata_to_codecpar(par, &video.header_bytes)?;
                 (*st).avg_frame_rate = ffi::AVRational {
                     num: fps_num,
                     den: fps_den,
@@ -197,7 +269,7 @@ fn write_snapshot_atomic_ffmpeg(
         };
 
         // 2. Configure audio streams.
-        for track in &sounding_tracks {
+        for track in tracks {
             let mut astream = octx
                 .add_stream(None::<ffmpeg_next::Codec>)
                 .map_err(|e| RetraceError::Media(format!("failed to add audio stream: {e}")))?;
@@ -230,10 +302,11 @@ fn write_snapshot_atomic_ffmpeg(
             track_to_stream.insert(track.track_index, idx);
         }
 
-        // 3. Write container header (sets fMP4 movflags for ContainerFormat::Fmp4).
-        write_header_for_container(&mut octx, container)?;
+        match format {
+            FileFormat::Clip(container) => write_header_for_container(&mut octx, container)?,
+            FileFormat::Recording => write_recording_header(&mut octx)?,
+        }
 
-        // Read back actual post-header stream timebases (muxers such as MKV override them).
         let num_streams = octx.nb_streams() as usize;
         let mut stream_tbs = Vec::with_capacity(num_streams);
         for sidx in 0..num_streams {
@@ -244,108 +317,105 @@ fn write_snapshot_atomic_ffmpeg(
             stream_tbs.push(tb);
         }
 
-        let mut dts_trackers = vec![MonotonicDtsTracker::default(); num_streams];
+        Ok(Self {
+            octx,
+            video_stream_idx,
+            track_to_stream,
+            stream_tbs,
+            dts_trackers: vec![MonotonicDtsTracker::default(); num_streams],
+            base_us,
+            video_written: 0,
+            audio_written: 0,
+        })
+    }
 
-        // Interleave video and audio packets in DTS order to minimize muxer internal buffering.
-        let mut v_idx = 0usize;
-        let mut a_idx = 0usize;
-        let mut v_written = 0usize;
-        let mut a_written = 0usize;
+    /// Whether the file has a stream for this audio track.
+    pub(crate) fn has_track(&self, track_index: u8) -> bool {
+        self.track_to_stream.contains_key(&track_index)
+    }
 
-        while v_idx < snapshot.video_packets.len() || a_idx < snapshot.audio_packets.len() {
-            let write_video = match (
-                snapshot.video_packets.get(v_idx),
-                snapshot.audio_packets.get(a_idx),
-            ) {
+    /// Writes packets in the order of their time, which keeps the muxer's own queues short.
+    pub(crate) fn write_interleaved(
+        &mut self,
+        video: &[EncodedVideoPacket],
+        audio: &[EncodedAudioPacket],
+    ) -> Result<(), RetraceError> {
+        let (mut video, mut audio) = (video.iter().peekable(), audio.iter().peekable());
+        loop {
+            let video_first = match (video.peek(), audio.peek()) {
                 (Some(vp), Some(ap)) => vp.dts_us.0 <= ap.pts_us.0,
                 (Some(_), None) => true,
                 (None, Some(_)) => false,
-                (None, None) => break,
+                (None, None) => return Ok(()),
             };
-
-            if write_video {
-                let vp = &snapshot.video_packets[v_idx];
-                v_idx += 1;
-                if vp.data.is_empty() {
-                    continue;
-                }
-
-                let tb = stream_tbs[video_stream_idx];
-                let dts_us = vp.dts_us.0.saturating_sub(base_us).max(0);
-                let pts_us = vp
-                    .pts_us
-                    .0
-                    .max(vp.dts_us.0)
-                    .saturating_sub(base_us)
-                    .max(dts_us);
-                let raw_dts = rescale_from_us(dts_us, tb);
-                let raw_pts = rescale_from_us(pts_us, tb);
-                let (pts, dts) = dts_trackers[video_stream_idx].normalize(raw_pts, raw_dts);
-                let duration = rescale_from_us(i64::from(vp.duration_us), tb).max(1);
-
-                write_raw_packet(
-                    &mut octx,
-                    video_stream_idx,
-                    &vp.data,
-                    pts,
-                    dts,
-                    duration,
-                    vp.is_keyframe,
-                )?;
-                v_written += 1;
+            if video_first {
+                video.next().map_or(Ok(()), |pkt| self.write_video(pkt))?;
             } else {
-                let ap = &snapshot.audio_packets[a_idx];
-                a_idx += 1;
-                if ap.data.is_empty() {
-                    continue;
-                }
-
-                let stream_idx = track_to_stream[&ap.track_index];
-                let tb = stream_tbs[stream_idx];
-                let pts_us = ap.pts_us.0.saturating_sub(base_us).max(0);
-                let raw_ts = rescale_from_us(pts_us, tb);
-                let (pts, dts) = dts_trackers[stream_idx].normalize(raw_ts, raw_ts);
-                let duration = rescale_from_us(i64::from(ap.duration_us), tb).max(1);
-
-                write_raw_packet(&mut octx, stream_idx, &ap.data, pts, dts, duration, true)?;
-                a_written += 1;
+                audio.next().map_or(Ok(()), |pkt| self.write_audio(pkt))?;
             }
         }
-
-        // Flush interleaved queues and write container trailer (`mfra` / MKV Cues).
-        let rc = unsafe { ffi::av_write_trailer(octx.as_mut_ptr()) };
-        if rc < 0 {
-            return Err(av_err(rc, "av_write_trailer"));
-        }
-
-        (v_written, a_written)
-    };
-
-    if video_packet_count == 0 {
-        return Err(RetraceError::Media(
-            "snapshot contained no non-empty video packets".into(),
-        ));
     }
 
-    // Atomically move `<dest>.retrace.tmp` -> `dest_path`.
-    guard.flush_to_disk();
-    guard.commit()?;
+    fn write_video(&mut self, vp: &EncodedVideoPacket) -> Result<(), RetraceError> {
+        use crate::ff::rescale_from_us;
 
-    let size_bytes = std::fs::metadata(dest_path)?.len();
-    let duration_ms = snapshot.duration_us() / 1_000;
+        if vp.data.is_empty() {
+            return Ok(());
+        }
+        let idx = self.video_stream_idx;
+        let tb = self.stream_tbs[idx];
+        let dts_us = vp.dts_us.0.saturating_sub(self.base_us).max(0);
+        let pts_us = vp
+            .pts_us
+            .0
+            .max(vp.dts_us.0)
+            .saturating_sub(self.base_us)
+            .max(dts_us);
+        let raw_dts = rescale_from_us(dts_us, tb);
+        let raw_pts = rescale_from_us(pts_us, tb);
+        let (pts, dts) = self.dts_trackers[idx].normalize(raw_pts, raw_dts);
+        let duration = rescale_from_us(i64::from(vp.duration_us), tb).max(1);
+        write_raw_packet(
+            &mut self.octx,
+            idx,
+            &vp.data,
+            pts,
+            dts,
+            duration,
+            vp.is_keyframe,
+        )?;
+        self.video_written += 1;
+        Ok(())
+    }
 
-    Ok(SavedClipMeta {
-        path: dest_path.to_path_buf(),
-        container,
-        duration_ms,
-        size_bytes,
-        width: snapshot.video_extradata.width,
-        height: snapshot.video_extradata.height,
-        video_codec: snapshot.video_extradata.video_codec,
-        video_packet_count,
-        audio_track_count: sounding_tracks.len(),
-        audio_packet_count,
-    })
+    fn write_audio(&mut self, ap: &EncodedAudioPacket) -> Result<(), RetraceError> {
+        use crate::ff::rescale_from_us;
+
+        let Some(&idx) = self.track_to_stream.get(&ap.track_index) else {
+            return Ok(());
+        };
+        if ap.data.is_empty() {
+            return Ok(());
+        }
+        let tb = self.stream_tbs[idx];
+        let pts_us = ap.pts_us.0.saturating_sub(self.base_us).max(0);
+        let raw_ts = rescale_from_us(pts_us, tb);
+        let (pts, dts) = self.dts_trackers[idx].normalize(raw_ts, raw_ts);
+        let duration = rescale_from_us(i64::from(ap.duration_us), tb).max(1);
+        write_raw_packet(&mut self.octx, idx, &ap.data, pts, dts, duration, true)?;
+        self.audio_written += 1;
+        Ok(())
+    }
+
+    /// Writes the end of the file and closes it. Returns how many video and audio packets it has.
+    pub(crate) fn finish(mut self) -> Result<(usize, usize), RetraceError> {
+        // Flushes the queues and writes the index (`mfra`, or the cues of MKV).
+        let rc = unsafe { ffmpeg_next::ffi::av_write_trailer(self.octx.as_mut_ptr()) };
+        if rc < 0 {
+            return Err(crate::ff::av_err(rc, "av_write_trailer"));
+        }
+        Ok((self.video_written, self.audio_written))
+    }
 }
 
 #[cfg(feature = "ffmpeg")]

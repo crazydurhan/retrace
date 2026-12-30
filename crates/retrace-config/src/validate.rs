@@ -100,6 +100,7 @@ pub fn validate_config(cfg: &RetraceConfig) -> Result<(), Vec<ConfigValidationEr
     validate_hotkeys(cfg, &mut errors);
     validate_notifications(cfg, &mut errors);
     validate_auto_clips(cfg, &mut errors);
+    validate_space_limits(cfg, &mut errors);
 
     if errors.is_empty() {
         Ok(())
@@ -126,12 +127,21 @@ fn validate_auto_clips(cfg: &RetraceConfig, errors: &mut Vec<ConfigValidationErr
             ),
         ));
     }
-    let (gb, most) = (cfg.auto_clips.max_gb, *MAX_CLIPS_GB_RANGE.end());
-    if gb > most {
-        errors.push(ConfigValidationError::new(
-            "auto_clips.max_gb",
-            format!("max_gb {gb} must be within 0..={most}"),
-        ));
+}
+
+/// Checks the limits for which `0` is no limit.
+fn validate_space_limits(cfg: &RetraceConfig, errors: &mut Vec<ConfigValidationError>) {
+    let most = *MAX_CLIPS_GB_RANGE.end();
+    for (field, gb) in [
+        ("auto_clips.max_gb", cfg.auto_clips.max_gb),
+        ("match_recording.max_gb", cfg.match_recording.max_gb),
+    ] {
+        if gb > most {
+            errors.push(ConfigValidationError::new(
+                field,
+                format!("max_gb {gb} must be within 0..={most}"),
+            ));
+        }
     }
 }
 

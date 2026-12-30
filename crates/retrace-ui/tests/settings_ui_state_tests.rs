@@ -73,6 +73,11 @@ fn simple_and_advanced_filtering_controls_visible_fields() {
     assert!(simple_replay.contains(&"duration_secs"));
     assert!(!simple_replay.contains(&"max_memory_mb"));
     assert!(!simple_replay.contains(&"filename_template"));
+    assert!(simple_replay.contains(&"match_recording.enabled"));
+    assert!(!simple_replay.contains(&"match_recording.max_gb"));
+    editor.draft.match_recording.enabled = true;
+    let with_matches = editor.visible_fields_for_section(SettingsSection::ReplayBuffer);
+    assert!(with_matches.contains(&"match_recording.max_gb"));
 
     let simple_hotkeys = editor.visible_fields_for_section(SettingsSection::Hotkeys);
     assert!(simple_hotkeys.contains(&"save_replay"));

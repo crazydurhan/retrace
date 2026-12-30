@@ -104,8 +104,8 @@ impl SettingsSection {
                 "Hepsi tek parçada ya da altı ayrı parçada.",
             ),
             Self::ReplayBuffer => tr(
-                "Length, folder, and file format.",
-                "Uzunluk, klasör ve dosya biçimi.",
+                "Length, folder, file format, and whole matches.",
+                "Uzunluk, klasör, dosya biçimi ve maç kaydı.",
             ),
             Self::AutoClips => tr(
                 "Good moments in games are saved without a key press.",
@@ -618,6 +618,10 @@ impl SettingsEditorState {
             }
             SettingsSection::ReplayBuffer => {
                 let mut fields = vec!["duration_secs", "container", "output_dir", "max_clips_gb"];
+                fields.push("match_recording.enabled");
+                if self.draft.match_recording.enabled {
+                    fields.push("match_recording.max_gb");
+                }
                 if adv {
                     fields.extend(["max_memory_mb", "filename_template"]);
                 }

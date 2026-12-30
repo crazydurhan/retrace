@@ -488,3 +488,16 @@ fn a_muted_microphone_is_shown_only_if_it_would_be_recorded() {
     state.config.audio.sources.clear();
     assert!(!state.is_mic_muted());
 }
+
+#[test]
+fn an_hour_on_the_disk_is_measured_from_the_replay() {
+    let mut state = UiAppState::default();
+    state.telemetry.buffered_secs = 5.0;
+    state.telemetry.buffer_ram_mb = 50.0;
+    assert_eq!(state.gb_per_hour(), None, "too short to say");
+    state.telemetry.buffered_secs = 60.0;
+    state.telemetry.buffer_ram_mb = 900.0;
+    assert_eq!(state.gb_per_hour(), Some(53));
+    state.telemetry.buffer_ram_mb = 1.0;
+    assert_eq!(state.gb_per_hour(), Some(1));
+}

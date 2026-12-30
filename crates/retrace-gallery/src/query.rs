@@ -19,6 +19,8 @@ pub struct GalleryFilter {
     pub app_name: Option<String>,
     /// Whether to return only clips that were saved without a key press.
     pub automatic: bool,
+    /// Whether to return recordings of whole games instead of clips.
+    pub matches: bool,
     /// Maximum number of records to return (default: [`DEFAULT_QUERY_LIMIT`]).
     pub limit: usize,
     /// Number of matching records to skip for pagination (default: `0`).
@@ -31,6 +33,7 @@ impl Default for GalleryFilter {
             search: None,
             app_name: None,
             automatic: false,
+            matches: false,
             limit: DEFAULT_QUERY_LIMIT,
             offset: 0,
         }
@@ -54,7 +57,11 @@ pub(crate) fn query_clips(
     conn: &Connection,
     filter: &GalleryFilter,
 ) -> Result<Vec<ClipRecord>, RetraceError> {
-    let mut clauses: Vec<&'static str> = Vec::new();
+    let mut clauses = vec![if filter.matches {
+        "full_match = 1"
+    } else {
+        "full_match = 0"
+    }];
     let mut bind_values: Vec<Value> = Vec::new();
 
     if let Some(raw_search) = filter.search.as_deref() {
@@ -81,11 +88,8 @@ pub(crate) fn query_clips(
         clauses.push("auto_kills > 0");
     }
 
-    let mut sql = format!("SELECT {CLIP_SELECT_COLUMNS} FROM clips");
-    if !clauses.is_empty() {
-        sql.push_str(" WHERE ");
-        sql.push_str(&clauses.join(" AND "));
-    }
+    let mut sql = format!("SELECT {CLIP_SELECT_COLUMNS} FROM clips WHERE ");
+    sql.push_str(&clauses.join(" AND "));
     sql.push_str(" ORDER BY created_at_unix DESC, id DESC LIMIT ? OFFSET ?");
 
     let limit_i64 = i64::try_from(filter.limit).unwrap_or(i64::MAX);

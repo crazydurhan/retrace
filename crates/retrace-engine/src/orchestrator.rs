@@ -24,6 +24,7 @@ use retrace_media::ClipMuxer;
 use tokio::sync::{broadcast, watch};
 
 use crate::filename::unique_clip_path;
+use crate::match_recorder::{self, MATCHES_FOLDER, MatchRecorder};
 
 /// Capacity of the internal [`EngineEvent`] broadcast bus shared across all connected IPC clients.
 const EVENT_BUS_CAPACITY: usize = 256;
@@ -31,8 +32,16 @@ const EVENT_BUS_CAPACITY: usize = 256;
 /// Age from which an unfinished file is certainly not being written any more.
 const LEFTOVER_MIN_AGE: Duration = Duration::from_secs(3_600);
 
+/// How long the end of the engine waits for the file of a match.
+const CLOSE_MATCH_WITHIN: Duration = Duration::from_secs(10);
+
 /// The disk is almost full when two of the largest clips do not fit, but never above this.
 const MAX_LOW_SPACE_MB: u64 = 4 * 1024;
+
+/// Free space below which the disk is almost full, when a clip can take `max_clip_mb`.
+pub(crate) fn low_space_bytes(max_clip_mb: u32) -> u64 {
+    (u64::from(max_clip_mb) * 2).min(MAX_LOW_SPACE_MB) * 1024 * 1024
+}
 
 /// Enumerated local graphics, encoder, monitor, and audio hardware capabilities.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -210,6 +219,7 @@ struct ClipPart {
 
 struct EngineState {
     ring_buffer: Arc<Mutex<ReplayRingBuffer>>,
+    matches: MatchRecorder,
     gallery: Arc<Mutex<GalleryStore>>,
     config: Arc<RwLock<RetraceConfig>>,
     config_path: PathBuf,
@@ -398,6 +408,7 @@ impl EngineState {
 
     fn stop_buffer_locked(&self) -> Result<(), RetraceError> {
         self.hardware.stop_buffer()?;
+        self.matches.end_match();
         {
             let mut rb = self.ring_buffer.lock().unwrap_or_else(|e| e.into_inner());
             rb.clear();
@@ -509,8 +520,7 @@ impl EngineState {
         let Some(free) = self.hardware.free_bytes(&dir) else {
             return;
         };
-        let needed = (u64::from(max_clip_mb) * 2).min(MAX_LOW_SPACE_MB) * 1024 * 1024;
-        let low = free < needed;
+        let low = free < low_space_bytes(max_clip_mb);
         if self.low_space_reported.swap(low, Ordering::Relaxed) || !low {
             return;
         }
@@ -715,6 +725,7 @@ impl EngineHandle {
             .ring_buffer
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        self.state.matches.video(&pkt, &rb);
         rb.push_video(pkt);
     }
 
@@ -725,6 +736,7 @@ impl EngineHandle {
             .ring_buffer
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        self.state.matches.audio(&pkt, &rb);
         rb.push_audio(pkt);
     }
 
@@ -736,6 +748,7 @@ impl EngineHandle {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         rb.update_extradata(extradata);
+        self.state.matches.streams_changed(&rb);
     }
 
     /// Updates active audio track metadata on the replay ring buffer.
@@ -746,6 +759,12 @@ impl EngineHandle {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         rb.update_audio_tracks(tracks);
+        self.state.matches.streams_changed(&rb);
+    }
+
+    /// Says which game runs, if whole games are to be recorded. The match ends with the game.
+    pub fn set_running_game(&self, name: Option<&str>) {
+        self.state.matches.set_game(name);
     }
 
     /// Clears all buffered packets from the replay ring buffer.
@@ -983,7 +1002,10 @@ impl EngineHandle {
                 tracing::info!(dir = %dir.display(), removed, "removed unfinished files");
             }
         }
-        store.sync_directory(&output_dir)
+        let report = store.sync_directory(&output_dir)?;
+        let being_written = self.state.matches.being_written();
+        store.sync_matches(&output_dir.join(MATCHES_FOLDER), &being_written)?;
+        Ok(report)
     }
 
     /// Subscribes to live [`EngineEvent`] broadcasts.
@@ -1054,10 +1076,19 @@ impl EngineOrchestrator {
             ..EngineTelemetry::default()
         };
 
+        let gallery = Arc::new(Mutex::new(gallery));
+        let config = Arc::new(RwLock::new(options.config));
+        let matches = MatchRecorder::new(match_recorder::Host {
+            config: Arc::clone(&config),
+            gallery: Arc::clone(&gallery),
+            notifier: Arc::clone(&options.notifier),
+            hardware: Arc::clone(&options.hardware),
+        });
         let state = Arc::new(EngineState {
             ring_buffer: Arc::new(Mutex::new(ring_buffer)),
-            gallery: Arc::new(Mutex::new(gallery)),
-            config: Arc::new(RwLock::new(options.config)),
+            matches,
+            gallery,
+            config,
             config_path: options.config_path,
             notifier: options.notifier,
             hardware: options.hardware,
@@ -1159,6 +1190,20 @@ impl EngineOrchestrator {
         let _ = ticker_task.await;
         for task in client_tasks {
             let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+        }
+        // A match that is cut off plays too, so a stuck disk does not hold up the end for long.
+        // It has a thread of its own because the runtime would wait for one of its threads.
+        let state = Arc::clone(&self.state);
+        let (tell, closed) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            state.matches.close();
+            let _ = tell.send(());
+        });
+        if tokio::time::timeout(CLOSE_MATCH_WITHIN, closed)
+            .await
+            .is_err()
+        {
+            tracing::warn!("the match is not complete, ending anyway");
         }
         Ok(())
     }

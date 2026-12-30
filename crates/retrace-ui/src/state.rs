@@ -563,6 +563,17 @@ impl UiAppState {
         facts
     }
 
+    /// Space that an hour of recording takes on the disk, measured from the replay. It needs a few
+    /// seconds to say anything.
+    pub fn gb_per_hour(&self) -> Option<u64> {
+        let tel = &self.telemetry;
+        if tel.buffered_secs.is_nan() || tel.buffered_secs < 10.0 {
+            return None;
+        }
+        let gb = f64::from(tel.buffer_ram_mb / tel.buffered_secs) * 3_600.0 / 1_024.0;
+        Some(rounded_non_negative_u64(gb as f32).max(1))
+    }
+
     /// Returns the configured primary save-replay hotkey chord (e.g. `"Ctrl+Alt+R"`).
     #[inline]
     pub fn save_hotkey(&self) -> &str {

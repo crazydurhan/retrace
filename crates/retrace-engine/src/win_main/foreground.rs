@@ -114,7 +114,7 @@ pub(super) fn window_app_name(hwnd: HWND) -> Option<String> {
     None
 }
 
-/// Starts and stops recording with games while the user wants that.
+/// Starts and stops recording with games, and records whole games, while the user wants that.
 pub(super) async fn record_in_games(handle: EngineHandle) {
     let mut shutdown = handle.subscribe_shutdown();
     let mut ticks = tokio::time::interval(game_watch::POLL_INTERVAL);
@@ -126,8 +126,18 @@ pub(super) async fn record_in_games(handle: EngineHandle) {
             _ = shutdown.changed() => return,
             _ = ticks.tick() => {}
         }
-        if !handle.get_config().general.record_in_games {
+        let (follows, records_matches) = {
+            let config = handle.get_config();
+            let matches = config.match_recording.enabled;
+            (config.general.record_in_games, matches)
+        };
+        if !follows {
             watch = GameWatch::default();
+        }
+        if !records_matches {
+            handle.set_running_game(None);
+        }
+        if !follows && !records_matches {
             continue;
         }
         let mut looking = finder.take().unwrap_or_default();
@@ -140,9 +150,15 @@ pub(super) async fn record_in_games(handle: EngineHandle) {
             continue;
         };
         finder = Some(looked);
+        if records_matches {
+            handle.set_running_game(running.as_ref().map(|game| game.name()));
+        }
+        if !follows {
+            continue;
+        }
         // Checked after the lookup, so a manual start or stop in the meantime counts.
         let recording = handle.get_status().state != ReplayState::Stopped;
-        let result = match watch.update(Instant::now(), running, recording) {
+        let result = match watch.update(Instant::now(), running.map(|game| game.pid), recording) {
             Some(WatchAction::Start) => {
                 tracing::info!("a game started, recording");
                 handle.start_buffer_async().await

@@ -178,7 +178,13 @@ pub(crate) fn init_schema(conn: &Connection) -> Result<(), RetraceError> {
             recorded INTEGER NOT NULL DEFAULT 0,
             kept INTEGER NOT NULL DEFAULT 0,
             named INTEGER NOT NULL DEFAULT 0,
-            auto_kills INTEGER NOT NULL DEFAULT 0
+            auto_kills INTEGER NOT NULL DEFAULT 0,
+            full_match INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE TABLE IF NOT EXISTS unfinished_matches (
+            file_path TEXT PRIMARY KEY,
+            app_name TEXT NOT NULL
         );
 
         CREATE INDEX IF NOT EXISTS idx_clips_created_at
@@ -190,7 +196,7 @@ pub(crate) fn init_schema(conn: &Connection) -> Result<(), RetraceError> {
     .map_err(|err| sqlite_err("failed to initialize gallery schema", err))?;
 
     // Databases from older versions lack these.
-    for column in ["recorded", "kept", "named", "auto_kills"] {
+    for column in ["recorded", "kept", "named", "auto_kills", "full_match"] {
         if has_column(conn, column)? {
             continue;
         }
@@ -229,6 +235,67 @@ pub(crate) fn mark_recorded(
     )
     .map_err(|err| sqlite_err("failed to mark clip as recorded", err))?;
     Ok(())
+}
+
+/// Marks a clip as the recording of a whole game that the recorder wrote.
+pub(crate) fn mark_match(conn: &Connection, id: i64) -> Result<(), RetraceError> {
+    conn.execute(
+        "UPDATE clips SET recorded = 1, full_match = 1 WHERE id = ?1",
+        params![id],
+    )
+    .map_err(|err| sqlite_err("failed to mark clip as a match", err))?;
+    Ok(())
+}
+
+/// Counts everything whose path starts with `folder` as a match, whoever wrote it.
+pub(crate) fn mark_folder_as_matches(conn: &Connection, folder: &str) -> Result<(), RetraceError> {
+    conn.execute(
+        "UPDATE clips SET full_match = 1
+         WHERE full_match = 0 AND substr(file_path, 1, length(?1)) = ?1",
+        params![folder],
+    )
+    .map_err(|err| sqlite_err("failed to mark matches", err))?;
+    Ok(())
+}
+
+/// Remembers a match that is being written.
+pub(crate) fn add_unfinished_match(
+    conn: &Connection,
+    file_path: &str,
+    app_name: &str,
+) -> Result<(), RetraceError> {
+    conn.execute(
+        "INSERT OR REPLACE INTO unfinished_matches (file_path, app_name) VALUES (?1, ?2)",
+        params![file_path, app_name],
+    )
+    .map_err(|err| sqlite_err("failed to remember a match", err))?;
+    Ok(())
+}
+
+/// Forgets a match that is complete or gone.
+pub(crate) fn remove_unfinished_match(
+    conn: &Connection,
+    file_path: &str,
+) -> Result<(), RetraceError> {
+    conn.execute(
+        "DELETE FROM unfinished_matches WHERE file_path = ?1",
+        params![file_path],
+    )
+    .map_err(|err| sqlite_err("failed to forget a match", err))?;
+    Ok(())
+}
+
+/// Returns the path and app of every match whose end was not written.
+pub(crate) fn unfinished_matches(conn: &Connection) -> Result<Vec<(String, String)>, RetraceError> {
+    let context = "failed to list unfinished matches";
+    let mut stmt = conn
+        .prepare("SELECT file_path, app_name FROM unfinished_matches ORDER BY file_path")
+        .map_err(|err| sqlite_err(context, err))?;
+    let rows = stmt
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .map_err(|err| sqlite_err(context, err))?;
+    rows.collect::<Result<_, _>>()
+        .map_err(|err| sqlite_err(context, err))
 }
 
 /// Protects a clip from automatic deletion, or stops protecting it.
@@ -279,23 +346,37 @@ pub(crate) fn rename_clip(
     change.commit().map_err(failed)
 }
 
-/// Returns `(id, file_path, size_bytes)` of recorded clips that are not kept, oldest first: either
-/// those that the user saved, or the `automatic` ones that the user has not named either.
+/// Recordings that share a limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LimitedKind {
+    /// Clips that the user saved.
+    Saved,
+    /// Clips that were saved without a key press and that the user has not named.
+    Automatic,
+    /// Recordings of whole games.
+    Match,
+}
+
+/// Returns `(id, file_path, size_bytes)` of recordings of one kind that are not kept, oldest first.
 pub(crate) fn oldest_recorded(
     conn: &Connection,
-    automatic: bool,
+    kind: LimitedKind,
 ) -> Result<Vec<(i64, PathBuf, u64)>, RetraceError> {
     let context = "failed to list recorded clips";
+    let of_kind = match kind {
+        LimitedKind::Saved => "full_match = 0 AND auto_kills = 0",
+        LimitedKind::Automatic => "full_match = 0 AND auto_kills > 0 AND named = 0",
+        LimitedKind::Match => "full_match = 1",
+    };
     let mut stmt = conn
-        .prepare(
+        .prepare(&format!(
             "SELECT id, file_path, size_bytes FROM clips
-             WHERE recorded = 1 AND kept = 0
-                AND CASE WHEN ?1 THEN auto_kills > 0 AND named = 0 ELSE auto_kills = 0 END
-             ORDER BY created_at_unix ASC, id ASC",
-        )
+             WHERE recorded = 1 AND kept = 0 AND {of_kind}
+             ORDER BY created_at_unix ASC, id ASC"
+        ))
         .map_err(|err| sqlite_err(context, err))?;
     let rows = stmt
-        .query_map(params![automatic], |row| {
+        .query_map([], |row| {
             let path: String = row.get(1)?;
             let size: i64 = row.get(2)?;
             Ok((row.get(0)?, PathBuf::from(path), size.max(0) as u64))
@@ -497,10 +578,14 @@ pub(crate) fn delete_clip_row(conn: &Connection, id: i64) -> Result<bool, Retrac
     Ok(affected > 0)
 }
 
-/// Returns the total number of rows in `clips`.
+/// Returns the number of clips, without matches.
 pub(crate) fn count_clips(conn: &Connection) -> Result<usize, RetraceError> {
     let count: i64 = conn
-        .query_row("SELECT COUNT(*) FROM clips", [], |row| row.get(0))
+        .query_row(
+            "SELECT COUNT(*) FROM clips WHERE full_match = 0",
+            [],
+            |row| row.get(0),
+        )
         .map_err(|err| sqlite_err("failed to count indexed clips", err))?;
     usize::try_from(count).map_err(|err| {
         RetraceError::Gallery(format!("clip count '{count}' out of usize range: {err}"))
@@ -511,7 +596,7 @@ pub(crate) fn count_clips(conn: &Connection) -> Result<usize, RetraceError> {
 pub(crate) fn count_automatic(conn: &Connection) -> Result<u64, RetraceError> {
     let count: i64 = conn
         .query_row(
-            "SELECT COUNT(*) FROM clips WHERE auto_kills > 0",
+            "SELECT COUNT(*) FROM clips WHERE full_match = 0 AND auto_kills > 0",
             [],
             |row| row.get(0),
         )
@@ -527,7 +612,7 @@ pub(crate) fn list_apps(conn: &Connection) -> Result<Vec<(String, u64)>, Retrace
         .prepare(
             "SELECT MIN(app_name), COUNT(*)
              FROM clips
-             WHERE TRIM(app_name) != ''
+             WHERE TRIM(app_name) != '' AND full_match = 0
              GROUP BY app_name COLLATE NOCASE
              ORDER BY app_name COLLATE NOCASE",
         )

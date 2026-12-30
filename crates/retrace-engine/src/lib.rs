@@ -9,6 +9,7 @@ pub mod crash_restart;
 pub mod filename;
 pub mod game_watch;
 pub mod hotkey;
+mod match_recorder;
 pub mod mic_mute;
 pub mod orchestrator;
 pub mod pipeline_health;
@@ -25,6 +26,7 @@ pub use filename::{FALLBACK_APP_NAME, render_clip_filename, render_clip_stem, un
 pub use hotkey::{
     HotkeyAction, HotkeyChord, HotkeyEvent, HotkeyKey, HotkeyModifiers, parse_hotkey_chord,
 };
+pub use match_recorder::MATCHES_FOLDER;
 pub use orchestrator::{
     EngineHandle, EngineHardwareProvider, EngineOrchestrator, EngineOrchestratorOptions,
     HardwareInventory, NullHardwareProvider, SavedReplayInfo,

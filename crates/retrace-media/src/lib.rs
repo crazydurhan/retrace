@@ -24,6 +24,7 @@ mod fit;
 #[cfg(feature = "ffmpeg")]
 mod join;
 pub mod muxer;
+pub mod recording;
 #[cfg(feature = "ffmpeg")]
 mod reencode;
 pub mod thumbnail;
@@ -34,6 +35,7 @@ pub use fit::longest_that_fits_ms;
 #[cfg(feature = "ffmpeg")]
 pub use join::join_clips;
 pub use muxer::{ClipMuxer, SavedClipMeta};
+pub use recording::RecordingFile;
 pub use thumbnail::Thumbnailer;
 pub use trimmer::{AudioExportMode, LosslessTrimmer, TrimProgress, TrimResult, TrimVideo};
 
@@ -86,10 +88,7 @@ impl TempFileGuard {
     /// [`Self::commit`] cannot leave an empty or damaged file under the final name.
     #[cfg(feature = "ffmpeg")]
     pub(crate) fn flush_to_disk(&self) {
-        let file = std::fs::OpenOptions::new().write(true).open(&self.tmp_path);
-        if let Err(err) = file.and_then(|file| file.sync_all()) {
-            tracing::warn!(path = %self.tmp_path.display(), error = %err, "file not flushed");
-        }
+        flush_to_disk(&self.tmp_path);
     }
 
     /// Gives the staged temporary file its final name.
@@ -106,6 +105,14 @@ impl TempFileGuard {
         // After a copy the temporary file is still there.
         self.committed = !self.tmp_path.exists();
         Ok(())
+    }
+}
+
+/// Makes sure that the content of a file is on the disk and not only on its way there.
+pub(crate) fn flush_to_disk(path: &Path) {
+    let file = std::fs::OpenOptions::new().write(true).open(path);
+    if let Err(err) = file.and_then(|file| file.sync_all()) {
+        tracing::warn!(path = %path.display(), error = %err, "file not flushed");
     }
 }
 

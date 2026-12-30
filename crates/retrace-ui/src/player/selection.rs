@@ -69,6 +69,7 @@ impl ClipsFilterState {
             automatic: self.group == ClipGroup::Automatic,
             limit: usize::MAX,
             offset: 0,
+            matches: false,
         }
     }
 }

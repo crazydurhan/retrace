@@ -1015,3 +1015,95 @@ fn damage_inside_the_gallery_is_found() {
     assert!(rebuilt);
     assert_eq!(store.count().unwrap(), 0);
 }
+
+#[cfg(feature = "ffmpeg")]
+#[test]
+fn matches_are_kept_apart_from_clips_and_have_a_limit_of_their_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let clips = dir.path().join("clips");
+    let matches = clips.join("Matches");
+    std::fs::create_dir_all(&matches).unwrap();
+    let mut store =
+        GalleryStore::open(&dir.path().join("gallery.db"), &dir.path().join("thumbs")).unwrap();
+
+    let clip = ffmpeg_fixtures::write_small_fixture_mp4(&clips, "2026-12-22_20-00-00_Game.mp4");
+    store.register_recorded_clip(&clip, "Game").unwrap();
+    let saved: Vec<_> = (1..4)
+        .map(|minute| {
+            let name = format!("2026-12-22_20-{minute:02}-00_Game.mp4");
+            let path = ffmpeg_fixtures::write_small_fixture_mp4(&matches, &name);
+            let id = store.register_match(&path, "Shooter").unwrap().id;
+            (path, id)
+        })
+        .collect();
+
+    // The Clips page shows none of them, and counts none.
+    let shown = store.query(&GalleryFilter::default()).unwrap();
+    assert_eq!(shown.len(), 1);
+    assert_eq!(store.count().unwrap(), 1);
+    assert_eq!(store.list_apps().unwrap(), [("Game".to_string(), 1)]);
+    let only_matches = GalleryFilter {
+        matches: true,
+        ..GalleryFilter::default()
+    };
+    assert_eq!(store.query(&only_matches).unwrap().len(), 3);
+
+    // Neither limit touches what the other one is for.
+    let none = dir.path();
+    assert_eq!(store.delete_oldest_recorded(0, none).unwrap(), 1);
+    assert_eq!(store.query(&only_matches).unwrap().len(), 3);
+    store.set_kept(saved[0].1, true).unwrap();
+    let size = std::fs::metadata(&saved[1].0).unwrap().len();
+    assert_eq!(store.delete_oldest_matches(size).unwrap(), 1);
+    let left: Vec<_> = saved.iter().map(|(path, _)| path.exists()).collect();
+    assert_eq!(left, [true, false, true]);
+}
+
+#[cfg(feature = "ffmpeg")]
+#[test]
+fn matches_that_a_crash_interrupted_are_found_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let matches = dir.path().join("Matches");
+    std::fs::create_dir_all(&matches).unwrap();
+    let mut store =
+        GalleryStore::open(&dir.path().join("gallery.db"), &dir.path().join("thumbs")).unwrap();
+    let interrupted =
+        ffmpeg_fixtures::write_small_fixture_mp4(&matches, "2026-12-22_20-00-00_a.mp4");
+    let current = ffmpeg_fixtures::write_small_fixture_mp4(&matches, "2026-12-22_20-01-00_b.mp4");
+    let copied = ffmpeg_fixtures::write_small_fixture_mp4(&matches, "2026-12-22_20-02-00_c.mp4");
+    store.match_begun(&interrupted, "Shooter").unwrap();
+    store.match_begun(&current, "Shooter").unwrap();
+    // It ended before anything was written.
+    store
+        .match_begun(&matches.join("gone.mp4"), "Shooter")
+        .unwrap();
+
+    let only_matches = GalleryFilter {
+        matches: true,
+        ..GalleryFilter::default()
+    };
+    for _ in 0..2 {
+        let being_written = [current.clone()].into();
+        store.sync_matches(&matches, &being_written).unwrap();
+        let found = store.query(&only_matches).unwrap();
+        let names: Vec<_> = found
+            .iter()
+            .map(|clip| (clip.file_name.as_str(), clip.app_name.as_str()))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ("2026-12-22_20-02-00_c.mp4", "c"),
+                ("2026-12-22_20-00-00_a.mp4", "Shooter")
+            ]
+        );
+    }
+
+    // Someone put the third file there, so it is not Retrace's to delete.
+    assert_eq!(store.delete_oldest_matches(0).unwrap(), 1);
+    assert!(!interrupted.exists() && copied.exists());
+
+    store.register_match(&current, "Shooter").unwrap();
+    store.sync_matches(&matches, &Default::default()).unwrap();
+    assert_eq!(store.query(&only_matches).unwrap().len(), 2);
+}

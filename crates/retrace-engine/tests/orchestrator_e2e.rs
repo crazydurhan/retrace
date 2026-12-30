@@ -1833,3 +1833,196 @@ async fn dota_2_kills_save_a_clip_next_to_cs2() {
         .unwrap();
     env.shutdown().await;
 }
+
+#[cfg(feature = "ffmpeg")]
+impl TestEngineHarness {
+    /// Matches in the gallery, oldest first.
+    fn matches(&self) -> Vec<retrace_gallery::ClipRecord> {
+        let store = GalleryStore::open(&self.gallery_db_path, &self.thumb_cache_dir).unwrap();
+        let filter = retrace_gallery::GalleryFilter {
+            matches: true,
+            ..Default::default()
+        };
+        let mut matches = store.query(&filter).unwrap();
+        matches.sort_by_key(|clip| clip.id);
+        matches
+    }
+
+    fn infos(&self) -> Vec<(String, String)> {
+        self.notifier.infos.lock().unwrap().clone()
+    }
+
+    /// Feeds two seconds of video for each of these starts, which are in seconds.
+    fn feed_pairs(&self, starts: &[i64]) {
+        for start in starts {
+            self.feed_seconds_at(start * 1_000_000, 2);
+        }
+    }
+}
+
+#[cfg(feature = "ffmpeg")]
+#[tokio::test]
+async fn a_whole_game_is_recorded_next_to_the_replay() {
+    let env = TestEngineHarness::start_with_mock_h264_aac_stream().await;
+    env.feed_pairs(&[10]);
+    env.handle.set_running_game(Some("Shooter"));
+    env.feed_pairs(&[12, 14, 16, 18, 20]);
+    let clip = env.handle.trigger_save_replay(Some(2)).await.unwrap();
+    env.handle.set_running_game(None);
+    env.feed_pairs(&[22]);
+    wait_until("the end of the match", || !env.infos().is_empty()).await;
+
+    let matches = env.matches();
+    assert_eq!(matches.len(), 1);
+    let game = &matches[0];
+    assert_eq!((game.app_name.as_str(), game.recorded), ("Shooter", true));
+    assert!(
+        (9_500..10_500).contains(&game.duration_ms),
+        "{} ms",
+        game.duration_ms
+    );
+    assert_eq!(game.audio_track_names, ["Oyun"]);
+    assert_eq!(
+        game.file_path.parent().unwrap().file_name().unwrap(),
+        "Matches"
+    );
+    assert_eq!(
+        game.file_path.parent().unwrap().parent(),
+        std::fs::canonicalize(&clip.path).unwrap().parent()
+    );
+    assert_eq!(env.gallery_count(), 1, "only the clip");
+    let (title, text) = &env.infos()[0];
+    assert_eq!(title, "Match recorded");
+    assert!(text.starts_with("Shooter, 10 s, "), "{text}");
+    assert_eq!(env.notifier.error_notifications(), []);
+    env.shutdown().await;
+}
+
+#[cfg(feature = "ffmpeg")]
+#[tokio::test]
+async fn a_match_goes_on_in_a_new_file_when_the_picture_changes_or_pauses() {
+    let env = TestEngineHarness::start_with_mock_h264_aac_stream().await;
+    env.handle.set_running_game(Some("Shooter"));
+    env.feed_pairs(&[10, 12]);
+    // The screen was locked for half a minute.
+    env.feed_pairs(&[44, 46, 48]);
+    let mut other = build_h264_aac_fixture().video_extradata.clone();
+    other.fps_num = 60;
+    env.handle.update_video_extradata(other);
+    env.feed_pairs(&[50, 52]);
+    // Too short to be worth a file.
+    env.feed_pairs(&[90]);
+    env.handle.stop_buffer().unwrap();
+    wait_until("the end of the match", || !env.infos().is_empty()).await;
+
+    let lengths: Vec<_> = env
+        .matches()
+        .iter()
+        .map(|part| (part.duration_ms + 500) / 1_000)
+        .collect();
+    assert_eq!(lengths, [4, 6, 4]);
+    assert_eq!(env.infos().len(), 1, "told once for all parts");
+
+    // The game still runs, so recording again means a match again.
+    env.feed_pairs(&[100, 102]);
+    env.handle.set_running_game(None);
+    wait_until("the second end", || env.infos().len() == 2).await;
+    assert_eq!(env.matches().len(), 4);
+    env.shutdown().await;
+}
+
+#[cfg(feature = "ffmpeg")]
+#[tokio::test]
+async fn a_disk_that_is_too_slow_ends_the_match_but_not_the_replay() {
+    let env = TestEngineHarness::start_with_mock_h264_aac_stream().await;
+    env.handle.set_running_game(Some("Shooter"));
+    env.feed_pairs(&[10, 12]);
+    // More at once than any disk has to keep up with.
+    env.handle.push_video_packet(EncodedVideoPacket::new(
+        vec![0; 200 << 20],
+        ClockUs(14_000_000),
+        ClockUs(14_000_000),
+        33_333,
+        false,
+    ));
+    let errors = || env.notifier.error_notifications();
+    wait_until("the message", || !errors().is_empty()).await;
+    assert_eq!(errors()[0].0, "Match recording stopped");
+    assert_eq!(env.matches().len(), 1, "what came before is kept");
+
+    env.feed_pairs(&[15, 17]);
+    env.handle.trigger_save_replay(Some(2)).await.unwrap();
+    env.handle.set_running_game(None);
+    env.handle.set_running_game(Some("Shooter"));
+    env.feed_pairs(&[19, 21]);
+    env.handle.set_running_game(None);
+    wait_until("the next game", || !env.infos().is_empty()).await;
+    assert_eq!(env.matches().len(), 2, "nothing more of the first game");
+    assert_eq!(errors().len(), 1);
+    env.shutdown().await;
+}
+
+#[cfg(feature = "ffmpeg")]
+#[tokio::test]
+async fn an_almost_full_disk_is_left_to_the_clips() {
+    let disk = Arc::new(Disk((100 << 30).into()));
+    let env =
+        TestEngineHarness::start_with_options(ContainerFormat::Fmp4, "", Some(disk.clone()), None)
+            .await;
+    let errors = || env.notifier.error_notifications();
+    env.handle.set_running_game(Some("Shooter"));
+    env.feed_pairs(&[10, 12, 14]);
+    wait_until("the file", || {
+        std::fs::read_dir(env._temp.path().join("clips/Matches")).is_ok()
+    })
+    .await;
+    // The replay may take 256 MB here. Two of them fit twice, but not much longer.
+    disk.0
+        .store(1000 << 20, std::sync::atomic::Ordering::Relaxed);
+    env.feed_pairs(&[16, 18, 20, 22, 24, 26]);
+    wait_until("the message", || !errors().is_empty()).await;
+    assert_eq!(errors()[0].0, "Match recording stopped");
+    assert!(errors()[0].1.contains("1000.0 MB"), "{:?}", errors());
+    assert_eq!(env.matches().len(), 1);
+
+    // Nothing is even started now.
+    env.handle.set_running_game(Some("Racer"));
+    env.feed_pairs(&[28, 30]);
+    wait_until("the second message", || errors().len() == 2).await;
+    assert_eq!(env.matches().len(), 1);
+    env.shutdown().await;
+}
+
+#[cfg(feature = "ffmpeg")]
+#[tokio::test]
+async fn a_match_is_complete_when_the_engine_ends() {
+    let env = TestEngineHarness::start_with_mock_h264_aac_stream().await;
+    env.handle.set_running_game(Some("Shooter"));
+    env.feed_pairs(&[10, 12, 14]);
+    env.handle.request_shutdown();
+    let mut env = env;
+    tokio::time::timeout(Duration::from_secs(10), &mut env.server_task)
+        .await
+        .expect("ends")
+        .unwrap();
+    env.feed_pairs(&[16, 18]);
+
+    let matches = env.matches();
+    assert_eq!(matches.len(), 1);
+    assert!(matches[0].duration_ms > 5_500);
+}
+
+#[cfg(feature = "ffmpeg")]
+#[tokio::test]
+async fn a_match_that_a_crash_interrupted_is_added_later() {
+    let env = TestEngineHarness::start_with_mock_h264_aac_stream().await;
+    env.feed_pairs(&[10]);
+    let clip = env.handle.trigger_save_replay(Some(2)).await.unwrap();
+    let left = clip.path.parent().unwrap().join("Matches/left.mp4");
+    std::fs::create_dir_all(left.parent().unwrap()).unwrap();
+    std::fs::copy(&clip.path, &left).unwrap();
+    env.handle.sync_gallery().unwrap();
+    assert_eq!(env.matches().len(), 1);
+    assert_eq!(env.gallery_count(), 1);
+    env.shutdown().await;
+}

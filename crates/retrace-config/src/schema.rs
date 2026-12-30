@@ -58,6 +58,8 @@ pub struct RetraceConfig {
     pub notifications: NotificationConfig,
     /// Clips that are saved without a key press.
     pub auto_clips: AutoClipsConfig,
+    /// Recordings of whole games.
+    pub match_recording: MatchRecordingConfig,
 }
 
 impl Default for RetraceConfig {
@@ -74,6 +76,7 @@ impl Default for RetraceConfig {
             hotkeys: HotkeyConfig::default(),
             notifications: NotificationConfig::default(),
             auto_clips: AutoClipsConfig::default(),
+            match_recording: MatchRecordingConfig::default(),
         }
     }
 }
@@ -102,6 +105,25 @@ impl Default for AutoClipsConfig {
             dota2: false,
             dota2_min_kills: 3,
             max_gb: 10,
+        }
+    }
+}
+
+/// Recording of whole games to the disk, next to the replay in memory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MatchRecordingConfig {
+    /// Record every game from start to end.
+    pub enabled: bool,
+    /// Space for matches in GB. Over it, the oldest is deleted. `0` is no limit.
+    pub max_gb: u32,
+}
+
+impl Default for MatchRecordingConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_gb: 50,
         }
     }
 }

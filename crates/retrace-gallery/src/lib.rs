@@ -4,6 +4,7 @@
 //! [`GalleryStore`] persists clip metadata in a bundled SQLite database running in WAL mode so
 //! `retrace-engine` and `retrace-ui` can access the index concurrently without blocking gameplay.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use retrace_core::{RetraceError, sanitize_filename_component};
@@ -19,6 +20,8 @@ pub use scanner::{
     DEFAULT_THUMBNAIL_MAX_WIDTH, SyncReport, is_supported_clip_path, parse_app_name_from_filename,
     parse_timestamp_from_filename,
 };
+
+use db::LimitedKind;
 
 /// Indexed metadata for a single clip stored in the gallery SQLite database.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -112,7 +115,12 @@ impl GalleryStore {
     /// - Prunes DB entries under `clips_dir` whose files no longer exist on disk, deleting their
     ///   orphaned cached thumbnail files.
     pub fn sync_directory(&mut self, clips_dir: &Path) -> Result<SyncReport, RetraceError> {
-        scanner::sync_directory_impl(&mut self.conn, &self.thumb_cache_dir, clips_dir)
+        scanner::sync_directory_impl(
+            &mut self.conn,
+            &self.thumb_cache_dir,
+            clips_dir,
+            &HashSet::new(),
+        )
     }
 
     /// Probes, generates a cached JPEG thumbnail for, and registers (or updates) a single clip
@@ -190,6 +198,68 @@ impl GalleryStore {
         })
     }
 
+    /// Remembers the recording of a whole game that is about to be written to `path`, so that
+    /// [`Self::sync_matches`] finds it if its end is never written.
+    pub fn match_begun(&self, path: &Path, app_name: &str) -> Result<(), RetraceError> {
+        let path = scanner::path_to_utf8(&scanner::canonicalize_clean(path))?;
+        db::add_unfinished_match(&self.conn, &path, app_name)
+    }
+
+    /// Registers the recording of a whole game that the recorder just finished. It is no clip:
+    /// [`Self::query`] returns it only when asked for matches, and it counts toward the limit of
+    /// [`Self::delete_oldest_matches`].
+    pub fn register_match(
+        &mut self,
+        path: &Path,
+        app_name: &str,
+    ) -> Result<ClipRecord, RetraceError> {
+        let record = self.register_clip(path, app_name)?;
+        db::mark_match(&self.conn, record.id)?;
+        let path = scanner::path_to_utf8(&record.file_path)?;
+        db::remove_unfinished_match(&self.conn, &path)?;
+        Ok(ClipRecord {
+            recorded: true,
+            ..record
+        })
+    }
+
+    /// Brings the index of matches up to date with their folder. That adds those whose end was
+    /// never written because of a crash, but not those that are still `being_written`.
+    pub fn sync_matches(
+        &mut self,
+        folder: &Path,
+        being_written: &HashSet<PathBuf>,
+    ) -> Result<(), RetraceError> {
+        let skipped: HashSet<PathBuf> = being_written
+            .iter()
+            .map(|path| scanner::canonicalize_clean(path))
+            .collect();
+        for (path, app_name) in db::unfinished_matches(&self.conn)? {
+            let file = PathBuf::from(&path);
+            if skipped.contains(&file) {
+                continue;
+            }
+            if scanner::is_clip_missing_on_disk(&file) {
+                db::remove_unfinished_match(&self.conn, &path)?;
+            } else if let Err(err) = self.register_match(&file, &app_name) {
+                // Nothing in it can be played.
+                tracing::warn!(path, error = %err, "interrupted match not added");
+                db::remove_unfinished_match(&self.conn, &path)?;
+            } else {
+                tracing::info!(path, "interrupted match added");
+            }
+        }
+        if folder.is_dir() {
+            let folder = scanner::canonicalize_clean(folder);
+            let (conn, thumbs) = (&mut self.conn, &self.thumb_cache_dir);
+            scanner::sync_directory_impl(conn, thumbs, &folder, &skipped)?;
+            // With the separator at its end, so that no other folder starts like it.
+            let within = scanner::path_to_utf8(&folder.join(""))?;
+            db::mark_folder_as_matches(&self.conn, &within)?;
+        }
+        Ok(())
+    }
+
     /// Gives a clip and its file a name, which may have a number added if it is taken. Characters
     /// that a file name cannot have are left out. `created_at_unix` replaces the old time, which
     /// can be local time if it came from the old file name.
@@ -250,7 +320,7 @@ impl GalleryStore {
         max_bytes: u64,
         newest: &Path,
     ) -> Result<usize, RetraceError> {
-        self.delete_oldest(max_bytes, newest, false)
+        self.delete_oldest(max_bytes, Some(newest), LimitedKind::Saved)
     }
 
     /// Like [`Self::delete_oldest_recorded`], but for clips that were saved without a key press.
@@ -260,19 +330,25 @@ impl GalleryStore {
         max_bytes: u64,
         newest: &Path,
     ) -> Result<usize, RetraceError> {
-        self.delete_oldest(max_bytes, newest, true)
+        self.delete_oldest(max_bytes, Some(newest), LimitedKind::Automatic)
+    }
+
+    /// Like [`Self::delete_oldest_recorded`], but for recordings of whole games. None is spared
+    /// for being the newest.
+    pub fn delete_oldest_matches(&mut self, max_bytes: u64) -> Result<usize, RetraceError> {
+        self.delete_oldest(max_bytes, None, LimitedKind::Match)
     }
 
     fn delete_oldest(
         &mut self,
         max_bytes: u64,
-        newest: &Path,
-        automatic: bool,
+        newest: Option<&Path>,
+        kind: LimitedKind,
     ) -> Result<usize, RetraceError> {
-        let newest = scanner::canonicalize_clean(newest);
+        let newest = newest.map(scanner::canonicalize_clean);
         // Files on a disconnected drive take no space here, and a file with another size has been
         // replaced since it was indexed.
-        let clips: Vec<_> = db::oldest_recorded(&self.conn, automatic)?
+        let clips: Vec<_> = db::oldest_recorded(&self.conn, kind)?
             .into_iter()
             .filter(|(_, path, size)| {
                 std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() == *size)
@@ -284,7 +360,7 @@ impl GalleryStore {
             if total <= max_bytes {
                 break;
             }
-            if path == newest {
+            if Some(&path) == newest.as_ref() {
                 continue;
             }
             self.delete_clip(id, true)?;
@@ -358,7 +434,7 @@ impl GalleryStore {
         Ok(())
     }
 
-    /// Returns the total number of indexed clips in the gallery.
+    /// Returns the number of indexed clips. Matches do not count.
     pub fn count(&self) -> Result<usize, RetraceError> {
         db::count_clips(&self.conn)
     }

@@ -10,7 +10,7 @@ use retrace_ui::trouble::Remedy;
 use crate::app::RetraceApp;
 use crate::views::widgets::{key, option, option_group};
 
-use super::rows::{change, field_row, input_field_box, section, space_limit};
+use super::rows::{change, field_row, input_field_box, section, setting_switch_row, space_limit};
 
 pub(super) fn render_replay_section(
     app: &RetraceApp,
@@ -93,6 +93,8 @@ pub(super) fn render_replay_section(
             )),
     );
 
+    out = out.child(match_section(app, cx));
+
     if adv {
         let mem_chips = [256u32, 512, 1024, 2048, 4096]
             .into_iter()
@@ -144,6 +146,57 @@ pub(super) fn render_replay_section(
         );
     }
 
+    out
+}
+
+/// Recording of whole games.
+fn match_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoElement + use<> {
+    let matches = &app.settings.draft.match_recording;
+    let per_hour = app.state.gb_per_hour().map_or_else(
+        || {
+            tr(
+                "Shown here while recording",
+                "Kayıt yapılırken burada görünür",
+            )
+            .to_string()
+        },
+        |gb| tr!("About {gb} GB", "Yaklaşık {gb} GB"),
+    );
+    let mut out = section(tr("Match recording", "Maç kaydı"))
+        .child(setting_switch_row(
+            "match-recording",
+            tr("Record whole matches", "Maçların tamamını kaydet"),
+            tr(
+                "While Retrace records, every game is also written to the disk, from start to end. The files are in the Matches folder inside your clips folder. The key saves clips as before.",
+                "Retrace kaydederken oyun baştan sona diske de yazılır. Dosyalar klip klasöründeki Matches klasöründe durur. Tuşla klip kaydetmek eskisi gibi çalışır.",
+            ),
+            matches.enabled,
+            cx,
+            |config| &mut config.match_recording.enabled,
+        ))
+        .child(field_row(
+            tr("Space per hour", "Saatte giden yer"),
+            Some(tr(
+                "Measured with your current settings. Fast games take more.",
+                "Şu anki ayarlarınla ölçülür. Hareketli oyunlar daha çok yer tutar.",
+            )),
+            None,
+            div().pt(px(7.0)).text_sm().child(per_hour),
+        ));
+    if matches.enabled {
+        let limit = Some(matches.max_gb).filter(|&gb| gb > 0);
+        out = out.child(field_row(
+            tr("Space for matches", "Maçlar için yer"),
+            Some(tr(
+                "Over the limit, the oldest matches are deleted for good, not to the Recycle Bin. Clips are not touched. When the disk is almost full, match recording stops.",
+                "Sınır aşılınca en eski maçlar kalıcı olarak silinir, Geri Dönüşüm Kutusu'na gitmez. Kliplere dokunulmaz. Disk dolmak üzereyse maç kaydı durur.",
+            )),
+            app.settings.field_error("match_recording.max_gb"),
+            space_limit("match-space-chip", limit, cx, |config, gb| {
+                config.match_recording.max_gb = gb.unwrap_or(0);
+            }),
+        ));
+    }
     out
 }
 

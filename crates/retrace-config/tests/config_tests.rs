@@ -889,3 +889,19 @@ fn automatic_clips_may_take_10_gb_until_the_user_says_otherwise() {
     let errors = validate_config(&cfg).unwrap_err();
     assert_eq!(errors[0].field, "auto_clips.max_gb");
 }
+
+#[test]
+fn whole_matches_are_recorded_only_when_wanted_and_may_take_50_gb() {
+    let mut cfg: RetraceConfig = toml::from_str("version = 1").unwrap();
+    assert!(!cfg.match_recording.enabled);
+    assert_eq!(cfg.match_recording.max_gb, 50);
+    // Without a limit. It has to survive being written to the file.
+    cfg.match_recording.max_gb = 0;
+    assert!(validate_config(&cfg).is_ok());
+    let text = toml::to_string(&cfg).unwrap();
+    let read: RetraceConfig = toml::from_str(&text).unwrap();
+    assert_eq!(read.match_recording.max_gb, 0);
+    cfg.match_recording.max_gb = 100_001;
+    let errors = validate_config(&cfg).unwrap_err();
+    assert_eq!(errors[0].field, "match_recording.max_gb");
+}

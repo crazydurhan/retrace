@@ -96,6 +96,26 @@ impl GameWatch {
     }
 }
 
+/// A game that runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunningGame {
+    /// Process ID.
+    pub pid: u32,
+    /// Full path of its program.
+    pub path: String,
+}
+
+impl RunningGame {
+    /// Name of the program, as clips have it too.
+    pub fn name(&self) -> &str {
+        let file = self.path.rsplit(['\\', '/']).next().unwrap_or(&self.path);
+        match file.rsplit_once('.') {
+            Some((name, _)) if !name.is_empty() => name,
+            _ => file,
+        }
+    }
+}
+
 /// Folders in which the shops install games, and nothing but games.
 const GAME_FOLDERS: [&str; 8] = [
     "\\steamapps\\common\\",
@@ -139,24 +159,24 @@ mod win_impl {
 
     use std::time::Instant;
 
-    use super::{LastLook, is_game_path};
+    use super::{LastLook, RunningGame, is_game_path};
 
     /// Finds the running game without opening it for more than its file name.
     #[derive(Debug, Default)]
     pub struct GameFinder {
         /// The game found last. It stays the current one in the background until it closes.
-        game: Option<(u32, String)>,
+        game: Option<RunningGame>,
         /// Foreground program that turned out not to be a game.
         other: LastLook<(u32, String)>,
     }
 
     impl GameFinder {
-        /// Process ID of the running game.
-        pub fn running_game(&mut self) -> Option<u32> {
-            if let Some((pid, path)) = &self.game {
+        /// The running game, if there is one.
+        pub fn running_game(&mut self) -> Option<RunningGame> {
+            if let Some(game) = &self.game {
                 // Comparing the path too notices when Windows gives the ID to another program.
-                if running_path(*pid).as_ref() == Some(path) {
-                    return Some(*pid);
+                if running_path(game.pid).as_ref() == Some(&game.path) {
+                    return Some(game.clone());
                 }
                 self.game = None;
             }
@@ -167,8 +187,9 @@ mod win_impl {
             let due = self.other.is_due(found.clone(), Instant::now());
             if (due && is_game_path(&found.1, &windows_known_games())) || is_exclusive_fullscreen()
             {
-                self.game = Some(found);
-                return Some(pid);
+                let (pid, path) = found;
+                self.game = Some(RunningGame { pid, path });
+                return self.game.clone();
             }
             None
         }
@@ -428,5 +449,20 @@ mod tests {
         assert!(is_game_path(r"d:\games\minecraft\JAVAW.exe", &known));
         assert!(!is_game_path(r"C:\Java\javaw.exe", &known));
         assert!(!is_game_path(r"C:\Steam\steam.exe", &known));
+    }
+
+    #[test]
+    fn a_game_is_named_after_its_program() {
+        for (path, name) in [
+            (
+                r"D:\Epic Games\Fortnite\FortniteClient-Win64-Shipping.exe",
+                "FortniteClient-Win64-Shipping",
+            ),
+            ("C:/games/dota 2.exe", "dota 2"),
+            (r"C:\games\game.v2\play", "play"),
+        ] {
+            let path = path.to_string();
+            assert_eq!(RunningGame { pid: 1, path }.name(), name);
+        }
     }
 }

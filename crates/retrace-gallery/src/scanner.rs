@@ -308,7 +308,8 @@ pub(crate) fn probe_and_thumbnail(
     })
 }
 
-/// Synchronizes all `.mp4` and `.mkv` clips directly inside `clips_dir` into SQLite.
+/// Synchronizes all `.mp4` and `.mkv` clips directly inside `clips_dir` into SQLite, except
+/// `skipped`.
 ///
 /// FFmpeg probing and thumbnail extraction run outside any SQLite write transaction so
 /// concurrent readers/writers (e.g. `retrace-engine` and `retrace-ui`) are never stalled.
@@ -316,6 +317,7 @@ pub(crate) fn sync_directory_impl(
     conn: &mut Connection,
     thumb_cache_dir: &Path,
     clips_dir: &Path,
+    skipped: &HashSet<PathBuf>,
 ) -> Result<SyncReport, RetraceError> {
     let canon_clips_dir = canonicalize_clean(clips_dir);
     let read_dir = std::fs::read_dir(&canon_clips_dir)?;
@@ -369,6 +371,9 @@ pub(crate) fn sync_directory_impl(
         }
 
         let canon_path = canonicalize_clean(&raw_path);
+        if skipped.contains(&canon_path) {
+            continue;
+        }
         if !seen_paths.insert(canon_path.clone()) {
             continue;
         }
@@ -529,7 +534,7 @@ fn ensure_thumbnail(
 /// Returns `true` when `path` no longer exists as a regular file on disk.
 ///
 /// Transient permission errors return `false` so unreadable files are not prematurely pruned.
-fn is_clip_missing_on_disk(path: &Path) -> bool {
+pub(crate) fn is_clip_missing_on_disk(path: &Path) -> bool {
     match std::fs::metadata(path) {
         Ok(meta) => !meta.is_file(),
         Err(err) if err.kind() == ErrorKind::NotFound => true,

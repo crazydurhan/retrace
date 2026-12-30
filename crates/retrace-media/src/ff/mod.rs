@@ -22,6 +22,10 @@ pub(crate) const US_TIME_BASE: ffi::AVRational = ffi::AVRational {
 /// Crash-safe fragmented MP4 `movflags` option string.
 pub(crate) const FMP4_MOVFLAGS: &CStr = c"frag_keyframe+empty_moov+default_base_moof";
 
+/// Like [`FMP4_MOVFLAGS`] while the file is written, but its end replaces the parts with one index.
+/// A file with thousands of parts would take long to open.
+const RECORDING_MOVFLAGS: &CStr = c"frag_keyframe+empty_moov+default_base_moof+hybrid_fragmented";
+
 /// Ensures FFmpeg global initialization has completed exactly once per process.
 pub(crate) fn init_ffmpeg() -> Result<(), RetraceError> {
     static INIT: OnceLock<Result<(), String>> = OnceLock::new();
@@ -241,6 +245,25 @@ pub(crate) fn write_header_for_container(
         octx,
         (container == ContainerFormat::Fmp4).then_some(FMP4_MOVFLAGS),
     )
+}
+
+/// Writes the header of an MP4 that grows for hours and still plays if it is cut off.
+pub(crate) fn write_recording_header(
+    octx: &mut ffmpeg_next::format::context::Output,
+) -> Result<(), RetraceError> {
+    // FFmpeg has it since 7.1.
+    let one_index = unsafe {
+        let options = &raw const (*(*octx.as_ptr()).oformat).priv_class;
+        let (name, unit) = (c"hybrid_fragmented".as_ptr(), c"movflags".as_ptr());
+        let search = ffi::AV_OPT_SEARCH_FAKE_OBJ;
+        !ffi::av_opt_find(options.cast_mut().cast(), name, unit, 0, search).is_null()
+    };
+    let flags = if one_index {
+        RECORDING_MOVFLAGS
+    } else {
+        FMP4_MOVFLAGS
+    };
+    write_header(octx, Some(flags))
 }
 
 fn write_header(

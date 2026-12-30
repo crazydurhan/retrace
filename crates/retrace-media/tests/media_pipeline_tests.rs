@@ -9,8 +9,8 @@ use retrace_core::{
     EncodedVideoPacket, RetraceError, VideoCodec,
 };
 use retrace_media::{
-    AudioExportMode, ClipDecoder, ClipMuxer, DecodedVideoFrame, LosslessTrimmer, Thumbnailer,
-    TrimProgress, TrimVideo, join_clips,
+    AudioExportMode, ClipDecoder, ClipMuxer, DecodedVideoFrame, LosslessTrimmer, RecordingFile,
+    Thumbnailer, TrimProgress, TrimVideo, join_clips,
 };
 
 fn detect_h264_encoder() -> &'static str {
@@ -1423,4 +1423,81 @@ fn different_clips_are_joined() {
     assert!(join(&[&wide], "one.mp4", &TrimProgress::default()).is_err());
     assert!(join(&[&wide, &square], "wide.mp4", &TrimProgress::default()).is_err());
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 4);
+}
+
+/// Writes `times` copies of the fixture after each other, as a long recording would come in.
+fn write_long_recording(dest: &Path, times: i64) -> (RecordingFile, i64) {
+    let snap = generate_real_h264_two_track_aac_snapshot_with_bframes();
+    let start = snap.video_packets[0].dts_us.min(snap.anchor_pts_us);
+    let tracks: Vec<_> = snap.audio_tracks.iter().collect();
+    let mut file = RecordingFile::create(dest, &snap.video_extradata, &tracks, start).unwrap();
+    let length_us = 3_000_000;
+    for time in 0..times {
+        let later = |at: ClockUs| ClockUs(at.0 + time * length_us);
+        let video = snap.video_packets.iter().cloned().map(|mut pkt| {
+            pkt.pts_us = later(pkt.pts_us);
+            pkt.dts_us = later(pkt.dts_us);
+            pkt
+        });
+        let audio = snap.audio_packets.iter().cloned().map(|mut pkt| {
+            pkt.pts_us = later(pkt.pts_us);
+            pkt
+        });
+        file.write(&video.collect::<Vec<_>>(), &audio.collect::<Vec<_>>())
+            .unwrap();
+    }
+    (file, times * length_us / 1_000)
+}
+
+fn top_level_boxes(mp4: &Path) -> Vec<String> {
+    let bytes = std::fs::read(mp4).unwrap();
+    let (mut boxes, mut at) = (Vec::new(), 0);
+    while at < bytes.len() {
+        let mut size = u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+        if size == 1 {
+            size = u64::from_be_bytes(bytes[at + 8..at + 16].try_into().unwrap()) as usize;
+        }
+        boxes.push(String::from_utf8_lossy(&bytes[at + 4..at + 8]).into_owned());
+        at += size;
+    }
+    boxes
+}
+
+#[test]
+fn a_long_recording_plays_from_start_to_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("match.mp4");
+    let (file, length_ms) = write_long_recording(&dest, 4);
+    file.finish().unwrap();
+
+    // One index instead of thousands of parts, with every FFmpeg that Windows builds come with.
+    if ffmpeg_next::format::version() >> 16 >= 62 {
+        assert_eq!(top_level_boxes(&dest).last().unwrap(), "moov");
+    }
+    assert_demuxed_packet_invariants(&dest, true, require_bframe_fixture());
+    let mut decoder = ClipDecoder::open(&dest, false).unwrap();
+    let probe = decoder.probe_info();
+    assert_eq!(probe.audio_tracks.len(), 2);
+    let difference = probe.duration_ms as i64 - length_ms;
+    assert!(difference.abs() < 300, "{} ms", probe.duration_ms);
+    decoder.seek_us(ClockUs(10_000_000)).unwrap();
+    let frame = decoder.next_video_frame().unwrap().expect("a late frame");
+    assert!(frame.pts_us.0 >= 8_900_000, "{}", frame.pts_us);
+}
+
+#[test]
+fn a_recording_that_was_cut_off_still_plays() {
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("match.mp4");
+    let (file, _) = write_long_recording(&dest, 4);
+    // What is on the disk while the recording goes on is all that a crash leaves behind.
+    file.flush_to_disk();
+    let left = dir.path().join("left.mp4");
+    std::fs::copy(&dest, &left).unwrap();
+    drop(file);
+
+    let mut decoder = ClipDecoder::open(&left, false).unwrap();
+    let probe = decoder.probe_info();
+    assert!(probe.duration_ms >= 9_000, "{} ms", probe.duration_ms);
+    assert!(decoder.next_video_frame().unwrap().is_some());
 }

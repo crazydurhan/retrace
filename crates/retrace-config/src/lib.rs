@@ -7,11 +7,11 @@ pub mod validate;
 pub use schema::{
     AccentColor, AmfOptions, AmfQualityPreset, AmfUsage, AudioConfig, AudioMode, AudioSourceConfig,
     AutoClipsConfig, CURRENT_CONFIG_VERSION, ClipsLayout, CornerRadiusStyle, EncoderConfig,
-    GeneralConfig, HmftOptions, HotkeyConfig, InstallUpdates, MAX_AUDIO_TRACKS, NotificationConfig,
-    NotificationCorner, NvencMultipass, NvencOptions, NvencPreset, NvencTuning, OneVplOptions,
-    OneVplRateControl, OneVplTargetUsage, ReplayConfig, RetraceConfig, SaveLastHotkey,
-    SettingsMode, ThemePreset, UiConfig, UiDensity, VideoConfig, VideoProfile, default_config_path,
-    default_output_dir, fallback_output_dirs,
+    GeneralConfig, HmftOptions, HotkeyConfig, InstallUpdates, MAX_AUDIO_TRACKS,
+    MatchRecordingConfig, NotificationConfig, NotificationCorner, NvencMultipass, NvencOptions,
+    NvencPreset, NvencTuning, OneVplOptions, OneVplRateControl, OneVplTargetUsage, ReplayConfig,
+    RetraceConfig, SaveLastHotkey, SettingsMode, ThemePreset, UiConfig, UiDensity, VideoConfig,
+    VideoProfile, default_config_path, default_output_dir, fallback_output_dirs,
 };
 pub use store::{ConfigError, ConfigLoadStatus, ConfigStore};
 pub use validate::{
