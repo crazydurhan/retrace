@@ -620,7 +620,7 @@ impl SettingsEditorState {
                 let mut fields = vec!["duration_secs", "container", "output_dir", "max_clips_gb"];
                 fields.push("match_recording.enabled");
                 if self.draft.match_recording.enabled {
-                    fields.push("match_recording.max_gb");
+                    fields.extend(["match_recording.kill_marks", "match_recording.max_gb"]);
                 }
                 if adv {
                     fields.extend(["max_memory_mb", "filename_template"]);

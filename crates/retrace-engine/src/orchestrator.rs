@@ -23,6 +23,7 @@ use retrace_ipc::{
 use retrace_media::ClipMuxer;
 use tokio::sync::{broadcast, watch};
 
+use crate::auto_clip::Playing;
 use crate::filename::unique_clip_path;
 use crate::match_recorder::{self, MatchRecorder};
 
@@ -765,6 +766,17 @@ impl EngineHandle {
     /// Says which game runs, if whole games are to be recorded. The match ends with the game.
     pub fn set_running_game(&self, name: Option<&str>) {
         self.state.matches.set_game(name);
+    }
+
+    /// Says whether the user is in a match of the game `app`, as the game itself tells. Only matches
+    /// are recorded then, each into a file of its own.
+    pub fn set_playing(&self, app: &'static str, playing: Playing) {
+        self.state.matches.set_playing(app, playing);
+    }
+
+    /// Marks the present moment of a match of `app` with this many kills of the user.
+    pub fn mark_kills(&self, app: &'static str, count: u32) {
+        self.state.matches.mark_kills(app, count);
     }
 
     /// Clears all buffered packets from the replay ring buffer.

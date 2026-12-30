@@ -54,27 +54,7 @@ pub(super) fn render_auto_clips_section(
     ));
     if auto_clips.dota2 {
         dota2 = dota2
-            .child(field_row(
-                tr("Launch option", "Başlatma seçeneği"),
-                Some(tr(
-                    "In Steam, right-click Dota 2, choose Properties, and paste this under Launch options. Then start Dota 2 again.",
-                    "Steam'de Dota 2'ye sağ tıkla, Özellikler'i aç ve bunu Başlatma Seçenekleri'ne yapıştır. Sonra Dota 2'yi yeniden aç.",
-                )),
-                None,
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(theme::space_md()))
-                    .child(div().text_sm().child(DOTA2_LAUNCH_OPTION))
-                    .child(
-                        key("copy-dota2-option", tr("Copy", "Kopyala")).on_click(|_, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                DOTA2_LAUNCH_OPTION.to_string(),
-                            ));
-                        }),
-                    ),
-            ))
+            .child(launch_option_row("copy-dota2-option"))
             .child(field_row(
                 tr("Kills in a row", "Art arda leş sayısı"),
                 Some(tr(
@@ -112,6 +92,27 @@ pub(super) fn render_auto_clips_section(
             "This only works while Retrace is recording. In CS2, warmup, Deathmatch, and Arms Race do not count.",
             "Yalnızca Retrace kayıttayken çalışır. CS2'de ısınma, Ölüm Maçı ve Silahlanma Yarışı sayılmaz.",
         )))
+}
+
+/// What Dota 2 needs before it tells anything.
+pub(super) fn launch_option_row(copy_id: &'static str) -> impl IntoElement {
+    field_row(
+        tr("Launch option for Dota 2", "Dota 2 başlatma seçeneği"),
+        Some(tr(
+            "In Steam, right-click Dota 2, choose Properties, and paste this under Launch options. Then start Dota 2 again.",
+            "Steam'de Dota 2'ye sağ tıkla, Özellikler'i aç ve bunu Başlatma Seçenekleri'ne yapıştır. Sonra Dota 2'yi yeniden aç.",
+        )),
+        None,
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(theme::space_md()))
+            .child(div().text_sm().child(DOTA2_LAUNCH_OPTION))
+            .child(key(copy_id, tr("Copy", "Kopyala")).on_click(|_, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(DOTA2_LAUNCH_OPTION.to_string()));
+            })),
+    )
 }
 
 /// Chooses how many kills are worth a clip.

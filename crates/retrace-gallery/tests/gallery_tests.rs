@@ -1142,3 +1142,54 @@ fn matches_that_a_crash_interrupted_are_found_again() {
     store.sync_matches(&matches, &Default::default()).unwrap();
     assert_eq!(store.query(&only_matches).unwrap().len(), 2);
 }
+
+#[cfg(feature = "ffmpeg")]
+#[test]
+fn a_match_keeps_the_places_of_its_kills() {
+    let dir = tempfile::tempdir().unwrap();
+    let matches = dir.path().join(MATCHES_FOLDER);
+    std::fs::create_dir_all(&matches).unwrap();
+    let mut store =
+        GalleryStore::open(&dir.path().join("gallery.db"), &dir.path().join("thumbs")).unwrap();
+    let finished = ffmpeg_fixtures::write_small_fixture_mp4(&matches, "2026-12-22_20-00-00_a.mp4");
+    let crashed = ffmpeg_fixtures::write_small_fixture_mp4(&matches, "2026-12-22_20-01-00_b.mp4");
+    for (path, kills) in [(&finished, vec![200, 700]), (&crashed, vec![400])] {
+        store.match_begun(path, "cs2").unwrap();
+        store.set_match_kills(path, &kills).unwrap();
+    }
+
+    let record = store.register_match(&finished, "cs2").unwrap();
+    assert_eq!(record.kill_marks, [200, 700]);
+    store.sync_matches(&matches, &Default::default()).unwrap();
+    let found = store.get_clip_by_path(&crashed).unwrap().unwrap();
+    assert_eq!(found.kill_marks, [400], "also after a crash");
+    let named = store.rename_clip(record.id, "Final", 0).unwrap();
+    store.sync_matches(&matches, &Default::default()).unwrap();
+    let named = store.get_clip(named.id).unwrap().unwrap();
+    assert_eq!(named.kill_marks, [200, 700], "also with another name");
+}
+
+#[cfg(feature = "ffmpeg")]
+#[test]
+fn a_gallery_from_before_the_kill_marks_can_be_used() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("gallery.db");
+    let thumbs = dir.path().join("thumbs");
+    drop(GalleryStore::open(&db_path, &thumbs).unwrap());
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    conn.execute_batch(
+        "ALTER TABLE clips DROP COLUMN kill_marks;
+         ALTER TABLE unfinished_matches DROP COLUMN kill_marks;",
+    )
+    .unwrap();
+    drop(conn);
+
+    let mut store = GalleryStore::open(&db_path, &thumbs).unwrap();
+    let path = ffmpeg_fixtures::write_small_fixture_mp4(dir.path(), "a.mp4");
+    store.match_begun(&path, "cs2").unwrap();
+    store.set_match_kills(&path, &[100]).unwrap();
+    assert_eq!(
+        store.register_match(&path, "cs2").unwrap().kill_marks,
+        [100]
+    );
+}

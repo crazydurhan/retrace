@@ -2024,3 +2024,89 @@ async fn a_match_that_a_crash_interrupted_is_added_later() {
     assert_eq!(env.gallery_count(), 1);
     env.shutdown().await;
 }
+
+/// What CS2 says on `map`, or in its menu.
+#[cfg(feature = "ffmpeg")]
+async fn cs2_is_on(file: &Path, map: Option<&str>, round: &str, kills: u32) {
+    let map = map.map_or_else(String::new, |map| {
+        format!(
+            r#""map":{{"mode":"competitive","name":"{map}","phase":"live"}},
+                "round":{{"phase":"{round}"}},"#
+        )
+    });
+    let state = format!(
+        r#"{map}"provider":{{"steamid":"1"}},
+            "player":{{"steamid":"1","state":{{"health":90,"round_kills":{kills}}}}}"#
+    );
+    game_says(file, &state, None).await;
+    // It is answered before it is read.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+}
+
+#[cfg(feature = "ffmpeg")]
+#[tokio::test]
+async fn matches_of_cs2_are_split_and_their_kills_marked() {
+    use retrace_engine::auto_clip::{self, Timing};
+
+    let mut env = TestEngineHarness::start_with_mock_h264_aac_stream().await;
+    let steam = env._temp.path().join("Steam");
+    let cfg = steam.join("steamapps/common/Counter-Strike Global Offensive/game/csgo/cfg");
+    std::fs::create_dir_all(&cfg).unwrap();
+    let file = cfg.join("gamestate_integration_retrace.cfg");
+    let timing = Timing {
+        lead: Duration::from_secs(1),
+        tail: Duration::from_millis(50),
+    };
+    let service = tokio::spawn(auto_clip::run(env.handle.clone(), Some(steam), timing));
+    let mut config = env.handle.get_config();
+    config.match_recording.enabled = true;
+    config.auto_clips.cs2_min_kills = 1;
+    let update = IpcRequest::UpdateConfig(config.clone());
+    env.client.request(update).await.unwrap();
+    wait_until("the file for the game", || file.exists()).await;
+
+    // Starting the game and its menu are no match.
+    env.handle.set_running_game(Some("cs2"));
+    env.feed_pairs(&[10, 12]);
+    cs2_is_on(&file, None, "", 0).await;
+    env.feed_pairs(&[14, 16, 18]);
+
+    cs2_is_on(&file, Some("de_mirage"), "freezetime", 0).await;
+    env.feed_pairs(&[20, 22]);
+    cs2_is_on(&file, Some("de_mirage"), "live", 1).await;
+    env.feed_pairs(&[24, 26]);
+    cs2_is_on(&file, Some("de_mirage"), "live", 3).await;
+    env.feed_pairs(&[28]);
+    cs2_is_on(&file, Some("de_nuke"), "freezetime", 0).await;
+    env.feed_pairs(&[30, 32]);
+    cs2_is_on(&file, None, "", 0).await;
+    env.feed_pairs(&[34, 36]);
+    wait_until("the end of both", || env.infos().len() == 2).await;
+    env.handle.set_running_game(None);
+
+    let matches = env.matches();
+    let rounded = |ms: &u64| (ms + 500) / 1_000;
+    let lengths: Vec<_> = matches
+        .iter()
+        .map(|clip| rounded(&clip.duration_ms))
+        .collect();
+    assert_eq!(lengths, [10, 4]);
+    let kills: Vec<_> = matches[0].kill_marks.iter().map(rounded).collect();
+    assert_eq!(kills, [4, 8, 8]);
+    assert!(matches[1].kill_marks.is_empty());
+    let folder = matches[0].file_path.parent().unwrap();
+    assert_eq!(std::fs::read_dir(folder).unwrap().count(), 2);
+    assert_eq!(env.notifier.saved_notifications().len(), 0, "no clips");
+    assert_eq!(env.notifier.error_notifications(), []);
+
+    config.match_recording.kill_marks = false;
+    let update = IpcRequest::UpdateConfig(config);
+    env.client.request(update).await.unwrap();
+    wait_until("the file is gone", || !file.exists()).await;
+    env.handle.request_shutdown();
+    tokio::time::timeout(Duration::from_secs(5), service)
+        .await
+        .expect("ends with the engine")
+        .unwrap();
+    env.shutdown().await;
+}

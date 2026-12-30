@@ -115,6 +115,9 @@ impl Default for AutoClipsConfig {
 pub struct MatchRecordingConfig {
     /// Record every game from start to end.
     pub enabled: bool,
+    /// Put a file into the folders of Counter-Strike 2 and Dota 2 so that they report when a match
+    /// starts and when the user kills someone. It has no effect without `enabled`.
+    pub kill_marks: bool,
     /// Space for matches in GB. Over it, the oldest is deleted. `0` is no limit.
     pub max_gb: u32,
 }
@@ -123,6 +126,7 @@ impl Default for MatchRecordingConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            kill_marks: true,
             max_gb: 50,
         }
     }

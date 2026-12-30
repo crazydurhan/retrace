@@ -10,6 +10,7 @@ use retrace_ui::trouble::Remedy;
 use crate::app::RetraceApp;
 use crate::views::widgets::{key, option, option_group};
 
+use super::auto_clips::launch_option_row;
 use super::rows::{change, field_row, input_field_box, section, setting_switch_row, space_limit};
 
 pub(super) fn render_replay_section(
@@ -184,6 +185,23 @@ fn match_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoEle
             div().pt(px(7.0)).text_sm().child(per_hour),
         ));
     if matches.enabled {
+        out = out.child(setting_switch_row(
+            "match-kill-marks",
+            tr(
+                "Split CS2 and Dota 2 matches and mark kills",
+                "CS2 ve Dota 2'de maçları ayır, leşleri işaretle",
+            ),
+            tr(
+                "Each match becomes a file of its own without the menus, and N jumps from kill to kill. A small file in the settings folder of these games makes them report it. Their memory is not read. Start the game again after turning this on. Dota 2 also needs the launch option below, which may make it run a little slower.",
+                "Her maç menüler olmadan ayrı kaydedilir, N tuşu leşten leşe atlar. Bunu oyunlar kendisi bildirir. Bunun için ayar klasörlerine küçük bir dosya konur, oyunun belleği okunmaz. Açtıktan sonra oyunu yeniden başlat. Dota 2 aşağıdaki başlatma seçeneğini de ister, bu onu biraz yavaşlatabilir.",
+            ),
+            matches.kill_marks,
+            cx,
+            |config| &mut config.match_recording.kill_marks,
+        ));
+        if matches.kill_marks {
+            out = out.child(launch_option_row("copy-dota2-match-option"));
+        }
         let limit = Some(matches.max_gb).filter(|&gb| gb > 0);
         out = out.child(field_row(
             tr("Space for matches", "Maçlar için yer"),

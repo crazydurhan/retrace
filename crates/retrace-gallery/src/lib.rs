@@ -67,6 +67,9 @@ pub struct ClipRecord {
     pub auto_kills: Option<u32>,
     /// Whether this is the recording of a whole game instead of a clip.
     pub full_match: bool,
+    /// Where the user's kills are in a match, in milliseconds from its start. Empty if the game
+    /// does not tell.
+    pub kill_marks: Vec<u64>,
 }
 
 /// Persistent SQLite-backed clip gallery index and thumbnail cache manager.
@@ -210,6 +213,13 @@ impl GalleryStore {
         db::add_unfinished_match(&self.conn, &path, app_name)
     }
 
+    /// Notes where the user's kills are in a match since [`Self::match_begun`], in milliseconds.
+    /// They become part of its record in [`Self::register_match`].
+    pub fn set_match_kills(&self, path: &Path, kills: &[u64]) -> Result<(), RetraceError> {
+        let path = scanner::path_to_utf8(&scanner::canonicalize_clean(path))?;
+        db::set_match_kills(&self.conn, &path, kills)
+    }
+
     /// Registers the recording of a whole game that the recorder just finished. It is no clip:
     /// [`Self::query`] returns it only when asked for matches, and it counts toward the limit of
     /// [`Self::delete_oldest_matches`].
@@ -222,11 +232,8 @@ impl GalleryStore {
         db::mark_match(&self.conn, record.id)?;
         let path = scanner::path_to_utf8(&record.file_path)?;
         db::remove_unfinished_match(&self.conn, &path)?;
-        Ok(ClipRecord {
-            recorded: true,
-            full_match: true,
-            ..record
-        })
+        let marked = db::get_clip_by_id(&self.conn, record.id)?;
+        Ok(marked.unwrap_or(record))
     }
 
     /// Brings the index of matches up to date with their folder. That adds those whose end was

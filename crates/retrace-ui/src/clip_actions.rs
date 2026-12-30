@@ -12,8 +12,9 @@ use retrace_gallery::ClipRecord;
 use retrace_ui::drag::drag_files;
 use retrace_ui::library::{ClipSort, Direction, Library};
 use retrace_ui::player::{
-    ClipGroup, SPEEDS, TimelineView, TrimRangeState, copy_files_to_clipboard,
-    delete_clips_from_store, load_gallery_snapshot, reveal_in_file_manager, set_clips_kept,
+    ClipGroup, KILL_LEAD_MS, SPEEDS, TimelineView, TrimRangeState, copy_files_to_clipboard,
+    delete_clips_from_store, load_gallery_snapshot, next_kill_stop, reveal_in_file_manager,
+    set_clips_kept,
 };
 use retrace_ui::state::{AppTab, load_recent_clips_from_store};
 use retrace_ui::trouble::Problem;
@@ -241,6 +242,7 @@ impl RetraceApp {
         self.timeline_drag = None;
         self.scrub_preview_ms = None;
         self.last_seek = None;
+        self.last_kill = None;
         let same_path = self
             .selected_clip
             .as_ref()
@@ -795,13 +797,41 @@ impl RetraceApp {
         if duration_ms == 0 {
             return;
         }
-        // Steps in quick succession add up.
+        let target = self.settled_position().saturating_add_signed(step_ms);
+        self.seek_to(target.min(duration_ms), cx);
+    }
+
+    /// The playback position after the last seek, even if the player is not there yet, so that
+    /// steps in quick succession add up.
+    fn settled_position(&self) -> u64 {
         let recent = self
             .last_seek
             .filter(|(at, _)| at.elapsed() < SEEK_SETTLED)
             .map(|(_, target)| target);
-        let from = recent.unwrap_or(self.player_snapshot.position_ms);
-        let target = from.saturating_add_signed(step_ms).min(duration_ms);
+        recent.unwrap_or(self.player_snapshot.position_ms)
+    }
+
+    /// Places of the kills in the match that plays.
+    pub(crate) fn kill_marks(&self) -> &[u64] {
+        let clip = self.selected_clip.as_ref();
+        clip.map_or(&[], |clip| &clip.kill_marks)
+    }
+
+    /// The kill that [`Self::jump_to_kill`] would go to.
+    pub(crate) fn kill_to_jump_to(&self, forward: bool) -> Option<u64> {
+        let from = self.settled_position();
+        next_kill_stop(self.kill_marks(), from, self.last_kill, forward)
+    }
+
+    /// Goes to shortly before the next or the previous kill.
+    pub(crate) fn jump_to_kill(&mut self, forward: bool, cx: &mut Context<Self>) {
+        if let Some(kill) = self.kill_to_jump_to(forward) {
+            self.last_kill = Some(kill);
+            self.seek_to(kill.saturating_sub(KILL_LEAD_MS), cx);
+        }
+    }
+
+    fn seek_to(&mut self, target: u64, cx: &mut Context<Self>) {
         self.last_seek = Some((Instant::now(), target));
         self.player.seek_ms(target);
         if self.player_fullscreen {
@@ -951,6 +981,8 @@ impl RetraceApp {
             "." if playing => self.change_speed(true, window, cx),
             "i" if playing => self.set_trim_bound_to_playhead(true, cx),
             "o" if playing => self.set_trim_bound_to_playhead(false, cx),
+            "b" if playing => self.jump_to_kill(false, cx),
+            "n" if playing => self.jump_to_kill(true, cx),
             // What follows would happen out of sight.
             _ if self.player_fullscreen => return false,
             "home" | "end" => {

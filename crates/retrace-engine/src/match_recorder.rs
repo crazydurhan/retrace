@@ -4,7 +4,7 @@
 //! of its own: when the disk cannot keep up, the match ends, not the game or the replay.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, mpsc};
 use std::thread::JoinHandle;
@@ -19,6 +19,7 @@ use retrace_core::{
 use retrace_gallery::{GalleryStore, MATCHES_FOLDER};
 use retrace_media::RecordingFile;
 
+use crate::auto_clip::Playing;
 use crate::filename::unique_clip_path;
 use crate::orchestrator::{EngineHardwareProvider, low_space_bytes};
 
@@ -35,6 +36,10 @@ const MAX_PAUSE_US: i64 = 5 * ClockUs::MICROS_PER_SEC;
 
 /// How much is recorded between two looks at the space on the disk. A power cut costs no more.
 const CHECK_EVERY: ClockUs = ClockUs(10 * ClockUs::MICROS_PER_SEC);
+
+/// A recording up to this long was only the start of the game if the game then says that it shows
+/// its menu. A longer one is kept, in case the game was silent during a match.
+const MAX_GAME_START_MS: u64 = 180_000;
 
 /// What the recorder needs from the engine.
 #[derive(Clone)]
@@ -57,12 +62,29 @@ pub(crate) struct MatchRecorder {
 struct Inner {
     /// Name of the running game, if it is to be recorded.
     game: Option<String>,
+    /// What a game said last about being in a match, with the name of its program.
+    told: Option<(&'static str, Playing)>,
     session: Option<Session>,
     /// Whether recording this game failed. Trying again would only fail again.
     gave_up: bool,
     /// Whether the engine is ending.
     closed: bool,
     workers: Vec<JoinHandle<()>>,
+}
+
+impl Inner {
+    /// What the running game says about being in a match.
+    fn playing(&self) -> Playing {
+        match &self.told {
+            Some((app, playing)) if self.is_running(app) => *playing,
+            _ => Playing::Unknown,
+        }
+    }
+
+    fn is_running(&self, app: &str) -> bool {
+        let game = self.game.as_deref();
+        game.is_some_and(|game| game.eq_ignore_ascii_case(app))
+    }
 }
 
 /// The way to a worker. It completes the match once this is dropped.
@@ -84,6 +106,10 @@ enum Message {
     Video(EncodedVideoPacket),
     Audio(EncodedAudioPacket),
     Streams(CodecExtradata, Vec<AudioTrackMetadata>),
+    /// This many kills of the user, just now.
+    Kills(u32),
+    /// What was recorded so far may only be the start of the game.
+    NoMatchYet,
 }
 
 impl Message {
@@ -91,7 +117,7 @@ impl Message {
         match self {
             Self::Video(pkt) => pkt.byte_len(),
             Self::Audio(pkt) => pkt.byte_len(),
-            Self::Streams(..) => 0,
+            Self::Streams(..) | Self::Kills(_) | Self::NoMatchYet => 0,
         }
     }
 }
@@ -118,6 +144,46 @@ impl MatchRecorder {
         inner.session = None;
         inner.gave_up = false;
         inner.game = game.map(str::to_string);
+        if game.is_none() {
+            // What it said does not hold for the next time it runs.
+            inner.told = None;
+        }
+    }
+
+    /// Takes over whether the user is in a match of the game `app`.
+    pub(crate) fn set_playing(&self, app: &'static str, playing: Playing) {
+        let mut inner = self.lock();
+        let before = inner.playing();
+        match &mut inner.told {
+            // The other game has nothing to say about this one.
+            Some((told, _)) if *told != app && playing == Playing::Unknown => return,
+            told => *told = Some((app, playing)),
+        }
+        if !inner.is_running(app) {
+            return;
+        }
+        match (before, playing) {
+            (Playing::Match(last), Playing::Match(now)) if last != now => {
+                inner.session = None;
+                inner.gave_up = false;
+            }
+            (Playing::Menu, Playing::Match(_)) => inner.gave_up = false,
+            (_, Playing::Menu) => {
+                let session = inner.session.take();
+                if let Some(session) = session.filter(|_| before == Playing::Unknown) {
+                    let _ = session.sender.send(Message::NoMatchYet);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Marks the present moment, if a match of `app` is being recorded.
+    pub(crate) fn mark_kills(&self, app: &str, count: u32) {
+        let inner = self.lock();
+        if let Some(session) = inner.session.as_ref().filter(|_| inner.is_running(app)) {
+            let _ = session.sender.send(Message::Kills(count));
+        }
     }
 
     /// Completes the match because recording stops. It goes on in a new one if packets come again
@@ -168,7 +234,7 @@ impl MatchRecorder {
         let Some(game) = &inner.game else {
             return;
         };
-        if inner.gave_up || inner.closed {
+        if inner.gave_up || inner.closed || inner.playing() == Playing::Menu {
             return;
         }
         if inner.session.is_none() {
@@ -260,6 +326,12 @@ impl Trouble {
     }
 }
 
+struct SavedPart {
+    id: i64,
+    length_ms: u64,
+    bytes: u64,
+}
+
 /// Writes one match into one file or, if the picture changes, several.
 struct Worker {
     host: Host,
@@ -277,8 +349,10 @@ struct Worker {
     next_check: ClockUs,
     /// Whether another file begins at the next keyframe.
     split: bool,
-    saved_ms: u64,
-    saved_bytes: u64,
+    /// Places of the kills in the current file.
+    kills: Vec<u64>,
+    /// Files that are complete.
+    saved: Vec<SavedPart>,
 }
 
 impl Worker {
@@ -296,8 +370,8 @@ impl Worker {
             end: ClockUs::ZERO,
             next_check: ClockUs::ZERO,
             split: false,
-            saved_ms: 0,
-            saved_bytes: 0,
+            kills: Vec::new(),
+            saved: Vec::new(),
         }
     }
 
@@ -322,13 +396,18 @@ impl Worker {
         self.report(result.and(closed));
     }
 
+    fn saved_ms(&self) -> u64 {
+        self.saved.iter().map(|part| part.length_ms).sum()
+    }
+
     fn report(&self, result: Result<(), Trouble>) {
-        let size = file_size(self.saved_bytes);
-        tracing::info!(length_ms = self.saved_ms, size, ?result, "match ended");
+        let saved_ms = self.saved_ms();
+        let size = file_size(self.saved.iter().map(|part| part.bytes).sum());
+        tracing::info!(length_ms = saved_ms, size, ?result, "match ended");
         match result {
             Err(trouble) => {
                 let mut text = trouble.explain();
-                if self.saved_ms > 0 {
+                if saved_ms > 0 {
                     text.push(' ');
                     text.push_str(tr(
                         "The match up to here is saved.",
@@ -338,9 +417,9 @@ impl Worker {
                 let title = tr("Match recording stopped", "Maç kaydı durdu");
                 self.host.notifier.notify_error(title, &text);
             }
-            Ok(()) if self.saved_ms > 0 => self.host.notifier.notify_info(
+            Ok(()) if saved_ms > 0 => self.host.notifier.notify_info(
                 tr("Match recorded", "Maç kaydedildi"),
-                &format!("{}, {}, {size}", self.game, length(self.saved_ms)),
+                &format!("{}, {}, {size}", self.game, length(saved_ms)),
             ),
             Ok(()) => {}
         }
@@ -358,7 +437,49 @@ impl Worker {
                 }
                 Ok(())
             }
+            Message::Kills(count) => {
+                self.mark_kills(count);
+                Ok(())
+            }
+            Message::NoMatchYet => self.drop_game_start(),
         }
+    }
+
+    fn mark_kills(&mut self, count: u32) {
+        if !self.has_begun() {
+            return;
+        }
+        let at = self.end.saturating_sub(self.start).0 / 1_000;
+        let at = u64::try_from(at).unwrap_or(0);
+        self.kills.extend((0..count).map(|_| at));
+        if let Some(file) = &self.file {
+            self.remember_kills(file.path());
+        }
+    }
+
+    /// Writes them down now, so that they survive a crash.
+    fn remember_kills(&self, path: &Path) {
+        if let Err(err) = self.gallery().set_match_kills(path, &self.kills) {
+            tracing::warn!(error = %err, "kills of the match not marked");
+        }
+    }
+
+    /// Deletes what was recorded before the game showed its menu.
+    fn drop_game_start(&mut self) -> Result<(), Trouble> {
+        self.close_file()?;
+        if self.saved_ms() > MAX_GAME_START_MS {
+            return Ok(());
+        }
+        for part in std::mem::take(&mut self.saved) {
+            let deleted = self
+                .own_gallery()
+                .and_then(|mut store| store.delete_clip(part.id, true));
+            match deleted {
+                Ok(()) => tracing::info!("the start of the game is no match"),
+                Err(err) => tracing::warn!(error = %err, "could not delete the game's start"),
+            }
+        }
+        Ok(())
     }
 
     fn has_begun(&self) -> bool {
@@ -438,6 +559,9 @@ impl Worker {
 
         self.files().insert(path.clone());
         self.gallery().match_begun(&path, &self.game)?;
+        if !self.kills.is_empty() {
+            self.remember_kills(&path);
+        }
         let sounding: HashSet<u8> = self.held_audio.iter().map(|pkt| pkt.track_index).collect();
         let tracks: Vec<_> = self
             .tracks
@@ -458,6 +582,7 @@ impl Worker {
         self.held_video.clear();
         self.held_audio.clear();
         self.split = false;
+        self.kills.clear();
         let Some(file) = self.file.take() else {
             return Ok(());
         };
@@ -472,10 +597,11 @@ impl Worker {
             .own_gallery()
             .and_then(|mut store| store.register_match(&path, &self.game));
         match added {
-            Ok(record) => {
-                self.saved_ms += record.duration_ms;
-                self.saved_bytes += record.size_bytes;
-            }
+            Ok(record) => self.saved.push(SavedPart {
+                id: record.id,
+                length_ms: record.duration_ms,
+                bytes: record.size_bytes,
+            }),
             Err(err) => {
                 tracing::warn!(path = %path.display(), error = %err, "match not in the gallery");
             }

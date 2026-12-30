@@ -644,8 +644,9 @@ pub struct Thumbnail {
 }
 
 /// Puts a clip's thumbnail into `frame`, which stays empty if there is none. A clip that was saved
-/// without a key press says why.
+/// without a key press says why, and a match says how many kills are marked in it.
 pub fn thumbnail(thumbnails: &Thumbnails, clip: &ClipRecord, frame: Div) -> Thumbnail {
+    let marked = u32::try_from(clip.kill_marks.len()).ok();
     Thumbnail {
         id: ("thumbnail", clip.id as usize).into(),
         pictures: thumbnails.pictures.clone(),
@@ -655,7 +656,7 @@ pub fn thumbnail(thumbnails: &Thumbnails, clip: &ClipRecord, frame: Div) -> Thum
             .bg(theme::bg_well())
             .child(thumbnails.note(clip.id)),
         picture: thumbnails.file(clip),
-        kills: clip.auto_kills,
+        kills: clip.auto_kills.or(marked).filter(|&kills| kills > 0),
     }
 }
 

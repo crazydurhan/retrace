@@ -37,8 +37,8 @@ impl Moment {
 
 /// Finds the moments in what a game says.
 pub trait Tracker: Send {
-    /// Takes over what the game said.
-    fn update(&mut self, now: Instant, state: &GameState);
+    /// Takes over what the game said, and returns how many kills are new.
+    fn update(&mut self, now: Instant, state: &GameState) -> u32;
 
     /// When to call [`Self::poll`] if the game says nothing until then.
     fn next_poll(&self, rules: &Rules) -> Option<Instant>;

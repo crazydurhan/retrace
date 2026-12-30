@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use super::super::playing::{MatchCounter, Playing};
 use super::*;
 
 const ME: &str = "76561198000000001";
@@ -39,6 +40,7 @@ fn message(player: &str, map_phase: &str, round_phase: &str, kills: u32, health:
 struct Match {
     start: Instant,
     tracker: KillTracker,
+    new_kills: u32,
 }
 
 impl Match {
@@ -46,6 +48,7 @@ impl Match {
         let mut game = Self {
             start: Instant::now(),
             tracker: KillTracker::default(),
+            new_kills: 0,
         };
         game.send(0, &message(ME, "live", "freezetime", 0, 100));
         game
@@ -57,7 +60,7 @@ impl Match {
 
     fn send(&mut self, secs: u64, body: &[u8]) {
         let state = GameState::parse(body).unwrap();
-        self.tracker.update(self.at(secs), &state);
+        self.new_kills += self.tracker.update(self.at(secs), &state);
     }
 
     fn kills(&mut self, secs: u64, kills: u32) {
@@ -164,6 +167,7 @@ fn starting_in_the_middle_of_a_round_counts_no_kill_twice() {
     let mut game = Match {
         start,
         tracker: KillTracker::default(),
+        new_kills: 0,
     };
     game.kills(5, 4);
     game.send(6, &message(ME, "live", "over", 4, 100));
@@ -215,4 +219,41 @@ fn the_clip_goes_from_before_the_first_kill_to_after_the_last() {
         moment.part(at(33), &RULES),
         (Duration::from_secs(23), Duration::ZERO)
     );
+}
+
+#[test]
+fn every_kill_is_told_once() {
+    let mut game = Match::new();
+    game.kills(20, 1);
+    game.kills(21, 1);
+    game.kills(24, 3);
+    assert_eq!(game.new_kills, 3);
+    game.send(30, &message("76561198000000002", "live", "live", 5, 100));
+    game.send(31, &message(ME, "live", "freezetime", 0, 100));
+    game.kills(50, 1);
+    assert_eq!(game.new_kills, 4);
+    game.send(60, &message(ME, "warmup", "live", 5, 100));
+    assert_eq!(game.new_kills, 4);
+}
+
+#[test]
+fn a_match_lasts_from_loading_the_map_to_leaving_it() {
+    let mut matches = MatchCounter::default();
+    let mut now =
+        |body: &str| matches.update(current_match(&GameState::parse(body.as_bytes()).unwrap()));
+    let on = |map: &str, phase: &str| format!(r#"{{"map":{{"name":"{map}","phase":"{phase}"}}}}"#);
+
+    assert_eq!(now(r#"{"player":{"activity":"menu"}}"#), Playing::Menu);
+    assert_eq!(now(&on("de_mirage", "warmup")), Playing::Match(1));
+    assert_eq!(now(&on("de_mirage", "live")), Playing::Match(1));
+    assert_eq!(now(&on("de_mirage", "intermission")), Playing::Match(1));
+    assert_eq!(now(&on("de_mirage", "gameover")), Playing::Match(1));
+    assert_eq!(
+        now(&on("de_mirage", "warmup")),
+        Playing::Match(2),
+        "again on this map"
+    );
+    assert_eq!(now(&on("de_nuke", "live")), Playing::Match(3));
+    assert_eq!(now(r#"{"player":{"activity":"menu"}}"#), Playing::Menu);
+    assert_eq!(now(&on("de_nuke", "live")), Playing::Match(4));
 }

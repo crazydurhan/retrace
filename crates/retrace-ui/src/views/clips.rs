@@ -540,6 +540,16 @@ fn playhead(at: f32) -> Div {
         .bg(theme::text_primary())
 }
 
+/// The user's kill at a place on a timeline.
+fn kill_mark(at: f32) -> Div {
+    div()
+        .absolute()
+        .top_0()
+        .left(relative(at.min(0.998)))
+        .w(px(2.0))
+        .bg(theme::signal())
+}
+
 fn shown_position(app: &RetraceApp) -> u64 {
     app.scrub_preview_ms
         .unwrap_or(app.player_snapshot.position_ms)
@@ -586,6 +596,10 @@ fn render_visible_part(
             }),
         )
         .children(kept)
+        .children(app.kill_marks().iter().filter_map(|&kill| {
+            let at = view.ratio(kill);
+            (0.0..=1.0).contains(&at).then(|| kill_mark(at).h(px(14.0)))
+        }))
         .children((0.0..=1.0).contains(&position).then(|| playhead(position)))
 }
 
@@ -612,6 +626,11 @@ fn render_overview(
         stretch(whole(view.start_ms), whole(view.start_ms + view.span_ms))
             .min_w(px(6.0))
             .bg(theme::key()),
+    )
+    .children(
+        app.kill_marks()
+            .iter()
+            .map(|&kill| kill_mark(whole(kill)).h(px(8.0))),
     )
     .children(app.trim_state.as_ref().map(|trim| {
         stretch(whole(trim.start_ms), whole(trim.end_ms))
@@ -690,6 +709,8 @@ fn render_playback(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoE
 
     div()
         .flex()
+        .flex_wrap()
+        .min_w_0()
         .items_center()
         .gap(px(theme::space_sm()))
         .child(
@@ -714,13 +735,13 @@ fn render_playback(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoE
         )
         .child(
             div()
-                .w(px(76.0))
+                .w(px(64.0))
                 .flex_shrink_0()
                 .child(Slider::new(&app.volume_slider)),
         )
         .child(
             div()
-                .w(px(84.0))
+                .w(px(76.0))
                 .ml(px(theme::space_sm()))
                 .flex_shrink_0()
                 .child(
@@ -729,6 +750,21 @@ fn render_playback(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoE
                         .menu_width(px(110.0)),
                 ),
         )
+        .children((!app.kill_marks().is_empty()).then(|| {
+            let jump = |id, label, tooltip, forward| {
+                text_key(id, label)
+                    .tooltip(tooltip)
+                    .off_when(app.kill_to_jump_to(forward).is_none())
+                    .on_click(cx.listener(move |this, _, _, cx| this.jump_to_kill(forward, cx)))
+            };
+            // Read together with the one next to it.
+            let before = tr("Previous", "Önceki");
+            let next = tr("Next kill", "Sonraki leş");
+            div()
+                .flex()
+                .child(jump("previous-kill-btn", before, "B", false))
+                .child(jump("next-kill-btn", next, "N", true))
+        }))
 }
 
 fn render_transport(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoElement {

@@ -7,7 +7,7 @@ use retrace_media::{AudioExportMode, DecodedVideoFrame};
 use retrace_ui::player::{
     AudioSampleQueue, ClipGroup, ClipPlayerController, ClipsFilterState, MIN_TRIM_WINDOW_MS,
     PlayerSnapshot, PlayerStatus, TimelineView, TrimRangeState, format_timestamp_ms,
-    frame_to_render_image, next_cut_path, next_discord_path, next_trimmed_path,
+    frame_to_render_image, next_cut_path, next_discord_path, next_kill_stop, next_trimmed_path,
     scale_f32_samples_into, strip_windows_verbatim_prefix,
 };
 
@@ -780,4 +780,26 @@ fn clips_play_slower_and_faster() {
     let changed = wait_for(PlayerStatus::Ended);
     // A quarter was shown slowly, and the rest takes 0.38 s.
     assert!((0.3..0.8).contains(&changed), "{changed} s");
+}
+
+#[test]
+fn jumping_goes_from_kill_to_kill() {
+    // The second and third are one fight.
+    let kills = [30_000, 60_000, 63_000, 90_000];
+    let next = |from, last| next_kill_stop(&kills, from, last, true);
+    let before = |from, last| next_kill_stop(&kills, from, last, false);
+
+    assert_eq!(next(0, None), Some(30_000));
+    // A jump lands some seconds before the kill, at a place where the video can start.
+    assert_eq!(next(23_800, Some(30_000)), Some(60_000));
+    assert_eq!(next(54_000, Some(60_000)), Some(90_000));
+    assert_eq!(next(84_000, Some(90_000)), None);
+    assert_eq!(next(61_000, Some(60_000)), Some(90_000));
+
+    assert_eq!(before(84_000, Some(90_000)), Some(60_000));
+    assert_eq!(before(70_000, None), Some(60_000));
+    assert_eq!(before(24_000, Some(30_000)), None);
+    // The user went elsewhere in the meantime.
+    assert_eq!(next(5_000, Some(60_000)), Some(30_000));
+    assert_eq!(next_kill_stop(&[], 0, None, true), None);
 }

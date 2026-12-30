@@ -1,9 +1,11 @@
-//! Saves clips without a key press when a game tells of something worth it.
+//! Saves clips without a key press when a game tells of something worth it, and tells the recording
+//! of whole matches where they start and where the kills are.
 
 mod cs2;
 mod dota2;
 mod integration;
 mod moment;
+mod playing;
 mod receiver;
 
 use std::io;
@@ -17,6 +19,8 @@ use tokio::sync::{mpsc, watch};
 
 use self::integration::{GameState, Integration};
 use self::moment::{Moment, Rules, Tracker};
+pub use self::playing::Playing;
+use self::playing::{CurrentMatch, MatchCounter};
 use crate::orchestrator::EngineHandle;
 
 /// With this argument the program only takes its files out of the games. The uninstaller uses it.
@@ -70,10 +74,22 @@ impl Game {
         }
     }
 
-    fn is_wanted(self, config: &RetraceConfig) -> bool {
+    /// The match that the message is about, if there is one.
+    fn current_match(self, state: &GameState) -> Option<CurrentMatch> {
         match self {
-            Self::Cs2 => config.auto_clips.cs2,
-            Self::Dota2 => config.auto_clips.dota2,
+            Self::Cs2 => cs2::current_match(state),
+            Self::Dota2 => dota2::current_match(state),
+        }
+    }
+
+    fn wants(self, config: &RetraceConfig) -> Wants {
+        let matches = &config.match_recording;
+        Wants {
+            clips: match self {
+                Self::Cs2 => config.auto_clips.cs2,
+                Self::Dota2 => config.auto_clips.dota2,
+            },
+            marks: matches.enabled && matches.kill_marks,
         }
     }
 
@@ -82,6 +98,21 @@ impl Game {
             Self::Cs2 => config.auto_clips.cs2_min_kills,
             Self::Dota2 => config.auto_clips.dota2_min_kills,
         }
+    }
+}
+
+/// What the user wants from a game.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Wants {
+    /// Clips of good moments.
+    clips: bool,
+    /// Matches of their own, with their kills marked.
+    marks: bool,
+}
+
+impl Wants {
+    fn anything(self) -> bool {
+        self.clips || self.marks
     }
 }
 
@@ -131,7 +162,8 @@ async fn run_game(game: Game, handle: EngineHandle, steam: Option<PathBuf>, timi
     let mut just_changed = false;
     loop {
         changes.mark_unchanged();
-        if game.is_wanted(&handle.get_config()) {
+        let wants = game.wants(&handle.get_config());
+        if wants.anything() {
             let session = follow(
                 game,
                 &handle,
@@ -144,6 +176,7 @@ async fn run_game(game: Game, handle: EngineHandle, steam: Option<PathBuf>, timi
                 _ = shutdown.wait_for(|&quit| quit) => return,
                 () = session => {}
             }
+            handle.set_playing(game.app_name(), Playing::Unknown);
         } else {
             let steam = steam.clone();
             let _ = tokio::task::spawn_blocking(move || {
@@ -152,7 +185,7 @@ async fn run_game(game: Game, handle: EngineHandle, steam: Option<PathBuf>, timi
             .await;
             tokio::select! {
                 _ = shutdown.wait_for(|&quit| quit) => return,
-                () = until(game, &handle, &mut changes, true) => {}
+                () = until_changed(game, &handle, &mut changes, wants) => {}
             }
         }
         just_changed = true;
@@ -173,9 +206,14 @@ fn remove_files(game: Game, steam: Option<&Path>) {
     }
 }
 
-/// Waits until the setting for `game` is `wanted`.
-async fn until(game: Game, handle: &EngineHandle, changes: &mut watch::Receiver<()>, wanted: bool) {
-    while game.is_wanted(&handle.get_config()) != wanted {
+/// Waits until the user wants something else than `before` from `game`.
+async fn until_changed(
+    game: Game,
+    handle: &EngineHandle,
+    changes: &mut watch::Receiver<()>,
+    before: Wants,
+) {
+    while game.wants(&handle.get_config()) == before {
         if changes.changed().await.is_err() {
             std::future::pending::<()>().await;
         }
@@ -189,21 +227,23 @@ enum SetupError {
     Io(io::Error),
 }
 
-/// Runs until the setting is turned off.
+/// Runs until the settings for the game are turned off.
 async fn follow(
     game: Game,
     handle: &EngineHandle,
     steam: Option<PathBuf>,
     timing: Timing,
     changes: &mut watch::Receiver<()>,
-    just_changed: bool,
+    mut just_changed: bool,
 ) {
+    let mut wants = game.wants(&handle.get_config());
     let (listener, is_new) = match prepare(game, steam).await {
         Ok(ready) => ready,
         Err(err) => {
             tracing::warn!(?err, ?game, "no automatic clips");
             let name = game.name();
-            if just_changed {
+            // Not everyone who records matches has both games.
+            if just_changed && wants.clips {
                 let text = match err {
                     SetupError::NoGame => tr!(
                         "{name} was not found on this computer. After installing it, turn this off and on again.",
@@ -214,23 +254,11 @@ async fn follow(
                 let title = tr("No automatic clips yet", "Otomatik klip açılamadı");
                 handle.notify_error(title, &text);
             }
-            return until(game, handle, changes, false).await;
+            return until_changed(game, handle, changes, wants).await;
         }
     };
-    if just_changed && is_new {
-        handle.notify_info(
-            tr("Automatic clips are on", "Otomatik klip açık"),
-            match game {
-                Game::Cs2 => tr(
-                    "If CS2 is running, start it again.",
-                    "CS2 açıksa kapatıp yeniden aç.",
-                ),
-                Game::Dota2 => tr(
-                    "Add the launch option in Steam, then start Dota 2 again.",
-                    "Steam'de başlatma seçeneğini ekle, sonra Dota 2'yi yeniden aç.",
-                ),
-            },
-        );
+    if just_changed && is_new && wants.clips {
+        tell_to_restart(game, handle);
     }
 
     let (listener, token) = listener;
@@ -238,11 +266,21 @@ async fn follow(
     let mut receiving = tokio::task::JoinSet::new();
     receiving.spawn(receiver::receive(listener, tx));
     let mut tracker = game.tracker();
+    let mut matches = MatchCounter::default();
     let mut heard = false;
     loop {
         let config = handle.get_config();
-        if !game.is_wanted(&config) {
+        let before = std::mem::replace(&mut wants, game.wants(&config));
+        if !wants.anything() {
             return;
+        }
+        if wants.clips && !before.clips {
+            just_changed = true;
+            if heard {
+                tell_connected(game, handle);
+            } else {
+                tell_to_restart(game, handle);
+            }
         }
         let rules = timing.rules(game, &config);
         let next = tracker.next_poll(&rules);
@@ -252,28 +290,55 @@ async fn follow(
                 let state = GameState::parse(&body).filter(|state| state.has_token(&token));
                 if let Some(state) = state {
                     if !std::mem::replace(&mut heard, true) {
-                        let name = game.name();
-                        tracing::info!("{name} is connected");
-                        if just_changed {
-                            handle.notify_info(
-                                &tr!("{name} is connected", "{name} bağlandı"),
-                                tr(
-                                    "Good moments are saved by themselves.",
-                                    "İyi anlar kendiliğinden kaydedilir.",
-                                ),
-                            );
+                        tracing::info!("{} is connected", game.name());
+                        if just_changed && wants.clips {
+                            tell_connected(game, handle);
                         }
                     }
-                    tracker.update(Instant::now(), &state);
+                    let app = game.app_name();
+                    handle.set_playing(app, matches.update(game.current_match(&state)));
+                    let kills = tracker.update(Instant::now(), &state);
+                    if kills > 0 {
+                        handle.mark_kills(app, kills);
+                    }
                 }
             }
             () = wake, if next.is_some() => {}
             changed = changes.changed() => if changed.is_err() { return },
         }
         while let Some(moment) = tracker.poll(Instant::now(), &rules) {
-            save(game, handle, moment, &rules);
+            if wants.clips {
+                save(game, handle, moment, &rules);
+            }
         }
     }
+}
+
+fn tell_to_restart(game: Game, handle: &EngineHandle) {
+    handle.notify_info(
+        tr("Automatic clips are on", "Otomatik klip açık"),
+        match game {
+            Game::Cs2 => tr(
+                "If CS2 is running, start it again.",
+                "CS2 açıksa kapatıp yeniden aç.",
+            ),
+            Game::Dota2 => tr(
+                "Add the launch option in Steam, then start Dota 2 again.",
+                "Steam'de başlatma seçeneğini ekle, sonra Dota 2'yi yeniden aç.",
+            ),
+        },
+    );
+}
+
+fn tell_connected(game: Game, handle: &EngineHandle) {
+    let name = game.name();
+    handle.notify_info(
+        &tr!("{name} is connected", "{name} bağlandı"),
+        tr(
+            "Good moments are saved by themselves.",
+            "İyi anlar kendiliğinden kaydedilir.",
+        ),
+    );
 }
 
 /// Listens, and tells the game where. Returns whether the game has to be started again.

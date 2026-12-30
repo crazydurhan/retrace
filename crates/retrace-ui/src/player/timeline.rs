@@ -69,3 +69,35 @@ impl TimelineView {
         }
     }
 }
+
+/// A jump to a kill goes this far before it, to show how it came about.
+pub const KILL_LEAD_MS: u64 = 5_000;
+
+/// The video can only start at certain places, so a jump may land this much earlier.
+const MAX_LANDING_GAP_MS: u64 = 10_000;
+
+/// The kill to jump to from `position`, which is the next one or, if not `forward`, the one before.
+/// `last` is the kill of the last jump. Kills soon after each other are one fight, of which only the
+/// first is offered. `kills` have to be in order.
+pub fn next_kill_stop(
+    kills: &[u64],
+    position: u64,
+    last: Option<u64>,
+    forward: bool,
+) -> Option<u64> {
+    let mut before = None;
+    let mut stops = kills.iter().copied().filter(|&kill| {
+        let before = before.replace(kill);
+        before.is_none_or(|before| kill > before + KILL_LEAD_MS)
+    });
+    // While the jump's run-up plays, its kill counts as reached.
+    let run_up = KILL_LEAD_MS + MAX_LANDING_GAP_MS;
+    let from = last
+        .filter(|kill| (kill.saturating_sub(run_up)..=*kill).contains(&position))
+        .unwrap_or(position);
+    if forward {
+        stops.find(|&kill| kill > from)
+    } else {
+        stops.take_while(|&kill| kill < from).last()
+    }
+}

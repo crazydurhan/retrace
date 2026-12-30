@@ -4,6 +4,7 @@ use std::time::Instant;
 
 use super::integration::{GameState, Integration};
 use super::moment::{Moment, Rules, Tracker};
+use super::playing::CurrentMatch;
 
 /// Name of the game's program, by which its clips are listed.
 pub const APP_NAME: &str = "cs2";
@@ -16,6 +17,15 @@ pub const INTEGRATION: Integration = Integration {
 
 /// Modes that are one endless round, in which many kills are nothing special.
 const MODES_WITHOUT_ROUNDS: [&str; 2] = ["deathmatch", "gungameprogressive"];
+
+/// The match from loading the map to leaving it.
+pub fn current_match(state: &GameState) -> Option<CurrentMatch> {
+    let phase = state.text("/map/phase")?;
+    Some(CurrentMatch {
+        name: state.text("/map/name").unwrap_or_default().to_string(),
+        ended: phase == "gameover",
+    })
+}
 
 impl GameState {
     fn is_match(&self) -> bool {
@@ -73,25 +83,28 @@ impl KillTracker {
 }
 
 impl Tracker for KillTracker {
-    fn update(&mut self, now: Instant, state: &GameState) {
+    fn update(&mut self, now: Instant, state: &GameState) -> u32 {
         if !state.is_match() {
             self.close_round();
             self.seen = None;
-            return;
+            return 0;
         }
         let round = state.text("/round/phase");
         if round == Some("freezetime") {
             self.close_round();
             self.seen = Some(state.own_player().map_or(0, |(kills, _)| kills));
-            return;
+            return 0;
         }
+        let mut new = 0;
         let mut settled = round == Some("over");
         if let Some((kills, health)) = state.own_player() {
             if self.seen.is_some_and(|seen| kills < seen) {
                 self.close_round();
                 self.seen = Some(0);
             }
-            if self.seen.replace(kills).is_some_and(|seen| kills > seen) {
+            let seen = self.seen.replace(kills);
+            new = seen.map_or(0, |seen| kills.saturating_sub(seen));
+            if new > 0 {
                 let open = self.open.get_or_insert(Open {
                     moment: Moment {
                         first: now,
@@ -112,6 +125,7 @@ impl Tracker for KillTracker {
         {
             open.settled.get_or_insert(now);
         }
+        new
     }
 
     fn next_poll(&self, rules: &Rules) -> Option<Instant> {

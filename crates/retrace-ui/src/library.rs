@@ -513,6 +513,7 @@ mod tests {
             named: false,
             auto_kills: None,
             full_match: false,
+            kill_marks: Vec::new(),
         }
     }
 

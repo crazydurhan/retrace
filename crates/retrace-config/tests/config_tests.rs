@@ -895,6 +895,7 @@ fn whole_matches_are_recorded_only_when_wanted_and_may_take_50_gb() {
     let mut cfg: RetraceConfig = toml::from_str("version = 1").unwrap();
     assert!(!cfg.match_recording.enabled);
     assert_eq!(cfg.match_recording.max_gb, 50);
+    assert!(cfg.match_recording.kill_marks);
     // Without a limit. It has to survive being written to the file.
     cfg.match_recording.max_gb = 0;
     assert!(validate_config(&cfg).is_ok());

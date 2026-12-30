@@ -277,7 +277,7 @@ pub(super) fn render_hotkeys_section(
 }
 
 /// Keys on the Clips page and what they do. [`RetraceApp::handle_clips_key`] acts on them.
-pub(super) fn clip_keys() -> [(&'static str, &'static str); 18] {
+pub(super) fn clip_keys() -> [(&'static str, &'static str); 19] {
     [
         (
             tr("Space", "Boşluk"),
@@ -299,6 +299,13 @@ pub(super) fn clip_keys() -> [(&'static str, &'static str); 18] {
             tr(
                 "Start or end the trim here",
                 "Kırpmayı burada başlat ya da bitir",
+            ),
+        ),
+        (
+            "B, N",
+            tr(
+                "Previous or next kill in a match",
+                "Maçta önceki ya da sonraki leş",
             ),
         ),
         ("F", tr("Full screen", "Tam ekran")),
