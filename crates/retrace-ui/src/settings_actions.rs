@@ -266,7 +266,7 @@ impl RetraceApp {
         set_language(Language::from_setting(setting));
         self.inputs.set_placeholders(window, cx);
         self.clips_search_input.update(cx, |input, cx| {
-            input.set_placeholder(tr("Search clips", "Klip ara"), window, cx);
+            input.set_placeholder(tr("Search", "Ara"), window, cx);
         });
         self.library.follow_language(window, cx);
         show_speed(&self.speed_select, self.player_snapshot.speed, window, cx);

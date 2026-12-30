@@ -12,8 +12,8 @@ use retrace_gallery::ClipRecord;
 use retrace_ui::drag::drag_files;
 use retrace_ui::library::{ClipSort, Direction, Library};
 use retrace_ui::player::{
-    ClipGroup, SPEEDS, TrimRangeState, copy_files_to_clipboard, delete_clips_from_store,
-    load_gallery_snapshot, reveal_in_file_manager, set_clips_kept,
+    ClipGroup, SPEEDS, TimelineView, TrimRangeState, copy_files_to_clipboard,
+    delete_clips_from_store, load_gallery_snapshot, reveal_in_file_manager, set_clips_kept,
 };
 use retrace_ui::state::{AppTab, load_recent_clips_from_store};
 use retrace_ui::trouble::Problem;
@@ -43,6 +43,8 @@ pub struct Trash {
 pub enum Undo {
     /// Deleting this many clips.
     Clips(usize),
+    /// Deleting this many matches.
+    Matches(usize),
     /// Changing settings.
     Settings,
 }
@@ -134,6 +136,7 @@ impl RetraceApp {
                         clips.retain(|clip| !app.is_deleted(clip.id));
                         app.show_clips(Library::new(clips, app.library.view.sort), to_top);
                         app.thumbnails.forget_files();
+                        app.clips_matches = snapshot.matches;
                         app.set_clips_groups(apps, automatic, cx);
                         if sync_dir {
                             app.refresh_recent_clips(cx);
@@ -181,9 +184,36 @@ impl RetraceApp {
         }
     }
 
+    /// Whether the page offers matches next to the clips, which it does once there is a use for it.
+    pub(crate) fn offers_matches(&self) -> bool {
+        self.clips_filter.matches
+            || self.clips_matches > 0
+            || self.state.config.match_recording.enabled
+    }
+
+    /// Shows matches instead of clips, or clips again.
+    pub(crate) fn show_matches(&mut self, matches: bool, cx: &mut Context<Self>) {
+        if self.clips_filter.matches == matches {
+            return;
+        }
+        self.clips_filter.matches = matches;
+        // The other ones are of other apps.
+        self.clips_filter.group = ClipGroup::All;
+        self.clips_group_select_stale = true;
+        self.close_clip();
+        self.library.marks.clear();
+        self.library.cursor = None;
+        self.library.clear();
+        self.apply_filter(cx);
+    }
+
     /// Opens the Clips page as chosen in the settings, or the player with a clip.
     pub(crate) fn open_clips_tab(&mut self, target_clip_id: Option<i64>, cx: &mut Context<Self>) {
         self.state.set_active_tab(AppTab::Clips);
+        if target_clip_id.is_some_and(|id| self.library.clips().get(id).is_none()) {
+            // It comes from the dashboard, where there are only clips.
+            self.show_matches(false, cx);
+        }
         let prefers_grid = self.state.config.ui.clips_layout == ClipsLayout::Grid;
         self.library.grid = target_clip_id.is_none() && prefers_grid;
         self.library.back_to_grid = prefers_grid;
@@ -220,10 +250,13 @@ impl RetraceApp {
             self.fly_to_player(&clip, cx);
         }
         if !same_path || self.trim_state.is_none() {
-            self.trim_state = Some(TrimRangeState::for_clip(
+            let tracks = clip.audio_track_names.clone();
+            self.trim_state = Some(TrimRangeState::new(
                 clip.duration_ms,
-                clip.audio_track_names.clone(),
+                tracks,
+                clip.full_match,
             ));
+            self.timeline_start_ms = 0;
         }
         let path = clip.file_path.clone();
         self.library.reveal(clip.id, self.on_player_page());
@@ -408,7 +441,11 @@ impl RetraceApp {
             [clip] => clip.file_name.clone(),
             clips => {
                 let count = clips.len();
-                tr!("{count} clips", "{count} klip")
+                if self.clips_filter.matches {
+                    tr!("{count} matches", "{count} maç")
+                } else {
+                    tr!("{count} clips", "{count} klip")
+                }
             }
         };
         self.clips_notice = Some(match Problem::missing_files(&clips) {
@@ -452,7 +489,9 @@ impl RetraceApp {
     /// Whether protecting the clip changes anything, because it could be deleted automatically.
     pub(crate) fn can_keep(&self, clip: &ClipRecord) -> bool {
         let config = &self.state.config;
-        let limited = if clip.auto_kills.is_some() {
+        let limited = if clip.full_match {
+            config.match_recording.max_gb > 0
+        } else if clip.auto_kills.is_some() {
             config.auto_clips.max_gb > 0 && !clip.named
         } else {
             config.replay.max_clips_gb.is_some()
@@ -505,7 +544,9 @@ impl RetraceApp {
 
     /// Takes deleted clips out of the number of clips of each app and of the automatic ones.
     fn hide_deleted(&self, apps: &mut Vec<(String, u64)>, automatic: &mut u64) {
-        for clip in self.deleted_clips() {
+        let matches = self.clips_filter.matches;
+        let deleted = self.deleted_clips();
+        for clip in deleted.filter(|clip| clip.full_match == matches) {
             if clip.auto_kills.is_some() {
                 *automatic = automatic.saturating_sub(1);
             }
@@ -522,7 +563,16 @@ impl RetraceApp {
     /// The last thing that can still be undone, with its motion.
     pub(crate) fn undoable(&self) -> Option<(Undo, usize)> {
         let clips = self.trash.as_ref();
-        let clips = clips.map(|trash| (Undo::Clips(trash.clips.len()), trash.seq));
+        let clips = clips.map(|trash| {
+            let count = trash.clips.len();
+            let only_matches = trash.clips.iter().all(|clip| clip.full_match);
+            let undo = if only_matches {
+                Undo::Matches(count)
+            } else {
+                Undo::Clips(count)
+            };
+            (undo, trash.seq)
+        });
         let settings = self.replaced_settings.as_ref();
         let settings = settings.map(|replaced| (Undo::Settings, replaced.seq));
         clips
@@ -533,7 +583,7 @@ impl RetraceApp {
 
     pub(crate) fn undo(&mut self, cx: &mut Context<Self>) {
         match self.undoable() {
-            Some((Undo::Clips(_), _)) => self.undo_delete(cx),
+            Some((Undo::Clips(_) | Undo::Matches(_), _)) => self.undo_delete(cx),
             Some((Undo::Settings, _)) => self.undo_settings(cx),
             None => {}
         }
@@ -722,6 +772,22 @@ impl RetraceApp {
             self.set_speed(speed, cx);
             show_speed(&self.speed_select, speed, window, cx);
         }
+    }
+
+    /// What the timeline shows of the selected clip.
+    pub(crate) fn timeline_view(&self) -> TimelineView {
+        let full_match = self.selected_clip.as_ref();
+        let full_match = full_match.is_some_and(|clip| clip.full_match);
+        TimelineView::new(self.clip_duration_ms(), full_match, self.timeline_start_ms)
+    }
+
+    /// Keeps the playback position on the timeline.
+    pub(crate) fn follow_playhead(&mut self) {
+        let position = self.player_snapshot.position_ms;
+        let view = self.timeline_view();
+        self.timeline_start_ms = view
+            .following(self.scrub_preview_ms.unwrap_or(position))
+            .start_ms;
     }
 
     fn seek_by(&mut self, step_ms: i64, cx: &mut Context<Self>) {

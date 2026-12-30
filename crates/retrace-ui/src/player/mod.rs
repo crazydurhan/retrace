@@ -6,6 +6,7 @@ mod clip_files;
 mod selection;
 #[cfg(any(windows, test))]
 mod stretch;
+mod timeline;
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -25,13 +26,14 @@ pub(crate) use self::clip_files::normalize_win_path;
 pub use self::clip_files::{
     DISCORD_MAX_BYTES, GallerySnapshot, TrimRequest, copy_files_to_clipboard,
     delete_clips_from_store, forget_missing_clips, join_and_register_clips, load_gallery_snapshot,
-    next_discord_path, next_joined_path, next_trimmed_path, rename_clip, reveal_in_file_manager,
-    set_clips_kept, strip_windows_verbatim_prefix, trim_and_register_clip,
+    next_cut_path, next_discord_path, next_joined_path, next_trimmed_path, rename_clip,
+    reveal_in_file_manager, set_clips_kept, strip_windows_verbatim_prefix, trim_and_register_clip,
 };
 pub use self::selection::{
     ClipGroup, ClipsFilterState, DEFAULT_DOWNMIX_BITRATE_KBPS, MIN_TRIM_WINDOW_MS, TrimRangeState,
     format_timestamp_ms,
 };
+pub use self::timeline::TimelineView;
 
 /// Largest frame that is drawn. Larger ones take too long to upload 60 times a second.
 pub const MAX_FRAME_SIZE: (u32, u32) = (2560, 1440);

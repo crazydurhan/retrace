@@ -51,6 +51,7 @@ fn sample_clip(id: i64, app_name: &str, duration_ms: u64, size_bytes: u64) -> Cl
         kept: false,
         named: false,
         auto_kills: None,
+        full_match: false,
     }
 }
 

@@ -2,9 +2,11 @@
 
 use std::path::{Path, PathBuf};
 
-use chrono::Local;
+use chrono::{DateTime, Local, TimeDelta};
 use retrace_core::{ClockUs, RetraceError};
-use retrace_gallery::{ClipRecord, GalleryFilter, GalleryStore, parse_timestamp_from_filename};
+use retrace_gallery::{
+    ClipRecord, GalleryFilter, GalleryStore, MATCHES_FOLDER, parse_timestamp_from_filename,
+};
 use retrace_media::{AudioExportMode, LosslessTrimmer, TrimProgress, TrimVideo, join_clips};
 
 use crate::library::recorded_at;
@@ -12,15 +14,21 @@ use crate::library::recorded_at;
 /// What Discord accepts in one message without a subscription.
 pub const DISCORD_MAX_BYTES: u64 = 20_000_000;
 
+/// How the recorder writes a time into a file name.
+const FILE_TIME: &str = "%Y-%m-%d_%H-%M-%S";
+
 /// Snapshot returned from a background `GalleryStore` query.
 #[derive(Debug, Clone, Default)]
 pub struct GallerySnapshot {
     /// Filtered clips ordered newest-first.
     pub clips: Vec<ClipRecord>,
-    /// Every app with clips and how many it has, sorted by name and regardless of the filter.
+    /// Every app with clips and how many it has, sorted by name and regardless of the filter. If
+    /// the filter is for matches, these are the apps with matches.
     pub apps: Vec<(String, u64)>,
     /// How many clips were saved without a key press, regardless of the filter.
     pub automatic: u64,
+    /// How many matches there are, regardless of the filter.
+    pub matches: u64,
 }
 
 /// Path for a trimmed copy next to `src`, such as `<stem>_trimmed.<ext>`, or
@@ -38,6 +46,38 @@ pub fn next_discord_path(src: &Path) -> PathBuf {
 /// Path for a clip made of several, next to `first`. It is always an MP4.
 pub fn next_joined_path(first: &Path) -> PathBuf {
     next_copy_path(first, "joined", "mp4")
+}
+
+/// Path for a clip made of a match, which goes to the other clips. It is named after the moment
+/// that it shows, so that it has its place among them.
+pub fn next_cut_path(src: &Path, start_ms: u64, discord: bool) -> PathBuf {
+    let folder = src
+        .parent()
+        .filter(|folder| folder.ends_with(MATCHES_FOLDER));
+    let folder = folder.and_then(Path::parent).or(src.parent());
+    let file_name = src.file_name().and_then(|name| name.to_str()).unwrap_or("");
+    let moment = parse_timestamp_from_filename(file_name)
+        .and_then(|began| DateTime::from_timestamp(began, 0))
+        .and_then(|began| {
+            began.checked_add_signed(TimeDelta::milliseconds(i64::try_from(start_ms).ok()?))
+        });
+    let name = match moment {
+        Some(moment) => {
+            let time = moment.format(FILE_TIME).to_string();
+            // What follows the time of the match is the same length for every time.
+            let rest = file_name.get(time.len()..).unwrap_or(".mp4");
+            format!("{time}{rest}")
+        }
+        None => file_name.to_string(),
+    };
+    let path = folder.unwrap_or(Path::new("")).join(name);
+    if discord {
+        next_discord_path(&path)
+    } else if moment.is_some() && !path.exists() {
+        path
+    } else {
+        next_trimmed_path(&path)
+    }
 }
 
 /// A sibling of `src` that does not exist yet, with `suffix` added to the name.
@@ -70,17 +110,25 @@ pub fn load_gallery_snapshot(
     let mut store = GalleryStore::open(&db_path, &thumb_dir)?;
     if let Some(dir) = sync_output_dir
         && dir.is_dir()
-        && let Err(err) = store.sync_directory(dir)
     {
-        tracing::warn!(dir = %dir.display(), error = %err, "gallery directory sync failed");
+        let synced = store.sync_directory(dir).map(drop);
+        let synced = synced.and(store.refresh_matches(&dir.join(MATCHES_FOLDER)));
+        if let Err(err) = synced {
+            tracing::warn!(dir = %dir.display(), error = %err, "gallery directory sync failed");
+        }
     }
     let clips = store.query(filter)?;
-    let apps = store.list_apps()?;
-    let automatic = store.count_automatic()?;
+    let (apps, automatic) = if filter.matches {
+        (store.list_match_apps()?, 0)
+    } else {
+        (store.list_apps()?, store.count_automatic()?)
+    };
+    let matches = store.count_matches()?;
     Ok(GallerySnapshot {
         clips,
         apps,
         automatic,
+        matches,
     })
 }
 
@@ -95,6 +143,8 @@ pub struct TrimRequest {
     pub video: TrimVideo,
     /// Whether the user named the source. The copy has the same name with an addition.
     pub named: bool,
+    /// Whether the source is a match. The copy goes to the clips then.
+    pub from_match: bool,
 }
 
 /// Writes the trimmed clip next to its source under a new name and registers it in `gallery.db`.
@@ -103,7 +153,10 @@ pub fn trim_and_register_clip(
     request: &TrimRequest,
     progress: &TrimProgress,
 ) -> Result<ClipRecord, RetraceError> {
+    let discord = matches!(request.video, TrimVideo::Fit { .. });
+    let start_ms = u64::try_from(request.start_us.0 / 1_000).unwrap_or(0);
     let dest = match request.video {
+        _ if request.from_match => next_cut_path(&request.src, start_ms, discord),
         TrimVideo::Fit { .. } => next_discord_path(&request.src),
         TrimVideo::Copy | TrimVideo::Exact => next_trimmed_path(&request.src),
     };

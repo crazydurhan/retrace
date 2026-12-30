@@ -25,7 +25,8 @@ use retrace_ui::ipc_client::{IpcBridge, IpcIncoming};
 use retrace_ui::layout;
 use retrace_ui::library::LibraryView;
 use retrace_ui::player::{
-    ClipPlayerController, ClipsFilterState, PlayerSnapshot, PlayerStatus, TrimRangeState,
+    ClipPlayerController, ClipsFilterState, PlayerSnapshot, PlayerStatus, TimelineView,
+    TrimRangeState,
 };
 use retrace_ui::settings::{
     HardwareInventory, HotkeyAvailabilityState, HotkeyCaptureSlot, SettingsEditorState,
@@ -83,6 +84,8 @@ pub(crate) enum TimelineDrag {
     End,
     /// Playback position.
     Playhead,
+    /// Playback position on the bar for the whole match.
+    Overview,
 }
 
 /// What fills the window below the tabs.
@@ -127,6 +130,8 @@ pub struct RetraceApp {
     pub(crate) clips_apps: Vec<(String, u64)>,
     /// How many clips were saved without a key press.
     pub(crate) clips_automatic: u64,
+    /// How many matches there are.
+    pub(crate) clips_matches: u64,
     pub(crate) clips_group_select: Entity<SelectState<GroupChoices>>,
     /// Whether [`Self::clips_group_select`] still has to take over the clips or the filter.
     pub(crate) clips_group_select_stale: bool,
@@ -192,6 +197,12 @@ pub struct RetraceApp {
     pub(crate) speed_select: Entity<SpeedSelect>,
     pub(crate) scrub_preview_ms: Option<u64>,
     pub(crate) timeline_drag: Option<TimelineDrag>,
+    /// Whether playback goes on when the playhead is let go.
+    scrub_resumes: bool,
+    /// Where the visible part of a match starts on the timeline.
+    pub(crate) timeline_start_ms: u64,
+    /// Place of the bar for the whole match.
+    pub(crate) overview_bounds: Rc<Cell<Bounds<Pixels>>>,
     /// Window bounds of the clip timeline, recorded on every layout for hit testing.
     pub(crate) timeline_bounds: Rc<Cell<Bounds<Pixels>>>,
     pub(crate) clips_synced_once: bool,
@@ -235,7 +246,7 @@ impl RetraceApp {
         };
 
         let clips_search_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder(tr("Search clips", "Klip ara")));
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr("Search", "Ara")));
         let volume_slider = cx.new(|_| {
             SliderState::new()
                 .min(0.0)
@@ -257,8 +268,9 @@ impl RetraceApp {
             },
         );
 
-        let clips_group_select =
-            cx.new(|cx| SelectState::new(group_choices(&[], 0), None, window, cx).searchable(true));
+        let clips_group_select = cx.new(|cx| {
+            SelectState::new(group_choices(&[], 0, false), None, window, cx).searchable(true)
+        });
         let group_select_sub = cx.subscribe(
             &clips_group_select,
             |this, _, event: &SelectEvent<GroupChoices>, cx| {
@@ -361,6 +373,7 @@ impl RetraceApp {
             library: Browser::new(view, sort_select),
             clips_apps: Vec::new(),
             clips_automatic: 0,
+            clips_matches: 0,
             clips_group_select,
             clips_group_select_stale: false,
             clips_notices: NoticeBoard::default(),
@@ -408,6 +421,9 @@ impl RetraceApp {
             speed_select,
             scrub_preview_ms: None,
             timeline_drag: None,
+            scrub_resumes: false,
+            timeline_start_ms: 0,
+            overview_bounds: Rc::default(),
             timeline_bounds: Rc::default(),
             clips_synced_once: false,
             pending_select_clip_id: None,
@@ -494,10 +510,11 @@ impl RetraceApp {
                 let interval = this
                     .update(cx, |app, _| {
                         let active = app.state.active_tab == AppTab::Clips
-                            && matches!(
-                                app.player_snapshot.status,
-                                PlayerStatus::Playing | PlayerStatus::Loading
-                            );
+                            && (app.timeline_drag.is_some()
+                                || matches!(
+                                    app.player_snapshot.status,
+                                    PlayerStatus::Playing | PlayerStatus::Loading
+                                ));
                         if active {
                             PLAYER_POLL_ACTIVE
                         } else {
@@ -530,10 +547,17 @@ impl RetraceApp {
                                 } else {
                                     trim.track_names.clone()
                                 };
-                                *trim = TrimRangeState::for_clip(next_snap.duration_ms, names);
+                                *trim = TrimRangeState::new(
+                                    next_snap.duration_ms,
+                                    names,
+                                    clip.full_match,
+                                );
                             }
                             app.player_snapshot = next_snap;
                             app.explain_playback();
+                            if app.timeline_drag.is_none() {
+                                app.follow_playhead();
+                            }
                             changed = true;
                         }
                         // It shows how far it is.
@@ -763,25 +787,42 @@ impl RetraceApp {
         const GRAB_PX: f32 = 18.0;
         let bounds = self.timeline_bounds.get();
         let width = f32::from(bounds.size.width);
-        let duration_ms = self.clip_duration_ms();
+        let view = self.timeline_view();
         let Some(trim) = self
             .trim_state
             .as_ref()
-            .filter(|_| width > 0.0 && duration_ms > 0)
+            .filter(|_| width > 0.0 && view.span_ms > 0)
         else {
             return;
         };
         let offset = f32::from(x - bounds.origin.x);
         // Handles sit inside the kept range, so each is grabbed from its inner side.
-        let from_start = offset - trim.start_ratio() * width;
-        let from_end = trim.end_ratio() * width - offset;
-        self.timeline_drag = Some(if (-4.0..=GRAB_PX).contains(&from_start) {
+        let from_start = offset - view.ratio(trim.start_ms) * width;
+        let from_end = view.ratio(trim.end_ms) * width - offset;
+        let drag = if (-4.0..=GRAB_PX).contains(&from_start) {
             TimelineDrag::Start
         } else if (-4.0..=GRAB_PX).contains(&from_end) {
             TimelineDrag::End
         } else {
             TimelineDrag::Playhead
-        });
+        };
+        self.begin_drag(drag, x, cx);
+    }
+
+    /// Starts moving the playback position over the whole match.
+    pub(crate) fn begin_overview_drag(&mut self, x: Pixels, cx: &mut Context<Self>) {
+        if self.clip_duration_ms() > 0 {
+            self.begin_drag(TimelineDrag::Overview, x, cx);
+        }
+    }
+
+    fn begin_drag(&mut self, drag: TimelineDrag, x: Pixels, cx: &mut Context<Self>) {
+        self.timeline_drag = Some(drag);
+        let moves_playhead = matches!(drag, TimelineDrag::Playhead | TimelineDrag::Overview);
+        self.scrub_resumes = moves_playhead && self.player_snapshot.is_playing();
+        if self.scrub_resumes {
+            self.player.pause();
+        }
         self.update_timeline_drag(x, cx);
     }
 
@@ -790,25 +831,39 @@ impl RetraceApp {
         let Some(drag) = self.timeline_drag else {
             return;
         };
-        let bounds = self.timeline_bounds.get();
+        let (bounds, view) = if drag == TimelineDrag::Overview {
+            let whole = TimelineView::new(self.clip_duration_ms(), false, 0);
+            (self.overview_bounds.get(), whole)
+        } else {
+            (self.timeline_bounds.get(), self.timeline_view())
+        };
         let ratio = f32::from(x - bounds.origin.x) / f32::from(bounds.size.width).max(1.0);
-        let ms = (f64::from(ratio.clamp(0.0, 1.0)) * self.clip_duration_ms() as f64).round() as u64;
+        let ms = view.at(ratio);
         match (drag, self.trim_state.as_mut()) {
             (TimelineDrag::Start, Some(trim)) => trim.set_start_ms(ms),
             (TimelineDrag::End, Some(trim)) => trim.set_end_ms(ms),
-            // Seeking decodes, so only preview the position until the pointer is released.
-            _ => self.scrub_preview_ms = Some(ms),
+            _ if self.scrub_preview_ms == Some(ms) => {}
+            _ => {
+                self.scrub_preview_ms = Some(ms);
+                // The player skips places that it has no time for.
+                self.player.seek_ms(ms);
+                if drag == TimelineDrag::Overview {
+                    self.follow_playhead();
+                }
+            }
         }
         cx.notify();
     }
 
-    /// Finishes a timeline drag, seeking if the playhead was moved.
+    /// Finishes a timeline drag. The player goes on if it was playing.
     pub(crate) fn end_timeline_drag(&mut self, cx: &mut Context<Self>) {
         if self.timeline_drag.take().is_none() {
             return;
         }
-        if let Some(target_ms) = self.scrub_preview_ms.take() {
-            self.player.seek_ms(target_ms);
+        if self.scrub_preview_ms.take().is_some() {
+            if std::mem::take(&mut self.scrub_resumes) {
+                self.player.play();
+            }
             self.player_snapshot = self.player.snapshot();
         }
         cx.notify();
@@ -987,9 +1042,9 @@ impl RetraceApp {
         let pos_ms = self.player_snapshot.position_ms;
         if let Some(trim) = self.trim_state.as_mut() {
             if is_start {
-                trim.set_start_ms(pos_ms);
+                trim.mark_start(pos_ms);
             } else {
-                trim.set_end_ms(pos_ms);
+                trim.mark_end(pos_ms);
             }
             cx.notify();
         }
@@ -1042,6 +1097,8 @@ impl RetraceApp {
         let label = match done {
             Undo::Clips(1) => tr("Clip deleted", "Klip silindi").to_string(),
             Undo::Clips(count) => tr!("{count} clips deleted", "{count} klip silindi"),
+            Undo::Matches(1) => tr("Match deleted", "Maç silindi").to_string(),
+            Undo::Matches(count) => tr!("{count} matches deleted", "{count} maç silindi"),
             Undo::Settings => tr("Saved", "Kaydedildi").to_string(),
         };
         let time_left = div()
@@ -1218,7 +1275,11 @@ impl Render for RetraceApp {
             self.sync_settings_inputs(window, cx);
         }
         if std::mem::take(&mut self.clips_group_select_stale) {
-            let choices = group_choices(&self.clips_apps, self.clips_automatic);
+            let choices = group_choices(
+                &self.clips_apps,
+                self.clips_automatic,
+                self.clips_filter.matches,
+            );
             let chosen = self.clips_filter.group.clone();
             self.clips_group_select.update(cx, |select, cx| {
                 select.set_items(choices, window, cx);

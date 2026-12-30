@@ -11,6 +11,12 @@ pub const MIN_TRIM_WINDOW_MS: u64 = 500;
 /// Default target bitrate in kbps for single-track stereo AAC-LC audio downmix exports.
 pub const DEFAULT_DOWNMIX_BITRATE_KBPS: u32 = 192;
 
+/// Length of the part of a match that is marked before the user marks one.
+const MATCH_PART_MS: u64 = 30_000;
+
+/// A start this far before the marked part of a match begins another one.
+const NEW_PART_MS: u64 = 60_000;
+
 /// Clips that can be shown on their own.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum ClipGroup {
@@ -30,6 +36,8 @@ pub struct ClipsFilterState {
     pub search_query: String,
     /// Which clips the user chose to see.
     pub group: ClipGroup,
+    /// Whether the page shows matches instead of clips.
+    pub matches: bool,
 }
 
 impl ClipsFilterState {
@@ -43,7 +51,7 @@ impl ClipsFilterState {
         !self.search_query.trim().is_empty() || self.group != ClipGroup::All
     }
 
-    /// Shows every clip again.
+    /// Shows every clip, or every match, again.
     pub fn clear(&mut self) {
         self.search_query.clear();
         self.group = ClipGroup::All;
@@ -69,7 +77,7 @@ impl ClipsFilterState {
             automatic: self.group == ClipGroup::Automatic,
             limit: usize::MAX,
             offset: 0,
-            matches: false,
+            matches: self.matches,
         }
     }
 }
@@ -91,9 +99,20 @@ pub struct TrimRangeState {
     pub downmix_to_stereo: bool,
     /// Whether to start at the exact frame, which re-encodes the video.
     pub exact: bool,
+    /// Whether this is a match, of which the user wants a short part.
+    full_match: bool,
 }
 
 impl TrimRangeState {
+    /// Creates the state for a clip or a match.
+    pub fn new(duration_ms: u64, track_names: Vec<String>, full_match: bool) -> Self {
+        if full_match {
+            Self::for_match(duration_ms, track_names)
+        } else {
+            Self::for_clip(duration_ms, track_names)
+        }
+    }
+
     /// Creates default trim state spanning the full clip with all tracks enabled and stereo
     /// Share-ready single stereo AAC downmix selected by default.
     pub fn for_clip(duration_ms: u64, track_names: Vec<String>) -> Self {
@@ -106,6 +125,16 @@ impl TrimRangeState {
             enabled_tracks,
             downmix_to_stereo: true,
             exact: false,
+            full_match: false,
+        }
+    }
+
+    /// Creates the state for the recording of a whole game, with a short part marked.
+    pub fn for_match(duration_ms: u64, track_names: Vec<String>) -> Self {
+        Self {
+            end_ms: duration_ms.min(MATCH_PART_MS),
+            full_match: true,
+            ..Self::for_clip(duration_ms, track_names)
         }
     }
 
@@ -129,6 +158,23 @@ impl TrimRangeState {
             .saturating_add(self.min_window_ms())
             .min(self.duration_ms);
         self.end_ms = ms.clamp(min_end, self.duration_ms);
+    }
+
+    /// Starts the marked part at `ms`. In a match, that starts another part if the marked one is
+    /// before it or far away.
+    pub fn mark_start(&mut self, ms: u64) {
+        if self.full_match && (ms >= self.end_ms || ms + NEW_PART_MS < self.start_ms) {
+            self.end_ms = (ms + MATCH_PART_MS).min(self.duration_ms);
+        }
+        self.set_start_ms(ms);
+    }
+
+    /// Ends the marked part at `ms`. In a match, that marks another part if this one is after it.
+    pub fn mark_end(&mut self, ms: u64) {
+        if self.full_match && ms <= self.start_ms {
+            self.start_ms = ms.saturating_sub(MATCH_PART_MS);
+        }
+        self.set_end_ms(ms);
     }
 
     /// Enables or disables the audio track at zero-based index `idx` (out-of-bounds ignored).

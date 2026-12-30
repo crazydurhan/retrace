@@ -16,14 +16,11 @@ use retrace_core::{
     AudioTrackMetadata, ClockUs, CodecExtradata, ContainerFormat, EncodedAudioPacket,
     EncodedVideoPacket, Notifier, RetraceError, file_size, tr,
 };
-use retrace_gallery::GalleryStore;
+use retrace_gallery::{GalleryStore, MATCHES_FOLDER};
 use retrace_media::RecordingFile;
 
 use crate::filename::unique_clip_path;
 use crate::orchestrator::{EngineHardwareProvider, low_space_bytes};
-
-/// Folder of the matches in the clips folder. The Clips page does not look into it.
-pub const MATCHES_FOLDER: &str = "Matches";
 
 /// Packets that may wait for the disk. Most of them are in the replay anyway, so they take little
 /// memory of their own.

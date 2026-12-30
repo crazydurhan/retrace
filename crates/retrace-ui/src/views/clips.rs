@@ -1,6 +1,8 @@
 //! Clips: searchable list, player, trim timeline, and export actions.
 
+use std::cell::Cell;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::component::Disableable;
@@ -10,14 +12,14 @@ use gpui_kit::component::select::{Select, SelectItem, SelectState};
 use gpui_kit::component::slider::Slider;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AnimationExt, AnyElement, AppContext, ClickEvent, Context, Corners, Div, Entity, FontWeight,
-    InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit,
-    ParentElement, RenderImage, SharedString, SpringAnimation, StatefulInteractiveElement, Styled,
-    StyledImage, Window, canvas, div, img, px, relative,
+    AnimationExt, AnyElement, AppContext, Bounds, ClickEvent, Context, Corners, Div, Entity,
+    FontWeight, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
+    ObjectFit, ParentElement, Pixels, RenderImage, SharedString, SpringAnimation, Stateful,
+    StatefulInteractiveElement, Styled, StyledImage, Window, canvas, div, img, px, relative,
 };
 use retrace_core::{decimal, tr};
 use retrace_ui::layout;
-use retrace_ui::player::{PlayerStatus, SPEEDS, format_timestamp_ms};
+use retrace_ui::player::{PlayerStatus, SPEEDS, TimelineView, format_timestamp_ms};
 use retrace_ui::state::{
     clip_title, format_clip_subtitle, format_duration_ms, format_resolution, track_label,
 };
@@ -40,6 +42,8 @@ const HANDLE_WIDTH_PX: f32 = 14.0;
 const TIMELINE_HEIGHT_PX: f32 = 48.0;
 /// How far the full-screen controls move out of view, at least their height.
 const CONTROLS_TRAVEL_PX: f32 = 180.0;
+/// Height of the bar for the whole match below the timeline.
+const OVERVIEW_HEIGHT_PX: f32 = 18.0;
 const TRIM_STEP_MS: i64 = 1_000;
 
 /// Renders the clip list next to the player and trimmer.
@@ -475,21 +479,33 @@ pub fn render_fullscreen_player(
         )
 }
 
-/// The whole clip, with the kept range between two drag handles and the playback position.
+/// The clip, with the kept range between two drag handles and the playback position. Of a match, it
+/// shows a part, with the whole match below.
 fn render_timeline(
     app: &RetraceApp,
     height: f32,
     cx: &mut Context<RetraceApp>,
 ) -> impl IntoElement {
-    let duration_ms = app.clip_duration_ms();
-    let position_ms = app
-        .scrub_preview_ms
-        .unwrap_or(app.player_snapshot.position_ms)
-        .min(duration_ms);
-    let bounds_cell = app.timeline_bounds.clone();
+    let view = app.timeline_view();
+    let overview = view.is_part().then(|| render_overview(app, view, cx));
+    let height = match overview {
+        Some(_) => (height - OVERVIEW_HEIGHT_PX).max(TIMELINE_HEIGHT_PX),
+        None => height,
+    };
+    div()
+        .flex()
+        .flex_col()
+        .flex_shrink_0()
+        .w_full()
+        .gap(px(6.0))
+        .child(render_visible_part(app, view, height, cx))
+        .children(overview)
+}
 
-    let mut bar = div()
-        .id("clip-timeline")
+/// An empty bar that remembers its place.
+fn timeline_bar(id: &'static str, height: f32, place: Rc<Cell<Bounds<Pixels>>>) -> Stateful<Div> {
+    div()
+        .id(id)
         .relative()
         .flex_shrink_0()
         .w_full()
@@ -498,57 +514,113 @@ fn render_timeline(
         .overflow_hidden()
         .bg(theme::bg_well())
         .child(
-            canvas(move |bounds, _, _| bounds_cell.set(bounds), |_, _, _, _| {})
+            canvas(move |bounds, _, _| place.set(bounds), |_, _, _, _| {})
                 .absolute()
                 .size_full(),
-        );
+        )
+}
 
-    if let Some(trim) = app.trim_state.as_ref().filter(|_| duration_ms > 0) {
-        let (start, end) = (trim.start_ratio(), trim.end_ratio());
-        let playhead = (position_ms as f64 / duration_ms as f64) as f32;
-        let handle = || {
-            div()
-                .absolute()
-                .top_0()
-                .bottom_0()
-                .w(px(HANDLE_WIDTH_PX))
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(theme::hex(theme::BONE))
-                .cursor_ew_resize()
-                .child(div().w(px(2.0)).h(px(16.0)).bg(theme::hex(theme::INK)))
-        };
-        bar = bar
-            .cursor_pointer()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, event: &MouseDownEvent, _, cx| {
-                    this.begin_timeline_drag(event.position.x, cx);
-                }),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .bottom_0()
-                    .left(relative(start))
-                    .w(relative((end - start).max(0.0)))
-                    .bg(theme::key())
-                    .child(handle().left_0())
-                    .child(handle().right_0()),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .bottom_0()
-                    .left(relative(playhead.min(0.998)))
-                    .w(px(2.0))
-                    .bg(theme::text_primary()),
-            );
-    }
-    bar
+/// Something on a timeline between two places.
+fn stretch(from: f32, to: f32) -> Div {
+    div()
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .left(relative(from))
+        .w(relative((to - from).max(0.0)))
+}
+
+fn playhead(at: f32) -> Div {
+    div()
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .left(relative(at.min(0.998)))
+        .w(px(2.0))
+        .bg(theme::text_primary())
+}
+
+fn shown_position(app: &RetraceApp) -> u64 {
+    app.scrub_preview_ms
+        .unwrap_or(app.player_snapshot.position_ms)
+        .min(app.clip_duration_ms())
+}
+
+fn render_visible_part(
+    app: &RetraceApp,
+    view: TimelineView,
+    height: f32,
+    cx: &mut Context<RetraceApp>,
+) -> impl IntoElement {
+    let bar = timeline_bar("clip-timeline", height, app.timeline_bounds.clone());
+    let Some(trim) = app.trim_state.as_ref().filter(|_| view.span_ms > 0) else {
+        return bar;
+    };
+    let (start, end) = (view.ratio(trim.start_ms), view.ratio(trim.end_ms));
+    let position = view.ratio(shown_position(app));
+    let handle = || {
+        div()
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .w(px(HANDLE_WIDTH_PX))
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(theme::hex(theme::BONE))
+            .cursor_ew_resize()
+            .child(div().w(px(2.0)).h(px(16.0)).bg(theme::hex(theme::INK)))
+    };
+    // An edge that lies outside has no handle here.
+    let kept = (start < 1.0 && end > 0.0).then(|| {
+        stretch(start.max(0.0), end.min(1.0))
+            .bg(theme::key())
+            .children((start >= 0.0).then(|| handle().left_0()))
+            .children((end <= 1.0).then(|| handle().right_0()))
+    });
+    bar.cursor_pointer()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                this.begin_timeline_drag(event.position.x, cx);
+            }),
+        )
+        .children(kept)
+        .children((0.0..=1.0).contains(&position).then(|| playhead(position)))
+}
+
+/// The whole match, with the part that the timeline shows and the kept range.
+fn render_overview(
+    app: &RetraceApp,
+    view: TimelineView,
+    cx: &mut Context<RetraceApp>,
+) -> impl IntoElement + use<> {
+    let whole = |ms: u64| (ms as f64 / view.duration_ms as f64) as f32;
+    timeline_bar(
+        "match-overview",
+        OVERVIEW_HEIGHT_PX,
+        app.overview_bounds.clone(),
+    )
+    .cursor_pointer()
+    .on_mouse_down(
+        MouseButton::Left,
+        cx.listener(|this, event: &MouseDownEvent, _, cx| {
+            this.begin_overview_drag(event.position.x, cx);
+        }),
+    )
+    .child(
+        stretch(whole(view.start_ms), whole(view.start_ms + view.span_ms))
+            .min_w(px(6.0))
+            .bg(theme::key()),
+    )
+    .children(app.trim_state.as_ref().map(|trim| {
+        stretch(whole(trim.start_ms), whole(trim.end_ms))
+            .min_w(px(3.0))
+            .top_auto()
+            .h(px(4.0))
+            .bg(theme::hex(theme::BONE))
+    }))
+    .child(playhead(whole(shown_position(app))))
 }
 
 /// One playback speed.
@@ -903,7 +975,11 @@ fn render_actions(
     let trim_label = match app.trim_state.as_ref() {
         Some(trim) if trim.duration_ms > 0 => {
             let length = format_duration_ms(trim.selected_duration_ms());
-            tr!("Trim to {length}", "{length} olarak kırp")
+            if selected.is_some_and(|clip| clip.full_match) {
+                tr!("Cut a {length} clip", "{length} klip çıkar")
+            } else {
+                tr!("Trim to {length}", "{length} olarak kırp")
+            }
         }
         _ => tr("Trim", "Kırp").to_string(),
     };

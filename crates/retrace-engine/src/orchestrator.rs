@@ -15,7 +15,7 @@ use retrace_core::{
     MonitorInfo, Notifier, ReplayState, RetraceError, SaveNotification, VideoCodec, file_size,
     set_language, tr,
 };
-use retrace_gallery::GalleryStore;
+use retrace_gallery::{GalleryStore, MATCHES_FOLDER};
 use retrace_ipc::{
     EngineEvent, EngineTelemetry, IpcConnection, IpcEndpoint, IpcError, IpcMessage, IpcRequest,
     IpcResponse, IpcServer,
@@ -24,7 +24,7 @@ use retrace_media::ClipMuxer;
 use tokio::sync::{broadcast, watch};
 
 use crate::filename::unique_clip_path;
-use crate::match_recorder::{self, MATCHES_FOLDER, MatchRecorder};
+use crate::match_recorder::{self, MatchRecorder};
 
 /// Capacity of the internal [`EngineEvent`] broadcast bus shared across all connected IPC clients.
 const EVENT_BUS_CAPACITY: usize = 256;

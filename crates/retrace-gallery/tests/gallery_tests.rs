@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use retrace_gallery::{
-    DEFAULT_QUERY_LIMIT, GalleryFilter, GalleryStore, is_supported_clip_path,
+    DEFAULT_QUERY_LIMIT, GalleryFilter, GalleryStore, MATCHES_FOLDER, is_supported_clip_path,
     parse_app_name_from_filename, parse_timestamp_from_filename,
 };
 
@@ -1046,7 +1046,14 @@ fn matches_are_kept_apart_from_clips_and_have_a_limit_of_their_own() {
         matches: true,
         ..GalleryFilter::default()
     };
-    assert_eq!(store.query(&only_matches).unwrap().len(), 3);
+    let matches = store.query(&only_matches).unwrap();
+    assert_eq!(matches.len(), 3);
+    assert!(matches.iter().all(|found| found.full_match) && !shown[0].full_match);
+    assert_eq!(store.count_matches().unwrap(), 3);
+    assert_eq!(
+        store.list_match_apps().unwrap(),
+        [("Shooter".to_string(), 3)]
+    );
 
     // Neither limit touches what the other one is for.
     let none = dir.path();
@@ -1057,6 +1064,34 @@ fn matches_are_kept_apart_from_clips_and_have_a_limit_of_their_own() {
     assert_eq!(store.delete_oldest_matches(size).unwrap(), 1);
     let left: Vec<_> = saved.iter().map(|(path, _)| path.exists()).collect();
     assert_eq!(left, [true, false, true]);
+}
+
+#[cfg(feature = "ffmpeg")]
+#[test]
+fn the_window_finds_matches_but_not_the_one_that_is_being_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let matches = dir.path().join(MATCHES_FOLDER);
+    let mut store =
+        GalleryStore::open(&dir.path().join("gallery.db"), &dir.path().join("thumbs")).unwrap();
+    // Nobody has recorded a match yet.
+    store.refresh_matches(&matches).unwrap();
+    std::fs::create_dir_all(&matches).unwrap();
+    let old = ffmpeg_fixtures::write_small_fixture_mp4(&matches, "2026-12-22_20-00-00_Old.mp4");
+    let current = ffmpeg_fixtures::write_small_fixture_mp4(&matches, "2026-12-22_20-01-00_New.mp4");
+    store.match_begun(&current, "Shooter").unwrap();
+
+    store.refresh_matches(&matches).unwrap();
+    assert_eq!(store.count_matches().unwrap(), 1);
+
+    std::fs::remove_file(&old).unwrap();
+    store.refresh_matches(&matches).unwrap();
+    assert_eq!(store.count_matches().unwrap(), 0);
+    // The engine still knows about it.
+    store.sync_matches(&matches, &Default::default()).unwrap();
+    assert_eq!(
+        store.list_match_apps().unwrap(),
+        [("Shooter".to_string(), 1)]
+    );
 }
 
 #[cfg(feature = "ffmpeg")]

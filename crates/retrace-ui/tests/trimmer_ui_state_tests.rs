@@ -6,8 +6,9 @@ use retrace_core::ClockUs;
 use retrace_media::{AudioExportMode, DecodedVideoFrame};
 use retrace_ui::player::{
     AudioSampleQueue, ClipGroup, ClipPlayerController, ClipsFilterState, MIN_TRIM_WINDOW_MS,
-    PlayerSnapshot, PlayerStatus, TrimRangeState, format_timestamp_ms, frame_to_render_image,
-    next_discord_path, next_trimmed_path, scale_f32_samples_into, strip_windows_verbatim_prefix,
+    PlayerSnapshot, PlayerStatus, TimelineView, TrimRangeState, format_timestamp_ms,
+    frame_to_render_image, next_cut_path, next_discord_path, next_trimmed_path,
+    scale_f32_samples_into, strip_windows_verbatim_prefix,
 };
 
 #[test]
@@ -172,10 +173,100 @@ fn clips_filter_state_maps_to_gallery_filter_cleanly() {
     let gf = filter.to_gallery_filter();
     assert_eq!((gf.app_name, gf.automatic), (None, true));
 
+    // Matches are a place of their own, not something that the filter leaves out.
+    filter.matches = true;
+    assert!(filter.to_gallery_filter().matches);
     filter.clear();
+    assert!(filter.matches);
     assert_eq!(filter.search_query, "");
     assert_eq!(filter.group, ClipGroup::All);
     assert!(!filter.is_active());
+}
+
+#[test]
+fn a_mark_in_a_match_goes_where_the_user_is() {
+    let hour = 3_600_000;
+    let mut trim = TrimRangeState::for_match(hour, vec![]);
+    let range = |trim: &TrimRangeState| (trim.start_ms, trim.end_ms);
+    assert_eq!(range(&trim), (0, 30_000));
+
+    // Far from the old mark, a new one begins or ends there.
+    trim.mark_start(1_000_000);
+    assert_eq!(range(&trim), (1_000_000, 1_030_000));
+    trim.mark_end(1_200_000);
+    assert_eq!(range(&trim), (1_000_000, 1_200_000));
+    // A little earlier or later only moves the edge.
+    trim.mark_start(980_000);
+    assert_eq!(range(&trim), (980_000, 1_200_000));
+    trim.mark_start(1_100_000);
+    assert_eq!(range(&trim), (1_100_000, 1_200_000));
+    trim.mark_end(500_000);
+    assert_eq!(range(&trim), (470_000, 500_000));
+    trim.mark_start(100_000);
+    assert_eq!(range(&trim), (100_000, 130_000));
+
+    // At the edges of the match.
+    trim.mark_start(hour);
+    assert_eq!(range(&trim), (hour - MIN_TRIM_WINDOW_MS, hour));
+    trim.mark_end(0);
+    assert_eq!(range(&trim), (0, MIN_TRIM_WINDOW_MS));
+    assert_eq!(range(&TrimRangeState::for_match(9_000, vec![])), (0, 9_000));
+
+    // In a clip, the other edge stays.
+    let mut clip = TrimRangeState::for_clip(60_000, vec![]);
+    clip.mark_end(20_000);
+    clip.mark_start(40_000);
+    assert_eq!(range(&clip), (19_500, 20_000));
+}
+
+#[test]
+fn the_timeline_of_a_match_shows_a_part_that_follows_the_playhead() {
+    let hour = 3_600_000;
+    let short = TimelineView::new(200_000, true, 0);
+    assert!(!short.is_part());
+    assert_eq!((short.start_ms, short.span_ms), (0, 200_000));
+    assert!(!TimelineView::new(hour, false, 0).is_part());
+
+    let at = |start| TimelineView::new(hour, true, start);
+    let view = at(600_000);
+    assert!(view.is_part());
+    assert_eq!(view.span_ms, 120_000);
+    assert_eq!(view.at(0.5), 660_000);
+    assert_eq!(view.ratio(660_000), 0.5);
+    assert!(view.ratio(0) < 0.0 && view.ratio(hour) > 1.0);
+
+    assert_eq!(view.following(600_000), at(600_000));
+    assert_eq!(view.following(720_000), at(600_000));
+    // Playing past its end turns the page, and a jump goes to the middle.
+    assert_eq!(view.following(720_100), at(708_100));
+    assert_eq!(view.following(2_000_000), at(1_940_000));
+    assert_eq!(view.following(10_000), at(0));
+    assert_eq!(view.following(hour), at(hour - 120_000));
+    // It never leaves the match.
+    assert_eq!(at(hour), at(hour - 120_000));
+}
+
+#[test]
+fn a_clip_cut_from_a_match_is_named_after_its_moment_and_leaves_the_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let clips = dir.path();
+    let matches = clips.join("Matches");
+    let recorded = matches.join("2026-12-31_23-50-00_Counter-Strike-2.mp4");
+    let cut = |src: &Path, start_ms, discord| next_cut_path(src, start_ms, discord);
+
+    let first = cut(&recorded, 630_500, false);
+    assert_eq!(
+        first,
+        clips.join("2027-01-01_00-00-30_Counter-Strike-2.mp4")
+    );
+    fs::write(&first, b"x").unwrap();
+    let second = clips.join("2027-01-01_00-00-30_Counter-Strike-2_trimmed.mp4");
+    assert_eq!(cut(&recorded, 630_500, false), second);
+    let discord = clips.join("2027-01-01_00-00-30_Counter-Strike-2_discord.mp4");
+    assert_eq!(cut(&recorded, 630_500, true), discord);
+
+    let named = matches.join("Final.mp4");
+    assert_eq!(cut(&named, 5_000, false), clips.join("Final_trimmed.mp4"));
 }
 
 #[test]
@@ -580,6 +671,48 @@ fn make_test_clip(file: &Path) {
         .status()
         .unwrap();
     assert!(made.success());
+}
+
+#[cfg(feature = "ffmpeg")]
+#[test]
+fn a_clip_cut_from_a_match_is_among_the_clips() {
+    use retrace_media::{TrimProgress, TrimVideo};
+    use retrace_ui::player::{TrimRequest, load_gallery_snapshot, trim_and_register_clip};
+
+    let dir = tempfile::tempdir().unwrap();
+    let clips = dir.path().join("clips");
+    let matches = clips.join("Matches");
+    fs::create_dir_all(&matches).unwrap();
+    let file = matches.join("2026-12-22_20-00-00_CS2.mp4");
+    make_test_clip(&file);
+    let data = dir.path().join("data");
+    let shown = |matches| {
+        let filter = ClipsFilterState {
+            matches,
+            ..ClipsFilterState::default()
+        };
+        load_gallery_snapshot(&data, &filter.to_gallery_filter(), Some(&clips)).unwrap()
+    };
+    let before = shown(true);
+    assert_eq!((before.clips.len(), before.matches), (1, 1));
+    assert_eq!(before.apps, [("CS2".to_string(), 1)]);
+    assert!(shown(false).clips.is_empty() && shown(false).apps.is_empty());
+
+    let request = TrimRequest {
+        src: before.clips[0].file_path.clone(),
+        app_name: "CS2".into(),
+        start_us: ClockUs(0),
+        end_us: ClockUs(100_000),
+        audio_mode: AudioExportMode::MuteAll,
+        video: TrimVideo::Copy,
+        named: false,
+        from_match: true,
+    };
+    let cut = trim_and_register_clip(&data, &request, &TrimProgress::default()).unwrap();
+    let after = shown(false);
+    assert_eq!(after.clips[0].id, cut.id);
+    assert!(!after.clips[0].full_match);
+    assert_eq!((after.clips.len(), after.matches), (1, 1));
 }
 
 #[cfg(feature = "ffmpeg")]

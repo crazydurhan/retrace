@@ -167,8 +167,8 @@ fn match_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoEle
             "match-recording",
             tr("Record whole matches", "Maçların tamamını kaydet"),
             tr(
-                "While Retrace records, every game is also written to the disk, from start to end. The files are in the Matches folder inside your clips folder. The key saves clips as before.",
-                "Retrace kaydederken oyun baştan sona diske de yazılır. Dosyalar klip klasöründeki Matches klasöründe durur. Tuşla klip kaydetmek eskisi gibi çalışır.",
+                "While Retrace records, every game is also written to the disk, from start to end. They are under Matches on the Clips page. The key saves clips as before.",
+                "Retrace kaydederken oyun baştan sona diske de yazılır. Klipler sayfasında Maçlar bölümünde durur. Tuşla klip kaydetmek eskisi gibi çalışır.",
             ),
             matches.enabled,
             cx,

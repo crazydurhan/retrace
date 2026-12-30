@@ -135,6 +135,7 @@ mod tests {
             kept: false,
             named: false,
             auto_kills: None,
+            full_match: false,
         }
     }
 

@@ -26,11 +26,11 @@ pub use filename::{FALLBACK_APP_NAME, render_clip_filename, render_clip_stem, un
 pub use hotkey::{
     HotkeyAction, HotkeyChord, HotkeyEvent, HotkeyKey, HotkeyModifiers, parse_hotkey_chord,
 };
-pub use match_recorder::MATCHES_FOLDER;
 pub use orchestrator::{
     EngineHandle, EngineHardwareProvider, EngineOrchestrator, EngineOrchestratorOptions,
     HardwareInventory, NullHardwareProvider, SavedReplayInfo,
 };
+pub use retrace_gallery::MATCHES_FOLDER;
 pub use toast_pill::{PillAccent, compute_pill_origin};
 pub use tray::{TrayAction, TrayStatus, format_tray_tooltip, generate_status_icon_rgba};
 

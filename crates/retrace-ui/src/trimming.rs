@@ -107,6 +107,7 @@ impl RetraceApp {
             audio_mode: trim.export_audio_mode(),
             video,
             named: clip.named,
+            from_match: clip.full_match,
         };
         let kind = match video {
             TrimVideo::Fit { .. } => JobKind::Discord,
@@ -195,14 +196,24 @@ impl RetraceApp {
                 let name = &clip.file_name;
                 let length = format_duration_ms(clip.duration_ms);
                 let size = format_bytes(clip.size_bytes);
-                self.clips_notice = Some(Ok(tr!(
-                    "Saved {name}, {length}, {size}",
-                    "{name} kaydedildi, {length}, {size}",
-                )));
+                let from_match = job.sources[0].full_match;
+                self.clips_notice = Some(Ok(if from_match {
+                    tr!(
+                        "Saved {name} to your clips, {length}, {size}",
+                        "{name} kliplerine kaydedildi, {length}, {size}",
+                    )
+                } else {
+                    tr!(
+                        "Saved {name}, {length}, {size}",
+                        "{name} kaydedildi, {length}, {size}",
+                    )
+                }));
                 // It opens by itself only if the user still looks at the clip it came from.
                 let selected = self.selected_clip.as_ref().map(|clip| clip.id);
                 let unchanged = job.kind == JobKind::Join || selected == Some(job.sources[0].id);
-                if self.state.active_tab == AppTab::Clips && !self.library.grid && unchanged {
+                // From a match, the user may want more than one.
+                let opens = unchanged && !from_match;
+                if self.state.active_tab == AppTab::Clips && !self.library.grid && opens {
                     self.pending_select_clip_id = Some(clip.id);
                 }
                 self.refresh_gallery(false, cx);

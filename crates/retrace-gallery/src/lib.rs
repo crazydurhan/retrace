@@ -23,6 +23,9 @@ pub use scanner::{
 
 use db::LimitedKind;
 
+/// Folder inside the clips folder that holds recordings of whole games.
+pub const MATCHES_FOLDER: &str = "Matches";
+
 /// Indexed metadata for a single clip stored in the gallery SQLite database.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ClipRecord {
@@ -62,6 +65,8 @@ pub struct ClipRecord {
     /// Kills in the round that this clip was saved for without a key press. `None` if the user
     /// saved it.
     pub auto_kills: Option<u32>,
+    /// Whether this is the recording of a whole game instead of a clip.
+    pub full_match: bool,
 }
 
 /// Persistent SQLite-backed clip gallery index and thumbnail cache manager.
@@ -219,6 +224,7 @@ impl GalleryStore {
         db::remove_unfinished_match(&self.conn, &path)?;
         Ok(ClipRecord {
             recorded: true,
+            full_match: true,
             ..record
         })
     }
@@ -249,15 +255,31 @@ impl GalleryStore {
                 tracing::info!(path, "interrupted match added");
             }
         }
-        if folder.is_dir() {
-            let folder = scanner::canonicalize_clean(folder);
-            let (conn, thumbs) = (&mut self.conn, &self.thumb_cache_dir);
-            scanner::sync_directory_impl(conn, thumbs, &folder, &skipped)?;
-            // With the separator at its end, so that no other folder starts like it.
-            let within = scanner::path_to_utf8(&folder.join(""))?;
-            db::mark_folder_as_matches(&self.conn, &within)?;
+        self.index_matches(folder, &skipped)
+    }
+
+    /// Like [`Self::sync_matches`], for a program that does not know which of them are still being
+    /// written. It leaves out all whose end is missing.
+    pub fn refresh_matches(&mut self, folder: &Path) -> Result<(), RetraceError> {
+        let unfinished = db::unfinished_matches(&self.conn)?;
+        let skipped = unfinished.into_iter().map(|(path, _)| path.into());
+        self.index_matches(folder, &skipped.collect())
+    }
+
+    fn index_matches(
+        &mut self,
+        folder: &Path,
+        skipped: &HashSet<PathBuf>,
+    ) -> Result<(), RetraceError> {
+        if !folder.is_dir() {
+            return Ok(());
         }
-        Ok(())
+        let folder = scanner::canonicalize_clean(folder);
+        let (conn, thumbs) = (&mut self.conn, &self.thumb_cache_dir);
+        scanner::sync_directory_impl(conn, thumbs, &folder, skipped)?;
+        // With the separator at its end, so that no other folder starts like it.
+        let within = scanner::path_to_utf8(&folder.join(""))?;
+        db::mark_folder_as_matches(&self.conn, &within)
     }
 
     /// Gives a clip and its file a name, which may have a number added if it is taken. Characters
@@ -395,7 +417,17 @@ impl GalleryStore {
 
     /// Returns every app that has clips with the number of its clips, sorted by name.
     pub fn list_apps(&self) -> Result<Vec<(String, u64)>, RetraceError> {
-        db::list_apps(&self.conn)
+        db::list_apps(&self.conn, false)
+    }
+
+    /// Like [`Self::list_apps`], but for matches.
+    pub fn list_match_apps(&self) -> Result<Vec<(String, u64)>, RetraceError> {
+        db::list_apps(&self.conn, true)
+    }
+
+    /// Returns how many matches there are.
+    pub fn count_matches(&self) -> Result<u64, RetraceError> {
+        db::count_matches(&self.conn)
     }
 
     /// Removes the database row and cached thumbnail for `id`.

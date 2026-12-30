@@ -12,7 +12,7 @@ use crate::ClipRecord;
 /// Canonical column projection shared across all `SELECT` queries returning [`ClipRecord`].
 pub(crate) const CLIP_SELECT_COLUMNS: &str = "id, file_path, file_name, app_name, \
     created_at_unix, duration_ms, size_bytes, width, height, fps, codec, \
-    audio_track_names, thumbnail_path, recorded, kept, named, auto_kills";
+    audio_track_names, thumbnail_path, recorded, kept, named, auto_kills, full_match";
 
 /// Busy timeout applied to SQLite connections so concurrent `retrace-engine` writes and
 /// `retrace-ui` reads wait briefly instead of failing immediately with `SQLITE_BUSY`.
@@ -69,6 +69,7 @@ impl UpsertClipParams {
             kept: false,
             named: false,
             auto_kills: None,
+            full_match: false,
         }
     }
 }
@@ -604,21 +605,36 @@ pub(crate) fn count_automatic(conn: &Connection) -> Result<u64, RetraceError> {
     Ok(count.max(0) as u64)
 }
 
-/// Returns every non-empty app name with its number of clips, sorted by name. Names that differ
+/// Returns the number of matches.
+pub(crate) fn count_matches(conn: &Connection) -> Result<u64, RetraceError> {
+    let count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM clips WHERE full_match = 1",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|err| sqlite_err("failed to count matches", err))?;
+    Ok(count.max(0) as u64)
+}
+
+/// Returns every non-empty app name with its number of clips or of matches, sorted by name. Names that differ
 /// only in case count as one, as they do in the app filter.
-pub(crate) fn list_apps(conn: &Connection) -> Result<Vec<(String, u64)>, RetraceError> {
+pub(crate) fn list_apps(
+    conn: &Connection,
+    matches: bool,
+) -> Result<Vec<(String, u64)>, RetraceError> {
     let context = "failed to list apps";
     let mut stmt = conn
         .prepare(
             "SELECT MIN(app_name), COUNT(*)
              FROM clips
-             WHERE TRIM(app_name) != '' AND full_match = 0
+             WHERE TRIM(app_name) != '' AND full_match = ?1
              GROUP BY app_name COLLATE NOCASE
              ORDER BY app_name COLLATE NOCASE",
         )
         .map_err(|err| sqlite_err(context, err))?;
     let rows = stmt
-        .query_map([], |row| {
+        .query_map([matches], |row| {
             let clips: i64 = row.get(1)?;
             Ok((row.get(0)?, clips.max(0) as u64))
         })
@@ -684,6 +700,7 @@ pub(crate) fn row_to_clip_record(row: &Row<'_>) -> rusqlite::Result<ClipRecord> 
         kept: row.get(14)?,
         named: row.get(15)?,
         auto_kills: Some(row.get(16)?).filter(|&kills| kills > 0),
+        full_match: row.get(17)?,
     })
 }
 

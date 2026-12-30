@@ -31,7 +31,7 @@ use crate::app::RetraceApp;
 use crate::views::clips::{render_notices, render_rename};
 use crate::views::motion::{self, Glide, Regroup, arrival, hover_fill, thumbnail};
 use crate::views::scroll::{WheelGlide, WheelLayer};
-use crate::views::widgets::{group_title, key, note, text_key};
+use crate::views::widgets::{group_title, key, note, option, option_group, text_key};
 
 const ROW_HEIGHT_PX: f32 = 76.0;
 const ROW_GAP_PX: f32 = 4.0;
@@ -55,6 +55,8 @@ pub type GroupChoices = SearchableVec<GroupChoice>;
 pub struct GroupChoice {
     group: ClipGroup,
     clips: u64,
+    /// Whether these are matches.
+    matches: bool,
 }
 
 impl SelectItem for GroupChoice {
@@ -63,6 +65,7 @@ impl SelectItem for GroupChoice {
     fn title(&self) -> SharedString {
         match &self.group {
             ClipGroup::App(app) => app.clone().into(),
+            ClipGroup::All if self.matches => tr("All matches", "Tüm maçlar").into(),
             ClipGroup::All => tr("All clips", "Tüm klipler").into(),
             ClipGroup::Automatic => tr("Automatic", "Otomatik").into(),
         }
@@ -90,18 +93,21 @@ impl SelectItem for GroupChoice {
 
 /// Builds the filter's choices from every app and its number of clips, and the number of clips
 /// that were saved without a key press.
-pub fn group_choices(apps: &[(String, u64)], automatic: u64) -> GroupChoices {
+pub fn group_choices(apps: &[(String, u64)], automatic: u64, matches: bool) -> GroupChoices {
     let all = GroupChoice {
         group: ClipGroup::All,
         clips: apps.iter().map(|(_, clips)| clips).sum(),
+        matches,
     };
     let automatic = (automatic > 0).then_some(GroupChoice {
         group: ClipGroup::Automatic,
         clips: automatic,
+        matches,
     });
     let each = apps.iter().map(|(name, clips)| GroupChoice {
         group: ClipGroup::App(name.clone()),
         clips: *clips,
+        matches,
     });
     let choices = std::iter::once(all).chain(automatic).chain(each);
     SearchableVec::new(choices.collect::<Vec<_>>())
@@ -229,6 +235,12 @@ impl Browser {
         &mut self.clips
     }
 
+    /// Shows nothing until other clips are there.
+    pub fn clear(&mut self) {
+        self.clips = Library::default();
+        self.regroup = None;
+    }
+
     fn pane(&self) -> &Pane {
         if self.grid { &self.tiles } else { &self.list }
     }
@@ -344,6 +356,7 @@ pub fn render_list(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoE
                 .gap(px(theme::space_sm()))
                 .p(px(padding))
                 .pb(px(theme::space_sm()))
+                .children(kind_switch(app, cx).map(|switch| div().flex().child(switch)))
                 .child(
                     div()
                         .flex()
@@ -388,6 +401,7 @@ pub fn render_grid(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoE
         .flex()
         .items_center()
         .gap(px(theme::space_md()))
+        .children(kind_switch(app, cx).map(|switch| div().flex_shrink_0().child(switch)))
         .child(clip_count(app).flex_shrink_0().mr(px(theme::space_sm())))
         .child(
             div()
@@ -423,9 +437,43 @@ pub fn render_grid(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoE
         .child(render_marks_bar(app, cx))
 }
 
+/// Changes between clips and matches.
+fn kind_switch(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> Option<impl IntoElement + use<>> {
+    let matches = app.clips_filter.matches;
+    app.offers_matches().then(|| {
+        option_group([
+            option(
+                "show-clips",
+                tr("Clips", "Klipler"),
+                !matches,
+                cx.listener(|this, _, _, cx| this.show_matches(false, cx)),
+            ),
+            option(
+                "show-matches",
+                tr("Matches", "Maçlar"),
+                matches,
+                cx.listener(|this, _, _, cx| this.show_matches(true, cx)),
+            ),
+        ])
+    })
+}
+
 fn clip_count(app: &RetraceApp) -> Div {
-    let shown = app.library.clips.clips().len();
+    let clips = app.library.clips.clips();
+    let shown = clips.len();
     let all: u64 = app.clips_apps.iter().map(|(_, clips)| clips).sum();
+    if app.clips_filter.matches {
+        // They are what fills the disk.
+        let size = format_bytes(clips.iter().map(|clip| clip.size_bytes).sum());
+        return group_title(match shown {
+            _ if app.clips_filter.is_active() => {
+                tr!("{shown} of {all} matches", "{all} maçtan {shown}")
+            }
+            0 => tr("No matches", "Maç yok").to_string(),
+            1 => tr!("1 match, {size}", "1 maç, {size}"),
+            _ => tr!("{shown} matches, {size}", "{shown} maç, {size}"),
+        });
+    }
     group_title(if app.clips_filter.is_active() {
         tr!("{shown} of {all} clips", "{all} klipten {shown}")
     } else if shown == 1 {
@@ -467,8 +515,25 @@ fn render_shelf(
     let browser = &app.library;
     let pane = browser.pane();
     if browser.clips.clips().is_empty() {
+        let matches = app.clips_filter.matches;
         let text = if app.clips_loading {
-            tr("Loading clips", "Klipler yükleniyor")
+            if matches {
+                tr("Loading matches", "Maçlar yükleniyor")
+            } else {
+                tr("Loading clips", "Klipler yükleniyor")
+            }
+        } else if matches && app.clips_filter.is_active() {
+            tr("No matches fit your search.", "Aramana uyan maç yok.")
+        } else if matches && app.state.config.match_recording.enabled {
+            tr(
+                "No matches yet. Each one appears here when its game closes.",
+                "Henüz maç yok. Her maç, oyunu kapatınca burada görünür.",
+            )
+        } else if matches {
+            tr(
+                "No matches yet. Turn on match recording in the settings, under Clips.",
+                "Henüz maç yok. Maç kaydını Ayarlar'da Klipler bölümünden açabilirsin.",
+            )
         } else if app.clips_filter.is_active() {
             tr("No clips match your search.", "Aramana uyan klip yok.")
         } else {
@@ -874,7 +939,8 @@ fn render_marks_bar(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl Into
     )
     .tooltip("Ctrl+C")
     .on_click(cx.listener(|this, _, _, cx| this.copy_clips(this.chosen_clips(), cx)));
-    let join = (count > 1).then(|| {
+    // One file of several matches would be too large for anything.
+    let join = (count > 1 && !app.clips_filter.matches).then(|| {
         key("join-marked-btn", tr("Join", "Birleştir"))
             .tooltip(tr(
                 "Makes one clip of them, oldest first",
@@ -969,7 +1035,7 @@ mod tests {
     fn all_clips_come_first_and_then_the_automatic_ones() {
         let apps = [("Apex".to_string(), 3), ("Valorant".to_string(), 4)];
         let rows = |automatic| {
-            let choices = group_choices(&apps, automatic);
+            let choices = group_choices(&apps, automatic, false);
             (0..choices.items_count(0))
                 .filter_map(|row| choices.item(IndexPath::default().row(row)))
                 .map(|choice| (choice.title().to_string(), choice.clips))
