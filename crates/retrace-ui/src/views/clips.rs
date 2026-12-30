@@ -381,15 +381,18 @@ fn render_video(
                         .justify_end()
                         .p(px(theme::space_md()))
                         .child(
-                            key("player-fullscreen-btn", tr("Full screen", "Tam ekran"))
-                                .tooltip(tr(
-                                    "F, or double-click the video",
-                                    "F ya da videoya çift tıkla",
-                                ))
-                                .on_click(cx.listener(|this, _, window, cx| {
+                            symbol_key(
+                                "player-fullscreen-btn",
+                                Symbol::Enlarge,
+                                tr("Full screen", "Tam ekran"),
+                                tr("F, or double-click the video", "F ya da videoya çift tıkla"),
+                            )
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
                                     cx.stop_propagation();
                                     this.toggle_player_fullscreen(window, cx);
-                                })),
+                                },
+                            )),
                         ),
                 )
         }))
@@ -455,11 +458,12 @@ pub fn render_fullscreen_player(
                         .justify_between()
                         .child(render_playback(app, cx))
                         .child(
-                            text_key(
+                            quiet_symbol_key(
                                 "leave-fullscreen-btn",
+                                Symbol::Shrink,
                                 tr("Leave full screen", "Tam ekrandan çık"),
+                                "Esc",
                             )
-                            .tooltip("Esc")
                             .on_click(cx.listener(
                                 |this, _, window, cx| {
                                     this.toggle_player_fullscreen(window, cx);
@@ -719,12 +723,14 @@ fn render_playback(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoE
         .items_center()
         .gap(px(theme::space_sm()))
         .child(
-            symbol_key("player-play-pause-btn", play_symbol, play_label)
-                .tooltip(format!("{play_label} ({})", tr("Space", "Boşluk")))
-                .off_when(
-                    app.selected_clip.is_none() || matches!(snap.status, PlayerStatus::Error(_)),
-                )
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_playback(cx))),
+            symbol_key(
+                "player-play-pause-btn",
+                play_symbol,
+                play_label,
+                tr("Space", "Boşluk"),
+            )
+            .off_when(app.selected_clip.is_none() || matches!(snap.status, PlayerStatus::Error(_)))
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_playback(cx))),
         )
         .child(note(format!(
             "{} / {}",
@@ -732,8 +738,7 @@ fn render_playback(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoE
             format_duration_ms(duration_ms)
         )))
         .child(
-            quiet_symbol_key("player-mute-btn", sound_symbol, mute_label)
-                .tooltip(format!("{mute_label} (M)"))
+            quiet_symbol_key("player-mute-btn", sound_symbol, mute_label, "M")
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_mute(cx))),
         )
         .child(
@@ -754,23 +759,32 @@ fn render_playback(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoE
                 ),
         )
         .children((!marks.is_empty()).then(|| {
-            let jump = |id, label, tooltip, forward| {
-                text_key(id, label)
-                    .tooltip(tooltip)
+            let jump = |id, symbol, name, keys, forward| {
+                quiet_symbol_key(id, symbol, name, keys)
                     .off_when(app.mark_to_jump_to(forward).is_none())
                     .on_click(cx.listener(move |this, _, _, cx| this.jump_to_mark(forward, cx)))
             };
-            // Read together with the one next to it.
-            let before = tr("Previous", "Önceki");
-            let next = if marks.iter().any(|mark| mark.own) {
-                tr("Next mark", "Sonraki an")
+            let (before, next) = if marks.iter().any(|mark| mark.own) {
+                (
+                    tr("Previous mark", "Önceki işaret"),
+                    tr("Next mark", "Sonraki işaret"),
+                )
             } else {
-                tr("Next kill", "Sonraki leş")
+                (
+                    tr("Previous kill", "Önceki leş"),
+                    tr("Next kill", "Sonraki leş"),
+                )
             };
             div()
                 .flex()
-                .child(jump("previous-mark-btn", before, "B", false))
-                .child(jump("next-mark-btn", next, "N", true))
+                .child(jump(
+                    "previous-mark-btn",
+                    Symbol::Previous,
+                    before,
+                    "B",
+                    false,
+                ))
+                .child(jump("next-mark-btn", Symbol::Next, next, "N", true))
         }))
 }
 
@@ -1005,12 +1019,16 @@ fn render_actions(
             .into_any_element(),
     };
 
-    let delete = text_key("delete-clip-btn", tr("Delete", "Sil"))
-        .disabled(!has_clip)
-        .tooltip("Del")
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.delete_clips(this.selected_clip.iter().map(|clip| clip.id).collect(), cx);
-        }));
+    let delete = quiet_symbol_key(
+        "delete-clip-btn",
+        Symbol::Delete,
+        tr("Delete", "Sil"),
+        "Del",
+    )
+    .disabled(!has_clip)
+    .on_click(cx.listener(|this, _, _, cx| {
+        this.delete_clips(this.selected_clip.iter().map(|clip| clip.id).collect(), cx);
+    }));
 
     div()
         .flex()
@@ -1054,15 +1072,24 @@ fn render_actions(
                         })),
                 )
                 .child(
-                    text_key("reveal-clip-btn", tr("Show in folder", "Klasörde göster"))
-                        .disabled(!has_clip)
-                        .on_click(cx.listener(|this, _, _, cx| this.reveal_selected_clip(cx))),
+                    quiet_symbol_key(
+                        "reveal-clip-btn",
+                        Symbol::Folder,
+                        tr("Show in folder", "Klasörde göster"),
+                        "",
+                    )
+                    .disabled(!has_clip)
+                    .on_click(cx.listener(|this, _, _, cx| this.reveal_selected_clip(cx))),
                 )
                 .child(
-                    text_key("rename-clip-btn", tr("Rename", "Ad ver"))
-                        .disabled(!has_clip || app.trim_job.is_some())
-                        .tooltip("F2")
-                        .on_click(cx.listener(|this, _, window, cx| this.start_rename(window, cx))),
+                    quiet_symbol_key(
+                        "rename-clip-btn",
+                        Symbol::Rename,
+                        tr("Rename", "Ad ver"),
+                        "F2",
+                    )
+                    .disabled(!has_clip || app.trim_job.is_some())
+                    .on_click(cx.listener(|this, _, window, cx| this.start_rename(window, cx))),
                 )
                 .children(selected.filter(|clip| app.can_keep(clip)).map(|clip| {
                     let label = if clip.kept {

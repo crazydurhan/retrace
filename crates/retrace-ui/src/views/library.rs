@@ -31,7 +31,9 @@ use crate::app::RetraceApp;
 use crate::views::clips::{render_notices, render_rename};
 use crate::views::motion::{self, Glide, Regroup, arrival, hover_fill, thumbnail};
 use crate::views::scroll::{WheelGlide, WheelLayer};
-use crate::views::widgets::{group_title, key, note, option, option_group, text_key};
+use crate::views::widgets::{
+    Symbol, group_title, key, note, option, option_group, quiet_symbol_key, symbol_key, text_key,
+};
 
 const ROW_HEIGHT_PX: f32 = 76.0;
 const ROW_GAP_PX: f32 = 4.0;
@@ -329,6 +331,16 @@ impl Browser {
     }
 }
 
+fn search_field(app: &RetraceApp) -> Input {
+    let symbol = Symbol::Search
+        .icon()
+        .size(px(16.0))
+        .text_color(theme::text_secondary());
+    Input::new(&app.clips_search_input)
+        .prefix(symbol)
+        .cleanable(true)
+}
+
 /// The list next to the player.
 pub fn render_list(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoElement {
     let padding = theme::space_md();
@@ -361,16 +373,25 @@ pub fn render_list(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoE
                     div()
                         .flex()
                         .items_center()
-                        .justify_between()
-                        .pl(px(6.0))
-                        .child(clip_count(app).truncate())
-                        .children(app.library.back_to_grid.then(|| {
-                            text_key("clips-back-btn", tr("Back", "Geri"))
-                                .tooltip("Esc")
-                                .on_click(cx.listener(|this, _, _, cx| this.back_to_grid(cx)))
-                        })),
+                        .gap(px(6.0))
+                        .map(|title| {
+                            if app.library.back_to_grid {
+                                title.child(
+                                    quiet_symbol_key(
+                                        "clips-back-btn",
+                                        Symbol::Back,
+                                        tr("Back", "Geri"),
+                                        "Esc",
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| this.back_to_grid(cx))),
+                                )
+                            } else {
+                                title.pl(px(6.0))
+                            }
+                        })
+                        .child(clip_count(app).truncate()),
                 )
-                .child(Input::new(&app.clips_search_input).cleanable(true))
+                .child(search_field(app))
                 .child(
                     div()
                         .flex()
@@ -408,7 +429,7 @@ pub fn render_grid(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoE
                 .flex_1()
                 .min_w_0()
                 .max_w(px(320.0))
-                .child(Input::new(&app.clips_search_input).cleanable(true)),
+                .child(search_field(app)),
         )
         .children(group_filter(app).map(|select| div().w(px(200.0)).min_w_0().child(select)))
         .child(div().w(px(130.0)).flex_shrink_0().child(sort_filter(app)));
@@ -923,9 +944,13 @@ fn render_marks_bar(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl Into
         .gap(px(theme::space_sm()))
         .child(group_title(tr!("{count} selected", "{count} seçili")))
         .child(note(format_bytes(size)));
-    let clear = text_key("clear-marks-btn", tr("Clear", "Bırak"))
-        .tooltip("Esc")
-        .on_click(cx.listener(|this, _, _, cx| this.clear_marks(cx)));
+    let clear = quiet_symbol_key(
+        "clear-marks-btn",
+        Symbol::Close,
+        tr("Clear", "Bırak"),
+        "Esc",
+    )
+    .on_click(cx.listener(|this, _, _, cx| this.clear_marks(cx)));
     let all = text_key("mark-all-btn", tr("Select all", "Hepsini seç"))
         .tooltip("Ctrl+A")
         .on_click(cx.listener(|this, _, _, cx| this.mark_all(cx)));
@@ -958,9 +983,13 @@ fn render_marks_bar(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl Into
         key("keep-marked-btn", label)
             .on_click(cx.listener(|this, _, _, cx| this.toggle_keep(this.chosen_clips(), cx)))
     });
-    let delete = key("delete-marked-btn", tr("Delete", "Sil"))
-        .tooltip("Del")
-        .on_click(cx.listener(|this, _, _, cx| this.delete_clips(this.chosen_clips(), cx)));
+    let delete = symbol_key(
+        "delete-marked-btn",
+        Symbol::Delete,
+        tr("Delete", "Sil"),
+        "Del",
+    )
+    .on_click(cx.listener(|this, _, _, cx| this.delete_clips(this.chosen_clips(), cx)));
 
     let bar = div()
         .id("marks-bar")
@@ -1001,19 +1030,18 @@ fn render_marks_bar(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl Into
                     .justify_between()
                     .pl(px(6.0))
                     .child(summary)
-                    .child(clear.h(px(30.0))),
+                    .child(clear.size(px(30.0))),
             )
             .map(|bar| match join {
                 None => bar.child(actions.child(copy).children(keep).child(delete)),
                 // Four keys are too wide for one row.
                 Some(join) => {
                     let row = || div().flex().gap(px(theme::space_sm()));
-                    bar.child(row().child(copy.flex_1()).child(join.flex_1()))
-                        .child(
-                            row()
-                                .children(keep.map(|keep| keep.flex_1()))
-                                .child(delete.flex_1()),
-                        )
+                    bar.child(row().child(copy.flex_1()).child(delete)).child(
+                        row()
+                            .child(join.flex_1())
+                            .children(keep.map(|keep| keep.flex_1())),
+                    )
                 }
             })
     };

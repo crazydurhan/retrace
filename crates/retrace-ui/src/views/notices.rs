@@ -15,7 +15,7 @@ use retrace_ui::updates::{self, LastUpdate};
 
 use crate::app::RetraceApp;
 use crate::views::motion::{self, notice_arrival, notice_departure};
-use crate::views::widgets::{key, text_key};
+use crate::views::widgets::{Symbol, key, quiet_symbol_key};
 
 /// What a [`notice`] reports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,10 +64,12 @@ pub fn dismiss_key(
     dismiss: fn(&mut RetraceApp),
     cx: &mut Context<RetraceApp>,
 ) -> impl IntoElement + use<> {
-    text_key(id, tr("Dismiss", "Kapat")).on_click(cx.listener(move |this, _, _, cx| {
-        dismiss(this);
-        cx.notify();
-    }))
+    quiet_symbol_key(id, Symbol::Close, tr("Dismiss", "Kapat"), "").on_click(cx.listener(
+        move |this, _, _, cx| {
+            dismiss(this);
+            cx.notify();
+        },
+    ))
 }
 
 /// Says what went wrong and offers the step that helps.

@@ -40,7 +40,7 @@ use crate::app::RetraceApp;
 use crate::views::motion::{self, Glide};
 use crate::views::notices::{Notice, NoticeKind, notice, problem_notices};
 use crate::views::scroll::scroll_area;
-use crate::views::widgets::{heading, key, note, option, option_group, text_key};
+use crate::views::widgets::{Symbol, heading, key, note, option, option_group, text_key};
 
 const RAIL_WIDTH_PX: f32 = 200.0;
 /// Wider rows would put a label too far from its switch.
@@ -240,6 +240,7 @@ fn render_settings_header(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> imp
                         "settings-refresh-hw-btn",
                         tr("Refresh devices", "Aygıtları yenile"),
                     )
+                    .icon(Symbol::Refresh.icon())
                     .disabled(!connected)
                     .on_click(cx.listener(|this, _, _, cx| this.request_hardware_inventory(cx)))
                 }))

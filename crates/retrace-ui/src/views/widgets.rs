@@ -24,22 +24,44 @@ pub fn mark(size: f32) -> impl IntoElement {
     img(MARK.clone()).w(px(size)).h(px(size)).flex_shrink_0()
 }
 
-/// Symbols of the player. They take the color of the text around them.
+/// The symbols of Retrace. They take the color of the text around them.
 #[derive(Debug, Clone, Copy)]
 pub enum Symbol {
     Play,
     Pause,
     Sound,
     Muted,
+    Previous,
+    Next,
+    Enlarge,
+    Shrink,
+    Back,
+    Close,
+    Delete,
+    Folder,
+    Refresh,
+    Rename,
+    Search,
 }
 
 impl Symbol {
-    fn icon(self) -> Icon {
+    pub fn icon(self) -> Icon {
         let svg: &[u8] = match self {
             Self::Play => include_bytes!("../../assets/icons/play.svg"),
             Self::Pause => include_bytes!("../../assets/icons/pause.svg"),
             Self::Sound => include_bytes!("../../assets/icons/sound.svg"),
             Self::Muted => include_bytes!("../../assets/icons/muted.svg"),
+            Self::Previous => include_bytes!("../../assets/icons/previous.svg"),
+            Self::Next => include_bytes!("../../assets/icons/next.svg"),
+            Self::Enlarge => include_bytes!("../../assets/icons/enlarge.svg"),
+            Self::Shrink => include_bytes!("../../assets/icons/shrink.svg"),
+            Self::Back => include_bytes!("../../assets/icons/back.svg"),
+            Self::Close => include_bytes!("../../assets/icons/close.svg"),
+            Self::Delete => include_bytes!("../../assets/icons/delete.svg"),
+            Self::Folder => include_bytes!("../../assets/icons/folder.svg"),
+            Self::Refresh => include_bytes!("../../assets/icons/refresh.svg"),
+            Self::Rename => include_bytes!("../../assets/icons/rename.svg"),
+            Self::Search => include_bytes!("../../assets/icons/search.svg"),
         };
         Icon::default().data(svg).size(px(20.0))
     }
@@ -59,26 +81,43 @@ pub fn key(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Button {
     )
 }
 
-/// A [`key`] with a symbol. `name` says what it does to those who cannot see it.
-pub fn symbol_key(id: impl Into<ElementId>, symbol: Symbol, name: &'static str) -> Button {
-    raised(
-        Button::new(id).secondary().child(symbol.icon()),
-        theme::current().key_edge,
+/// A [`key`] with only a symbol. `name` says what it does, and `keys` do the same if not empty.
+pub fn symbol_key(id: impl Into<ElementId>, symbol: Symbol, name: &str, keys: &str) -> Button {
+    let button = Button::new(id).secondary();
+    named(
+        raised(button, theme::current().key_edge).w(px(44.0)),
+        symbol,
+        name,
+        keys,
     )
-    .w(px(44.0))
-    .px(px(0.0))
-    .accessibility_label(name)
 }
 
-/// A [`text_key`] with a symbol instead.
-pub fn quiet_symbol_key(id: impl Into<ElementId>, symbol: Symbol, name: &'static str) -> Button {
-    Button::new(id)
+/// A [`text_key`] with only a symbol, like [`symbol_key`].
+pub fn quiet_symbol_key(
+    id: impl Into<ElementId>,
+    symbol: Symbol,
+    name: &str,
+    keys: &str,
+) -> Button {
+    let button = Button::new(id)
         .ghost()
-        .child(symbol.icon())
         .size(px(34.0))
+        .text_color(theme::text_secondary());
+    named(button, symbol, name, keys)
+}
+
+fn named(button: Button, symbol: Symbol, name: &str, keys: &str) -> Button {
+    let tooltip = if keys.is_empty() {
+        name.to_string()
+    } else {
+        format!("{name} ({keys})")
+    };
+    button
+        .child(symbol.icon())
+        .flex_shrink_0()
         .px(px(0.0))
-        .text_color(theme::text_secondary())
-        .accessibility_label(name)
+        .accessibility_label(name.to_string())
+        .tooltip(tooltip)
 }
 
 /// A quiet action without a key around it.

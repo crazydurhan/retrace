@@ -18,7 +18,8 @@ use retrace_ui::trouble::Problem;
 use crate::app::RetraceApp;
 use crate::views::notices::{NoticeKind, notice};
 use crate::views::widgets::{
-    KeyExt, group_title, key, note, option, option_group, text_key, unavailable_option,
+    KeyExt, Symbol, group_title, key, note, option, option_group, quiet_symbol_key,
+    unavailable_option,
 };
 
 use super::rows::{OptionalTooltipExt, change, field_row, section};
@@ -197,14 +198,18 @@ pub(super) fn render_audio_source_row(
                 .items_center()
                 .gap(px(theme::space_sm()))
                 .children(is_removable.then(|| {
-                    text_key(("aud-src-remove", idx), tr("Remove", "Çıkar")).on_click(cx.listener(
-                        move |this, _, _, cx| {
-                            if let Err(err) = this.settings.remove_app_process_include(idx) {
-                                this.settings.problem = Some(Problem::new(err));
-                            }
-                            cx.notify();
-                        },
-                    ))
+                    quiet_symbol_key(
+                        ("aud-src-remove", idx),
+                        Symbol::Close,
+                        tr("Remove", "Çıkar"),
+                        "",
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Err(err) = this.settings.remove_app_process_include(idx) {
+                            this.settings.problem = Some(Problem::new(err));
+                        }
+                        cx.notify();
+                    }))
                 }))
                 .child(
                     Switch::new(("aud-src-mute", idx))
@@ -516,13 +521,17 @@ pub(super) fn render_process_loopback_card(
                     ))
                     .child(exclude_btn)
                     .children(app.settings.desktop_exclude_process().is_some().then(|| {
-                        text_key("clear-desktop-exclude-btn", tr("Clear", "Temizle")).on_click(
-                            cx.listener(|this, _, _, cx| {
-                                let _ = this.settings.set_desktop_exclude_process(None);
-                                this.input_to_clear = Some(this.inputs.desktop_exclude.clone());
-                                cx.notify();
-                            }),
+                        quiet_symbol_key(
+                            "clear-desktop-exclude-btn",
+                            Symbol::Close,
+                            tr("Clear", "Temizle"),
+                            "",
                         )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let _ = this.settings.set_desktop_exclude_process(None);
+                            this.input_to_clear = Some(this.inputs.desktop_exclude.clone());
+                            cx.notify();
+                        }))
                     })),
             )
             .child(note(exclude_current)),

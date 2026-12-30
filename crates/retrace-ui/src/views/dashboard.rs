@@ -25,7 +25,7 @@ use crate::views::motion::{self, arrival, thumbnail};
 use crate::views::notices::{Notice, NoticeKind, dismiss_key, notice, problem_notices};
 use crate::views::scroll::scroll_area;
 use crate::views::settings::update_key;
-use crate::views::widgets::{KeyExt, group_title, heading, key, main_key, note, text_key};
+use crate::views::widgets::{KeyExt, Symbol, group_title, heading, key, main_key, note, text_key};
 
 const FLYBACK: Duration = Duration::from_millis(720);
 /// Frames a second for the marks on the memory strip, which move slowly but all the time.
@@ -258,6 +258,7 @@ fn render_recorder(
                 )
                 .child(
                     text_key("open-clips-folder-btn", tr("Open folder", "Klasörü aç"))
+                        .icon(Symbol::Folder.icon())
                         .disabled(!connected)
                         .on_click(cx.listener(|this, _, _, cx| this.open_clips_folder(cx))),
                 ),

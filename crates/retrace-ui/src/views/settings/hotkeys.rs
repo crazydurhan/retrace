@@ -10,7 +10,7 @@ use retrace_ui::theme;
 
 use crate::app::RetraceApp;
 use crate::views::notices::{NoticeKind, notice};
-use crate::views::widgets::{note, option, option_group, text_key};
+use crate::views::widgets::{Symbol, note, option, option_group, quiet_symbol_key};
 
 use super::rows::{field_row, section, setting_switch_row};
 
@@ -99,19 +99,27 @@ pub fn hotkey_recorder_row(
 
     if listening {
         controls = controls.child(
-            text_key(("hotkey-cancel", slot as usize), tr("Cancel", "Vazgeç")).on_click(
-                cx.listener(|this, _, _, cx| {
-                    this.cancel_hotkey_capture(cx);
-                }),
-            ),
+            quiet_symbol_key(
+                ("hotkey-cancel", slot as usize),
+                Symbol::Close,
+                tr("Cancel", "Vazgeç"),
+                "Esc",
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.cancel_hotkey_capture(cx);
+            })),
         );
     } else if slot.is_optional() && current_value.is_some() {
         controls = controls.child(
-            text_key(("hotkey-clear", slot as usize), tr("Clear", "Temizle")).on_click(
-                cx.listener(move |this, _, _, cx| {
-                    this.apply_hotkey_chord(slot, None, cx);
-                }),
-            ),
+            quiet_symbol_key(
+                ("hotkey-clear", slot as usize),
+                Symbol::Close,
+                tr("Remove the shortcut", "Kısayolu kaldır"),
+                "",
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.apply_hotkey_chord(slot, None, cx);
+            })),
         );
     }
 
