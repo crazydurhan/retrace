@@ -22,7 +22,14 @@ for (const path of ["/", "/tr", "/privacy", "/tr/privacy"]) {
 }
 assert.equal((await ask("/other")).status, 404);
 
-let text = await (await ask(`/${A}`)).text();
+const page = await ask(`/${A}`);
+let text = await page.text();
+// Drive's player takes over when Google refuses the video.
+assert.ok(text.includes(`data-drive="https://drive.google.com/file/d/${A}/preview"`));
+const nonce = /<script nonce="([^"]+)">/.exec(text)[1];
+const rules = page.headers.get("Content-Security-Policy");
+assert.ok(rules.includes(`script-src 'nonce-${nonce}'; frame-src https://drive.google.com;`));
+assert.ok(!(await ask("/")).headers.get("Content-Security-Policy").includes("script-src"));
 assert.ok(text.includes(`og:video" content="https://x.dev/d/${A}.mp4"`));
 assert.ok(text.includes(`/files/${A}?alt=media&#38;key=k1"`));
 assert.ok(text.includes("Game&#60;b&#62;") && !text.includes("<b>"));

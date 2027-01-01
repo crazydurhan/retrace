@@ -12,6 +12,17 @@ const ICON = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect 
 const source = (id) =>
   `https://drive.usercontent.google.com/download?id=${id}&export=download&confirm=t`;
 const api = (id, query) => `https://www.googleapis.com/drive/v3/files/${id}?${query}`;
+// Google sometimes takes a viewer for a robot and refuses the video. Drive's own player, which is made
+// for other sites, then takes its place.
+const FALLBACK = `const video = document.querySelector("video");
+const useDrive = () => {
+  const frame = document.createElement("iframe");
+  frame.src = video.dataset.drive;
+  frame.allow = "autoplay; fullscreen";
+  video.replaceWith(frame);
+};
+if (video.error) useDrive();
+else video.addEventListener("error", useDrive, { once: true });`;
 export const escape = (text) => text.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 
 // What Google says about a clip that Retrace uploaded, or null. `env.KEY` is a key for the Drive
@@ -58,6 +69,7 @@ async function player(url, id, env) {
 <meta property="og:video:height" content="${height}">
 <meta name="twitter:card" content="player">`
       : `<meta name="twitter:card" content="summary_large_image">`;
+  const nonce = crypto.randomUUID();
   const video = escape(api(id, `alt=media&key=${env.KEY}`));
   return html(
     `<title>${name} - Retrace</title>
@@ -67,8 +79,11 @@ async function player(url, id, env) {
 <meta property="og:type" content="video.other">
 <meta property="og:url" content="${url.origin}/${id}">
 ${picture}${inChat}`,
-    `<main class="wide"><video src="${video}" controls autoplay playsinline></video>
-<h1 class="clip">${name}</h1><p class="quiet">${when}</p></main>`,
+    `<main class="wide"><video src="${video}" data-drive="https://drive.google.com/file/d/${id}/preview" controls autoplay playsinline></video>
+<h1 class="clip">${name}</h1><p class="quiet">${when}</p></main>
+<script nonce="${nonce}">${FALLBACK}</script>`,
+    200,
+    `script-src 'nonce-${nonce}'; frame-src https://drive.google.com; `,
   );
 }
 
@@ -85,12 +100,13 @@ header,main,footer{max-width:720px;margin:0 auto;padding:24px 20px}
 header{display:flex;align-items:center;gap:12px;font-size:20px;font-weight:600}
 header svg{width:36px;height:36px}header a{color:inherit;text-decoration:none}
 main.wide{max-width:1280px}video{display:block;width:100%;max-height:80vh;background:#000}
+iframe{display:block;width:100%;aspect-ratio:16/9;max-height:80vh;border:0;background:#000}
 h1{font-size:32px;line-height:1.25;margin:0 0 16px}h1.clip{font-size:21px;margin:16px 0 0;overflow-wrap:anywhere}
 h2{font-size:20px;margin:32px 0 8px}a{color:#f2c230}li{margin:4px 0}
 .key{display:inline-block;margin:12px 0;padding:10px 20px;background:#e6e9e1;color:#1f2625;font-weight:600;text-decoration:none}
 .quiet,footer{color:#a3aba5;font-size:15px}footer a{color:inherit;margin-right:16px}`;
 
-function html(head, body, status = 200) {
+function html(head, body, status = 200, allow = "") {
   const page = `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width"><meta name="theme-color" content="#f2c230">
 <link rel="icon" href="/icon.svg">
@@ -105,7 +121,7 @@ ${body}
     headers: {
       "Content-Type": "text/html; charset=utf-8",
       "Content-Security-Policy":
-        "default-src 'none'; media-src https://www.googleapis.com; img-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+        `default-src 'none'; ${allow}media-src https://www.googleapis.com; img-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'`,
       // Google checks for which page the key is used.
       "Referrer-Policy": "strict-origin",
       "X-Content-Type-Options": "nosniff",

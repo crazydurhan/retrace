@@ -57,7 +57,7 @@ export const privacy = [
 <ul><li>Disconnect Google Drive in the settings of Retrace under Clips, or at <a href="https://myaccount.google.com/connections">myaccount.google.com/connections</a>. Retrace then deletes the token from your computer. If you disconnect at Google, it does so at the next upload.</li>
 <li>Clips that you shared stay in your Drive until you delete them there or stop sharing them. After that, their links no longer work.</li></ul>
 <h2>This website</h2>
-<p>When someone opens a link to a clip, this site asks Google for the name and size of that clip and shows a player. The video comes from Google. The site sets no cookies, counts no visitors, and stores nothing about clips or viewers. Like every website, its host Cloudflare and Google receive the IP address of visitors to deliver the page and the video. Their own policies apply: <a href="https://www.cloudflare.com/privacypolicy/">Cloudflare</a>, <a href="https://policies.google.com/privacy">Google</a>.</p>
+<p>When someone opens a link to a clip, this site asks Google for the name and size of that clip and shows a player. The video comes from Google. The site sets no cookies, counts no visitors, and stores nothing about clips or viewers. If Google refuses to send the video directly, the page shows Google Drive's own player instead, and that player may set Google's cookies. Like every website, its host Cloudflare and Google receive the IP address of visitors to deliver the page and the video. Their own policies apply: <a href="https://www.cloudflare.com/privacypolicy/">Cloudflare</a>, <a href="https://policies.google.com/privacy">Google</a>.</p>
 <h2>Updates</h2>
 <p>Unless you turn it off, Retrace asks GitHub whether there is a new version. GitHub receives your IP address then.</p>
 <h2>Questions</h2>
@@ -82,7 +82,7 @@ export const privacy = [
 <ul><li>Google Drive bağlantısını Retrace ayarlarında Klipler altından ya da <a href="https://myaccount.google.com/connections">myaccount.google.com/connections</a> adresinden kes. Retrace anahtarı bilgisayarından siler. Bağlantıyı Google'da kesersen bunu bir sonraki yüklemede yapar.</li>
 <li>Paylaştığın klipler, sen silene ya da paylaşımı kapatana kadar Drive'ında kalır. Sonrasında linkleri çalışmaz.</li></ul>
 <h2>Bu web sitesi</h2>
-<p>Biri klip linkini açınca site Google'dan o klibin adını ve boyutunu sorar ve oynatıcıyı gösterir. Video Google'dan gelir. Site çerez kullanmaz, ziyaretçi saymaz, klipler ve izleyenler hakkında bir şey saklamaz. Her web sitesinde olduğu gibi, sayfayı barındıran Cloudflare ve videoyu veren Google ziyaretçinin IP adresini alır. Onların kendi politikaları geçerlidir: <a href="https://www.cloudflare.com/privacypolicy/">Cloudflare</a>, <a href="https://policies.google.com/privacy">Google</a>.</p>
+<p>Biri klip linkini açınca site Google'dan o klibin adını ve boyutunu sorar ve oynatıcıyı gösterir. Video Google'dan gelir. Site çerez kullanmaz, ziyaretçi saymaz, klipler ve izleyenler hakkında bir şey saklamaz. Google videoyu doğrudan vermezse sayfa onun yerine Google Drive'ın kendi oynatıcısını gösterir ve bu oynatıcı Google çerezleri kullanabilir. Her web sitesinde olduğu gibi, sayfayı barındıran Cloudflare ve videoyu veren Google ziyaretçinin IP adresini alır. Onların kendi politikaları geçerlidir: <a href="https://www.cloudflare.com/privacypolicy/">Cloudflare</a>, <a href="https://policies.google.com/privacy">Google</a>.</p>
 <h2>Güncellemeler</h2>
 <p>Kapatmadıysan Retrace, yeni sürüm olup olmadığını GitHub'a sorar. GitHub o sırada IP adresini alır.</p>
 <h2>Sorular</h2>
