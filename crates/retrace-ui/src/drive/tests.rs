@@ -78,6 +78,7 @@ impl Web for FakeDrive {
         if url.contains("uploadType=resumable") {
             let about: Value = serde_json::from_slice(request.body).unwrap();
             assert_eq!(about["parents"][0], "folder1");
+            assert_eq!(about["properties"]["retrace"], "1");
             let mut started = answer(200, "");
             started.location = Some("https://www.googleapis.com/session".to_string());
             return Ok(started);

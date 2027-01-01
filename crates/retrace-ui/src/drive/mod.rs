@@ -406,7 +406,13 @@ impl<'a> Account<'a> {
             ("X-Upload-Content-Type", mime.to_string()),
             ("X-Upload-Content-Length", total.to_string()),
         ];
-        let mut about = json!({ "name": name, "mimeType": mime, "parents": [folder] });
+        let mut about = json!({
+            "name": name,
+            "mimeType": mime,
+            "parents": [folder],
+            // The player page shows nothing without it.
+            "properties": { "retrace": "1" },
+        });
         // Drive makes its own only after a while.
         if let Some(picture) = picture.and_then(|path| fs::read(path).ok()) {
             about["contentHints"]["thumbnail"] =

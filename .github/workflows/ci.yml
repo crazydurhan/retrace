@@ -59,6 +59,9 @@ jobs:
       - name: Check formatting
         run: cargo fmt --check
 
+      - name: Check the website
+        run: node web/player/check.mjs
+
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 

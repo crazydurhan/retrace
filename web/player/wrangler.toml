@@ -5,3 +5,7 @@ main = "worker.mjs"
 compatibility_date = "2026-12-01"
 workers_dev = true
 preview_urls = false
+
+[vars]
+# The code from Google Search Console that shows whose site this is.
+SITE_OWNER = ""

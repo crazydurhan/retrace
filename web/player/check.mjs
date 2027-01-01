@@ -1,27 +1,53 @@
-import worker from "./worker.mjs";
 // Run with: node web/player/check.mjs
+import assert from "node:assert/strict";
+import worker, { describe } from "./worker.mjs";
+
 const A = "a".repeat(33);
-const ask = (p, h = {}, env = {}) =>
-  worker.fetch(new Request("https://x.dev" + p, { headers: h }), env);
-const eq = (a, b) => { if (a !== b) throw new Error(`${a} != ${b}`); };
-eq((await ask("/")).status, 404);
-eq((await ask("/v/../etc.mp4")).status, 404);
-eq((await ask("/1l_5RK28JRL19wpT22B-DY9We3TVXnnQQ")).status, 404); // public, but no video
-eq((await ask("/" + A)).status, 404); // does not exist
-const d = await ask(`/d/${A}.mp4`);
-eq(d.status, 302);
-eq(new URL(d.headers.get("location")).host, "drive.usercontent.google.com");
-eq((await ask("/d/x.mp4")).status, 404);
-globalThis.fetch = async (u, o) => new Response("0123", { status: 206, headers: {
-  "Content-Type": "application/octet-stream", "Content-Range": "bytes 0-3/9", "Content-Length": "4",
-  "Content-Disposition": `attachment; filename="x.mp4"; filename*=UTF-8''%C5%9Eamp%3Cb%3E.mp4` } });
-const v = await ask(`/v/${A}.mp4`, { Range: "bytes=0-3" });
-eq(v.status, 206); eq(v.headers.get("content-type"), "video/mp4"); eq(v.headers.get("content-range"), "bytes 0-3/9"); eq(await v.text(), "0123");
-const t = await (await ask("/" + A)).text();
-if (!t.includes("Şamp&#60;b&#62;") || t.includes("<b>")) throw new Error(t);
-if (!t.includes(`og:video" content="https://x.dev/d/${A}.mp4"`)) throw new Error("no player in the chat");
-if (t.includes("og:image")) throw new Error("there is no picture yet");
-const k = await (await ask("/" + A, {}, { KEY: "k1" })).text();
-if (!k.includes(`/files/${A}?alt=media&#38;key=k1"`)) throw new Error(k);
-eq((await ask(`/v/${A}.mp4`, {}, { KEY: "k1" })).status, 404);
+const ask = (path) => worker.fetch(new Request(`https://x.dev${path}`), { KEY: "k1", SITE_OWNER: "me" });
+let clip = {
+  name: "2026-12-28_12-38-27_Game<b>.mp4",
+  size: "1000",
+  mimeType: "video/mp4",
+  trashed: false,
+};
+globalThis.fetch = async (url, options) => {
+  assert.equal(options.headers.Referer, "https://x.dev/");
+  return clip ? Response.json(clip) : new Response("{}", { status: 404 });
+};
+
+for (const path of ["/", "/tr", "/privacy", "/tr/privacy"]) {
+  const answer = await ask(path);
+  assert.equal(answer.status, 200, path);
+  assert.match(await answer.text(), /google-site-verification" content="me"/);
+}
+assert.equal((await ask("/other")).status, 404);
+
+let text = await (await ask(`/${A}`)).text();
+assert.ok(text.includes(`og:video" content="https://x.dev/d/${A}.mp4"`));
+assert.ok(text.includes(`/files/${A}?alt=media&#38;key=k1"`));
+assert.ok(text.includes("Game&#60;b&#62;") && !text.includes("<b>"));
+assert.ok(!text.includes("og:image"));
+clip = { ...clip, name: "My clip.mp4", size: "200000000", hasThumbnail: true, properties: { retrace: "1" } };
+text = await (await ask(`/${A}`)).text();
+assert.ok(!text.includes("og:video\"") && text.includes("og:image"));
+// Only clips of Retrace that are still shared.
+for (const change of [{ properties: undefined }, { trashed: true }, { mimeType: "text/html" }]) {
+  const before = clip;
+  clip = { ...clip, ...change };
+  assert.equal((await ask(`/${A}`)).status, 404);
+  clip = before;
+}
+clip = null;
+assert.equal((await ask(`/${A}`)).status, 404);
+
+const sent = await ask(`/d/${A}.mp4`);
+assert.equal(sent.status, 302);
+assert.equal(new URL(sent.headers.get("location")).host, "drive.usercontent.google.com");
+assert.equal((await ask("/d/x.mp4")).status, 404);
+
+assert.deepEqual(describe("2026-12-28_12-38-27_FortniteClient-Win64-Shipping_discord.mp4"), {
+  title: "Fortnite",
+  when: "2026-12-28 12:38",
+});
+assert.deepEqual(describe("Best ace.mp4"), { title: "Best ace", when: "" });
 console.log("ok");
