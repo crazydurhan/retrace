@@ -115,7 +115,7 @@ mod client {
     use std::io;
 
     #[derive(Default)]
-    pub struct Client;
+    pub struct Client {}
 
     impl super::Answers for Client {
         fn get(&mut self, _: &str) -> io::Result<Vec<u8>> {
