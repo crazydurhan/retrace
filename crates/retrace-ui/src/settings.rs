@@ -639,7 +639,15 @@ impl SettingsEditorState {
                 fields
             }
             SettingsSection::AutoClips => {
-                vec!["cs2", "cs2_min_kills", "dota2", "dota2_min_kills", "max_gb"]
+                vec![
+                    "cs2",
+                    "cs2_min_kills",
+                    "dota2",
+                    "dota2_min_kills",
+                    "lol",
+                    "lol_min_kills",
+                    "max_gb",
+                ]
             }
             SettingsSection::Hotkeys => {
                 let mut fields = vec!["save_replay", "save_last"];

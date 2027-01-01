@@ -68,6 +68,31 @@ pub(super) fn render_auto_clips_section(
             ));
     }
 
+    let mut lol = section("League of Legends").child(setting_switch_row(
+        "auto-lol",
+        tr("Save multi-kills", "Çoklu leşleri kaydet"),
+        tr(
+            "Retrace asks the game for your kills during a match, over an interface that Riot made for this. Its memory is not read, and nothing is put into its folder.",
+            "Retrace maç sırasında leşlerini Riot'un bunun için sunduğu arayüzle oyuna sorar. Oyunun belleği okunmaz, klasörüne dosya konmaz.",
+        ),
+        auto_clips.lol,
+        cx,
+        |config| &mut config.auto_clips.lol,
+    ));
+    if auto_clips.lol {
+        lol = lol.child(field_row(
+            tr("Kills in a row", "Art arda leş sayısı"),
+            Some(tr(
+                "Kills count together while the next one comes within about 10 seconds, or 30 for the fifth, as in the game. 3 is a triple kill, 5 a pentakill.",
+                "Bir sonraki leş yaklaşık 10 saniye içinde gelirse birlikte sayılır, beşincisi için 30 saniye var, oyundaki gibi. 3 triple kill, 5 pentakill demek.",
+            )),
+            app.settings.field_error("auto_clips.lol_min_kills"),
+            kill_options("auto-lol-kills", auto_clips.lol_min_kills, cx, |config, kills| {
+                config.auto_clips.lol_min_kills = kills;
+            }),
+        ));
+    }
+
     let limit = Some(auto_clips.max_gb).filter(|&gb| gb > 0);
     let space = section(tr("Space", "Yer")).child(field_row(
         tr("Space for automatic clips", "Otomatik klipler için yer"),
@@ -87,6 +112,7 @@ pub(super) fn render_auto_clips_section(
         .gap(px(theme::space_lg()))
         .child(cs2)
         .child(dota2)
+        .child(lol)
         .child(space)
         .child(note(tr(
             "This only works while Retrace is recording. In CS2, warmup, Deathmatch, and Arms Race do not count.",

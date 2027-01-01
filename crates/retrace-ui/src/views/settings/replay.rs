@@ -267,12 +267,12 @@ fn match_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoEle
         out = out.child(setting_switch_row(
             "match-kill-marks",
             tr(
-                "Split CS2 and Dota 2 matches and mark kills",
-                "CS2 ve Dota 2'de maçları ayır, leşleri işaretle",
+                "Mark kills in CS2, Dota 2, and LoL",
+                "CS2, Dota 2 ve LoL'de leşleri işaretle",
             ),
             tr(
-                "Each match becomes a file of its own without the menus, and N jumps from kill to kill. A small file in the settings folder of these games makes them report it. Their memory is not read. Start the game again after turning this on. Dota 2 also needs the launch option below, which may make it run a little slower.",
-                "Her maç menüler olmadan ayrı kaydedilir, N tuşu leşten leşe atlar. Bunu oyunlar kendisi bildirir. Bunun için ayar klasörlerine küçük bir dosya konur, oyunun belleği okunmaz. Açtıktan sonra oyunu yeniden başlat. Dota 2 aşağıdaki başlatma seçeneğini de ister, bu onu biraz yavaşlatabilir.",
+                "Each match becomes a file of its own, and N jumps from kill to kill. The games report this themselves, and their memory is not read. CS2 and Dota 2 need a small file in their settings folder for it, so start them again after turning this on. Dota 2 also needs the launch option below, which may make it run a little slower.",
+                "Her maç ayrı kaydedilir, N tuşu leşten leşe atlar. Bunu oyunlar kendisi bildirir, bellekleri okunmaz. CS2 ve Dota 2'nin ayar klasörüne bunun için küçük bir dosya konur, açtıktan sonra onları yeniden başlat. Dota 2 aşağıdaki başlatma seçeneğini de ister, bu onu biraz yavaşlatabilir.",
             ),
             matches.kill_marks,
             cx,

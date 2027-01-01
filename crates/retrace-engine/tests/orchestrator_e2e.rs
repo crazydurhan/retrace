@@ -385,6 +385,8 @@ impl TestEngineHarness {
         let endpoint = IpcEndpoint::unique_temp("retrace-engine-e2e");
 
         let mut config = RetraceConfig::default();
+        // Not that of the computer, as the tests compare texts.
+        config.general.language = "en".into();
         config.replay.output_dir = output_dir;
         config.replay.container = container;
         config.replay.duration_secs = 60;

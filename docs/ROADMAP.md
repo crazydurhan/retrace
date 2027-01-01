@@ -32,7 +32,7 @@ These ideas are not scheduled for a version yet. The first groups come first.
 
 ### Automatic clips for more games
 
-- **League of Legends:** Read kills and multi-kills from the [Live Client Data API](https://developer.riotgames.com/docs/lol#game-client-api) that the game itself serves on `127.0.0.1:2999`. It is free and needs no API key. Register Retrace in the Riot Developer Portal before the release, as Riot's [policy](https://developer.riotgames.com/policies/general) asks.
+- **League of Legends:** Done, but before the release, try it in a real match and register Retrace in the Riot Developer Portal, as Riot's [policy](https://developer.riotgames.com/policies/general) asks.
 - **Rocket League:** Find out which official source reports goals and saves.
 
 ### Recording

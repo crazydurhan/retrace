@@ -877,6 +877,12 @@ fn automatic_clips_are_off_until_wanted_and_need_a_sensible_number_of_kills() {
     let errors = validate_config(&cfg).unwrap_err();
     assert_eq!(errors[0].field, "auto_clips.dota2_min_kills");
     cfg.auto_clips.dota2_min_kills = 1;
+    assert!(!cfg.auto_clips.lol);
+    assert_eq!(cfg.auto_clips.lol_min_kills, 3);
+    cfg.auto_clips.lol_min_kills = 0;
+    let errors = validate_config(&cfg).unwrap_err();
+    assert_eq!(errors[0].field, "auto_clips.lol_min_kills");
+    cfg.auto_clips.lol_min_kills = 5;
     for (kills, valid) in [(0, false), (1, true), (5, true), (6, false)] {
         cfg.auto_clips.cs2_min_kills = kills;
         let errors = validate_config(&cfg).err().unwrap_or_default();

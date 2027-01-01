@@ -128,18 +128,21 @@ const GAME_FOLDERS: [&str; 8] = [
     "\\ubisoft game launcher\\games\\",
 ];
 
-/// Programs of the shops themselves that are in those folders.
-const NO_GAMES: [&str; 2] = ["\\epic games\\launcher\\", "\\riot games\\riot client\\"];
+/// Programs in those folders that are no games. The client of League of Legends runs before the game
+/// and next to it, and Windows takes it for a game.
+const NO_GAMES: [&str; 3] = [
+    "\\epic games\\launcher\\",
+    "\\riot games\\riot client\\",
+    "\\league of legends\\leagueclient",
+];
 
 /// Whether a program belongs to a game, judging by where it is installed. `known_games` are the
 /// programs that Windows itself recognized as games.
 pub fn is_game_path(path: &str, known_games: &[String]) -> bool {
     let path = path.replace('/', "\\").to_lowercase();
     let is_in = |folders: &[&str]| folders.iter().any(|folder| path.contains(folder));
-    (is_in(&GAME_FOLDERS) && !is_in(&NO_GAMES))
-        || known_games
-            .iter()
-            .any(|known| known.replace('/', "\\").to_lowercase() == path)
+    let is_known = |known: &String| known.replace('/', "\\").to_lowercase() == path;
+    !is_in(&NO_GAMES) && (is_in(&GAME_FOLDERS) || known_games.iter().any(is_known))
 }
 
 #[cfg(windows)]
@@ -419,6 +422,7 @@ mod tests {
         for game in [
             r"C:\Program Files\Epic Games\Fortnite\FortniteGame\Fortnite.exe",
             r"C:\Riot Games\VALORANT\live\VALORANT.exe",
+            r"C:\Riot Games\League of Legends\Game\League of Legends.exe",
             r"D:\XboxGames\Forza Horizon 5\Content\ForzaHorizon5.exe",
             r"C:\GOG Games\Cyberpunk 2077\bin\x64\Cyberpunk2077.exe",
             r"C:\Program Files (x86)\GOG Galaxy\Games\Hades\Hades.exe",
@@ -435,6 +439,14 @@ mod tests {
             r"C:\Windows\explorer.exe",
         ] {
             assert!(!is_game_path(other, &[]), "{other}");
+        }
+    }
+
+    #[test]
+    fn the_client_of_league_of_legends_is_no_game_even_if_windows_says_so() {
+        for program in ["LeagueClient.exe", "LeagueClientUx.exe"] {
+            let path = format!(r"C:\Riot Games\League of Legends\{program}");
+            assert!(!is_game_path(&path, std::slice::from_ref(&path)), "{path}");
         }
     }
 

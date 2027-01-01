@@ -111,6 +111,10 @@ pub struct AutoClipsConfig {
     pub dota2: bool,
     /// Kills soon after each other that are worth a clip (`1..=5`).
     pub dota2_min_kills: u32,
+    /// Ask League of Legends for the user's kills during a match.
+    pub lol: bool,
+    /// Kills soon after each other that are worth a clip (`1..=5`).
+    pub lol_min_kills: u32,
     /// Space for automatic clips in GB. Over it, a new one deletes the oldest. `0` is no limit.
     pub max_gb: u32,
 }
@@ -122,6 +126,8 @@ impl Default for AutoClipsConfig {
             cs2_min_kills: 3,
             dota2: false,
             dota2_min_kills: 3,
+            lol: false,
+            lol_min_kills: 3,
             max_gb: 10,
         }
     }
@@ -134,7 +140,8 @@ pub struct MatchRecordingConfig {
     /// Record every game from start to end.
     pub enabled: bool,
     /// Put a file into the folders of Counter-Strike 2 and Dota 2 so that they report when a match
-    /// starts and when the user kills someone. It has no effect without `enabled`.
+    /// starts and when the user kills someone, and ask League of Legends for the kills. It has no
+    /// effect without `enabled`.
     pub kill_marks: bool,
     /// Space for matches in GB. Over it, the oldest is deleted. `0` is no limit.
     pub max_gb: u32,

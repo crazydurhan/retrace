@@ -4,9 +4,11 @@
 mod cs2;
 mod dota2;
 mod integration;
+mod lol;
 mod moment;
 mod playing;
 mod receiver;
+mod series;
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -19,8 +21,9 @@ use tokio::sync::{mpsc, watch};
 
 use self::integration::{GameState, Integration};
 use self::moment::{Moment, Rules, Tracker};
+use self::playing::MatchCounter;
 pub use self::playing::Playing;
-use self::playing::{CurrentMatch, MatchCounter};
+use self::series::SeriesTracker;
 use crate::orchestrator::EngineHandle;
 
 /// With this argument the program only takes its files out of the games. The uninstaller uses it.
@@ -31,15 +34,17 @@ pub const REMOVE_FILES_ARG: &str = "--remove-game-files";
 enum Game {
     Cs2,
     Dota2,
+    Lol,
 }
 
 impl Game {
-    const ALL: [Self; 2] = [Self::Cs2, Self::Dota2];
+    const ALL: [Self; 3] = [Self::Cs2, Self::Dota2, Self::Lol];
 
     fn name(self) -> &'static str {
         match self {
             Self::Cs2 => "CS2",
             Self::Dota2 => "Dota 2",
+            Self::Lol => "League of Legends",
         }
     }
 
@@ -48,37 +53,34 @@ impl Game {
         match self {
             Self::Cs2 => cs2::APP_NAME,
             Self::Dota2 => dota2::APP_NAME,
+            Self::Lol => lol::APP_NAME,
         }
     }
 
-    fn integration(self) -> &'static Integration {
+    /// The file that makes it talk, if it needs one. The others are asked.
+    fn integration(self) -> Option<&'static Integration> {
         match self {
-            Self::Cs2 => &cs2::INTEGRATION,
-            Self::Dota2 => &dota2::INTEGRATION,
-        }
-    }
-
-    /// The first that is free is taken. The game learns it from its file, but only when it
-    /// starts, so each game has its own.
-    fn ports(self) -> std::ops::Range<u16> {
-        match self {
-            Self::Cs2 => 41_730..41_740,
-            Self::Dota2 => 41_740..41_750,
+            Self::Cs2 => Some(&cs2::INTEGRATION),
+            Self::Dota2 => Some(&dota2::INTEGRATION),
+            Self::Lol => None,
         }
     }
 
     fn tracker(self) -> Box<dyn Tracker> {
         match self {
             Self::Cs2 => Box::<cs2::KillTracker>::default(),
-            Self::Dota2 => Box::<dota2::KillTracker>::default(),
+            Self::Dota2 => Box::new(SeriesTracker::new(dota2::series_gap)),
+            Self::Lol => Box::new(SeriesTracker::new(lol::series_gap)),
         }
     }
 
-    /// The match that the message is about, if there is one.
-    fn current_match(self, state: &GameState) -> Option<CurrentMatch> {
+    /// Whether the user is in a match, as far as the message tells.
+    fn playing(self, state: &GameState, matches: &mut MatchCounter) -> Playing {
         match self {
-            Self::Cs2 => cs2::current_match(state),
-            Self::Dota2 => dota2::current_match(state),
+            Self::Cs2 => matches.update(cs2::current_match(state)),
+            Self::Dota2 => matches.update(dota2::current_match(state)),
+            // Its program only runs during a match.
+            Self::Lol => Playing::Unknown,
         }
     }
 
@@ -88,6 +90,7 @@ impl Game {
             clips: match self {
                 Self::Cs2 => config.auto_clips.cs2,
                 Self::Dota2 => config.auto_clips.dota2,
+                Self::Lol => config.auto_clips.lol,
             },
             marks: matches.enabled && matches.kill_marks,
         }
@@ -97,6 +100,7 @@ impl Game {
         match self {
             Self::Cs2 => config.auto_clips.cs2_min_kills,
             Self::Dota2 => config.auto_clips.dota2_min_kills,
+            Self::Lol => config.auto_clips.lol_min_kills,
         }
     }
 }
@@ -151,8 +155,9 @@ impl Timing {
 
 /// Follows the settings and the games until the engine quits. `steam` is where Steam is installed.
 pub async fn run(handle: EngineHandle, steam: Option<PathBuf>, timing: Timing) {
-    let [cs2, dota2] = Game::ALL.map(|game| run_game(game, handle.clone(), steam.clone(), timing));
-    tokio::join!(cs2, dota2);
+    let [cs2, dota2, lol] =
+        Game::ALL.map(|game| run_game(game, handle.clone(), steam.clone(), timing));
+    tokio::join!(cs2, dota2, lol);
 }
 
 async fn run_game(game: Game, handle: EngineHandle, steam: Option<PathBuf>, timing: Timing) {
@@ -200,8 +205,7 @@ pub fn remove_game_files(steam: Option<&Path>) {
 }
 
 fn remove_files(game: Game, steam: Option<&Path>) {
-    if let Some(steam) = steam {
-        let files = game.integration();
+    if let (Some(steam), Some(files)) = (steam, game.integration()) {
         integration::remove_files(&integration::config_folders(steam, files), files);
     }
 }
@@ -237,12 +241,12 @@ async fn follow(
     mut just_changed: bool,
 ) {
     let mut wants = game.wants(&handle.get_config());
-    let (listener, is_new) = match prepare(game, steam).await {
+    let (source, is_new) = match prepare(game, steam).await {
         Ok(ready) => ready,
         Err(err) => {
             tracing::warn!(?err, ?game, "no automatic clips");
             let name = game.name();
-            // Not everyone who records matches has both games.
+            // Not everyone who records matches has all games.
             if just_changed && wants.clips {
                 let text = match err {
                     SetupError::NoGame => tr!(
@@ -261,10 +265,18 @@ async fn follow(
         tell_to_restart(game, handle);
     }
 
-    let (listener, token) = listener;
     let (tx, mut messages) = mpsc::channel(16);
     let mut receiving = tokio::task::JoinSet::new();
-    receiving.spawn(receiver::receive(listener, tx));
+    let token = match source {
+        Source::Listen(listener, token) => {
+            receiving.spawn(receiver::receive(listener, tx));
+            Some(token)
+        }
+        Source::Ask => {
+            receiving.spawn(lol::ask(tx));
+            None
+        }
+    };
     let mut tracker = game.tracker();
     let mut matches = MatchCounter::default();
     let mut heard = false;
@@ -287,7 +299,10 @@ async fn follow(
         let wake = tokio::time::sleep_until(next.unwrap_or_else(Instant::now).into());
         tokio::select! {
             Some(body) = messages.recv() => {
-                let state = GameState::parse(&body).filter(|state| state.has_token(&token));
+                let is_real = |state: &GameState| {
+                    token.as_ref().is_none_or(|token| state.has_token(token))
+                };
+                let state = GameState::parse(&body).filter(is_real);
                 if let Some(state) = state {
                     if !std::mem::replace(&mut heard, true) {
                         tracing::info!("{} is connected", game.name());
@@ -296,7 +311,7 @@ async fn follow(
                         }
                     }
                     let app = game.app_name();
-                    handle.set_playing(app, matches.update(game.current_match(&state)));
+                    handle.set_playing(app, game.playing(&state, &mut matches));
                     let kills = tracker.update(Instant::now(), &state);
                     if kills > 0 {
                         handle.mark_kills(app, kills);
@@ -326,6 +341,10 @@ fn tell_to_restart(game: Game, handle: &EngineHandle) {
                 "Add the launch option in Steam, then start Dota 2 again.",
                 "Steam'de başlatma seçeneğini ekle, sonra Dota 2'yi yeniden aç.",
             ),
+            Game::Lol => tr(
+                "It connects by itself when a match of League of Legends starts.",
+                "League of Legends maçı başlayınca kendiliğinden bağlanır.",
+            ),
         },
     );
 }
@@ -341,12 +360,19 @@ fn tell_connected(game: Game, handle: &EngineHandle) {
     );
 }
 
-/// Listens, and tells the game where. Returns whether the game has to be started again.
-async fn prepare(
-    game: Game,
-    steam: Option<PathBuf>,
-) -> Result<((TcpListener, String), bool), SetupError> {
-    let files = game.integration();
+/// Where the messages of a game come from.
+enum Source {
+    /// The game sends them here, with this token.
+    Listen(TcpListener, String),
+    /// The game answers questions.
+    Ask,
+}
+
+/// Listens, and tells the game where. Returns whether the user has to do something or to wait.
+async fn prepare(game: Game, steam: Option<PathBuf>) -> Result<(Source, bool), SetupError> {
+    let Some(files) = game.integration() else {
+        return Ok((Source::Ask, true));
+    };
     let folders = tokio::task::spawn_blocking(move || {
         steam.map_or_else(Vec::new, |steam| integration::config_folders(&steam, files))
     })
@@ -355,7 +381,7 @@ async fn prepare(
     if folders.is_empty() {
         return Err(SetupError::NoGame);
     }
-    let listener = listen(game.ports()).await.map_err(SetupError::Io)?;
+    let listener = listen(files.first_port).await.map_err(SetupError::Io)?;
     let port = listener.local_addr().map_err(SetupError::Io)?.port();
     let written = tokio::task::spawn_blocking(move || {
         let token = integration::read_token(&folders).unwrap_or_else(integration::new_token);
@@ -364,12 +390,12 @@ async fn prepare(
     .await
     .unwrap_or_else(|err| Err(io::Error::other(err)));
     let (token, is_new) = written.map_err(SetupError::Io)?;
-    Ok(((listener, token), is_new))
+    Ok((Source::Listen(listener, token), is_new))
 }
 
-async fn listen(ports: std::ops::Range<u16>) -> io::Result<TcpListener> {
+async fn listen(first_port: u16) -> io::Result<TcpListener> {
     let mut last = io::Error::from(io::ErrorKind::AddrInUse);
-    for port in ports {
+    for port in first_port..first_port + 10 {
         match TcpListener::bind(("127.0.0.1", port)).await {
             Ok(listener) => return Ok(listener),
             Err(err) => last = err,

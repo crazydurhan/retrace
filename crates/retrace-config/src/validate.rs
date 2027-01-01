@@ -118,6 +118,7 @@ fn validate_auto_clips(cfg: &RetraceConfig, errors: &mut Vec<ConfigValidationErr
     for (field, kills) in [
         ("auto_clips.cs2_min_kills", clips.cs2_min_kills),
         ("auto_clips.dota2_min_kills", clips.dota2_min_kills),
+        ("auto_clips.lol_min_kills", clips.lol_min_kills),
     ] {
         if MIN_KILLS_RANGE.contains(&kills) {
             continue;

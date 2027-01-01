@@ -13,6 +13,7 @@ pub const INTEGRATION: Integration = Integration {
     settings: "steamapps/common/Counter-Strike Global Offensive/game/csgo/cfg",
     subfolder: "",
     data: &["provider", "map", "round", "player_id", "player_state"],
+    first_port: 41_730,
 };
 
 /// Modes that are one endless round, in which many kills are nothing special.

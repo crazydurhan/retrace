@@ -1,6 +1,8 @@
-use std::time::Duration;
+use std::time::Instant;
 
+use super::super::moment::{Moment, Rules, Tracker};
 use super::super::playing::{MatchCounter, Playing};
+use super::super::series::SeriesTracker;
 use super::*;
 
 const RULES: Rules = Rules {
@@ -30,7 +32,7 @@ fn message(kills: u32) -> Vec<u8> {
 
 struct Match {
     start: Instant,
-    tracker: KillTracker,
+    tracker: SeriesTracker,
     new_kills: u32,
 }
 
@@ -39,7 +41,7 @@ impl Match {
     fn new() -> Self {
         let mut game = Self {
             start: Instant::now(),
-            tracker: KillTracker::default(),
+            tracker: SeriesTracker::new(series_gap),
             new_kills: 0,
         };
         game.kills(0, 1);
@@ -121,7 +123,7 @@ fn a_long_series_is_saved_before_its_start_leaves_the_memory() {
 fn kills_from_before_and_of_another_match_do_not_count() {
     let mut game = Match {
         start: Instant::now(),
-        tracker: KillTracker::default(),
+        tracker: SeriesTracker::new(series_gap),
         new_kills: 0,
     };
     game.kills(0, 9);

@@ -32,13 +32,13 @@ The yellow strip is the recording held in memory, with the present at the right 
 
 - Can record whole matches to the disk while a game runs. It is off by default, and saving clips works as before.
 - Press `Ctrl+Alt+K` in any game to mark a moment, and jump from mark to mark when you watch the match.
-- Splits Counter-Strike 2 and Dota 2 into matches without the menus and marks your kills.
+- Splits Counter-Strike 2 and Dota 2 into matches without the menus, and marks your kills there and in League of Legends.
 - Cut clips from a match without a loss of quality.
 - Set how much space matches may take. The oldest are deleted first.
 
 **Clips**
 
-- Can save your multi-kills in Counter-Strike 2 and Dota 2 without a key press. The games report them themselves, and their memory is not read.
+- Can save your multi-kills in Counter-Strike 2, Dota 2, and League of Legends without a key press. The games report them themselves, and their memory is not read.
 
 - Browse clips by day as a list or a grid, sort them, and find them by app or name.
 - Play and trim clips in the app, from quarter to double speed. Trimming keeps the original quality, or re-encodes the video to start at the exact frame. It shows its progress, and closing the window does not lose it.

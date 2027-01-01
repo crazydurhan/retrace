@@ -49,6 +49,9 @@ pub struct Integration {
     pub subfolder: &'static str,
     /// Parts of the game's state.
     pub data: &'static [&'static str],
+    /// Retrace listens here, or on one of the next nine ports. The game learns it from its file,
+    /// but only when it starts, so each game has its own.
+    pub first_port: u16,
 }
 
 /// The game's folders for such files, in all libraries of this Steam. They may not exist, but the
