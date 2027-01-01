@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import worker, { describe } from "./worker.mjs";
 
 const A = "a".repeat(33);
-const ask = (path) => worker.fetch(new Request(`https://x.dev${path}`), { KEY: "k1", SITE_OWNER: "me", RIOT_OWNER: "r1" });
+const ask = (path, headers) => worker.fetch(new Request(`https://x.dev${path}`, { headers }), { KEY: "k1", SITE_OWNER: "me", RIOT_OWNER: "r1" });
 let clip = {
   name: "2026-12-28_12-38-27_Game<b>.mp4",
   size: "1000",
@@ -34,7 +34,12 @@ assert.ok(!(await ask("/")).headers.get("Content-Security-Policy").includes("scr
 assert.ok(text.includes(`og:video" content="https://x.dev/d/${A}.mp4"`));
 assert.ok(text.includes(`/files/${A}?alt=media&#38;key=k1"`));
 assert.ok(text.includes("Game&#60;b&#62;") && !text.includes("<b>"));
-assert.ok(!text.includes("og:image"));
+assert.ok(!text.includes("og:image") && !text.includes("poster="));
+assert.ok(text.includes(`href="/d/${A}.mp4">Download clip`));
+// The script has to be one that browsers understand.
+new Function(/<script nonce="[^"]+">([^]+)<\/script>/.exec(text)[1]);
+text = await (await ask(`/${A}`, { "Accept-Language": "tr-TR,tr;q=0.9,en;q=0.8" })).text();
+assert.ok(text.includes('<html lang="tr">') && text.includes(">Klibi indir<"));
 clip = { ...clip, name: "My clip.mp4", size: "200000000", hasThumbnail: true, properties: { retrace: "1" } };
 text = await (await ask(`/${A}`)).text();
 assert.ok(!text.includes("og:video\"") && text.includes("og:image"));
@@ -47,6 +52,9 @@ for (const change of [{ properties: undefined }, { trashed: true }, { mimeType: 
 }
 clip = null;
 assert.equal((await ask(`/${A}`)).status, 404);
+
+const font = await ask("/barlow-600.woff2");
+assert.equal(Buffer.from(await font.arrayBuffer()).subarray(0, 4).toString(), "wOF2");
 
 const sent = await ask(`/d/${A}.mp4`);
 assert.equal(sent.status, 302);

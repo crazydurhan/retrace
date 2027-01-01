@@ -32,7 +32,7 @@ These ideas are not scheduled for a version yet. The first groups come first.
 
 ### Automatic clips for more games
 
-- **League of Legends:** Done, but before the release, try it in a real match and register Retrace in the Riot Developer Portal, as Riot's [policy](https://developer.riotgames.com/policies/general) asks.
+- **League of Legends:** Done, but never tried in a real match, so the settings call it experimental. Retrace is registered in the Riot Developer Portal and waits for the review that Riot's [policy](https://developer.riotgames.com/policies/general) asks for.
 - **Rocket League:** Find out which official source reports goals and saves.
 
 ### Recording
@@ -44,6 +44,4 @@ These ideas are not scheduled for a version yet. The first groups come first.
 ### Editing and sharing
 
 - **A better video editor in the app:** Volume for each track, slow motion in the exported clip, text, and a vertical 9:16 format.
-- **A better player page for shared clips:** `web/player` is very plain now. It needs controls of its own (play, seek with a preview, volume, speed, quality, full screen, keyboard), a layout for phones, a readable title instead of the file name, and a way to report or download a clip.
-- **Sharing by Google Drive for everyone:** It is built in, but while the Google Cloud project is in testing, only the listed test users can connect, and they have to connect again every 7 days. The home page and the privacy policy for publishing it are on the player's site. Google has to confirm the name and the logo.
 - **Sharing by YouTube:** Unlisted videos on the user's own channel, which play inside Discord. Since [November 2026](https://developers.google.com/youtube/data/revision_history) this needs no audit by Google, but all users together get 100 uploads a day until Google grants more. YouTube's [developer policies](https://developers.google.com/youtube/terms/developer-policies-guide) ask for a title and visibility that the user can change, a "made for kids" choice, a notice about its rules, and a privacy policy.

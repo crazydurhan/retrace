@@ -12,7 +12,7 @@ export const home = [
     head: head("Retrace - instant replay for Windows", "Saves the last moments of your game as a clip. Free and open source."),
     body: `<main><h1>Save what just happened in your game</h1>
 <p>Retrace is a free, open source instant replay app for Windows. It keeps the last moments of your screen in memory, and one key press saves them as a clip. You can then trim the clip, join it with others, and share it.</p>
-<a class="key" href="https://github.com/crazydurhan/retrace/releases/latest">Download for Windows</a>
+<a class="key main" href="https://github.com/crazydurhan/retrace/releases/latest">Download for Windows</a>
 <p class="quiet">No account with us, no ads, no watermark. <a href="/tr" lang="tr">Türkçe</a></p>
 <h2>Sharing clips with Google Drive</h2>
 <p>Retrace can share a clip by link, if you want that. You connect your own Google Drive, and then:</p>
@@ -26,7 +26,7 @@ export const home = [
     head: head("Retrace - Windows için anlık tekrar", "Oyununun son anlarını klip olarak kaydeder. Ücretsiz ve açık kaynak."),
     body: `<main lang="tr"><h1>Oyunda az önce olanı kaydet</h1>
 <p>Retrace, Windows için ücretsiz ve açık kaynak bir anlık tekrar uygulaması. Ekranının son anlarını bellekte tutar, tek tuşla klip olarak kaydeder. Sonra klibi kırpabilir, başkalarıyla birleştirebilir ve paylaşabilirsin.</p>
-<a class="key" href="https://github.com/crazydurhan/retrace/releases/latest">Windows için indir</a>
+<a class="key main" href="https://github.com/crazydurhan/retrace/releases/latest">Windows için indir</a>
 <p class="quiet">Bizde hesap açman gerekmez. Reklam ve filigran yok. <a href="/" lang="en">English</a></p>
 <h2>Google Drive ile klip paylaşma</h2>
 <p>İstersen Retrace klipleri linkle paylaşır. Kendi Google Drive'ını bağlarsın, sonra:</p>
@@ -57,7 +57,7 @@ export const privacy = [
 <ul><li>Disconnect Google Drive in the settings of Retrace under Clips, or at <a href="https://myaccount.google.com/connections">myaccount.google.com/connections</a>. Retrace then deletes the token from your computer. If you disconnect at Google, it does so at the next upload.</li>
 <li>Clips that you shared stay in your Drive until you delete them there or stop sharing them. After that, their links no longer work.</li></ul>
 <h2>This website</h2>
-<p>When someone opens a link to a clip, this site asks Google for the name and size of that clip and shows a player. The video comes from Google. The site sets no cookies, counts no visitors, and stores nothing about clips or viewers. If Google refuses to send the video directly, the page shows Google Drive's own player instead, and that player may set Google's cookies. Like every website, its host Cloudflare and Google receive the IP address of visitors to deliver the page and the video. Their own policies apply: <a href="https://www.cloudflare.com/privacypolicy/">Cloudflare</a>, <a href="https://policies.google.com/privacy">Google</a>.</p>
+<p>When someone opens a link to a clip, this site asks Google for the name and size of that clip and shows a player. The video and its picture come from Google. The site sets no cookies, counts no visitors, and stores nothing about clips or viewers. If Google refuses to send the video directly, the page shows Google Drive's own player instead, and that player may set Google's cookies. Like every website, its host Cloudflare and Google receive the IP address of visitors to deliver the page and the video. Their own policies apply: <a href="https://www.cloudflare.com/privacypolicy/">Cloudflare</a>, <a href="https://policies.google.com/privacy">Google</a>.</p>
 <h2>Updates</h2>
 <p>Unless you turn it off, Retrace asks GitHub whether there is a new version. GitHub receives your IP address then.</p>
 <h2>Questions</h2>
@@ -82,7 +82,7 @@ export const privacy = [
 <ul><li>Google Drive bağlantısını Retrace ayarlarında Klipler altından ya da <a href="https://myaccount.google.com/connections">myaccount.google.com/connections</a> adresinden kes. Retrace anahtarı bilgisayarından siler. Bağlantıyı Google'da kesersen bunu bir sonraki yüklemede yapar.</li>
 <li>Paylaştığın klipler, sen silene ya da paylaşımı kapatana kadar Drive'ında kalır. Sonrasında linkleri çalışmaz.</li></ul>
 <h2>Bu web sitesi</h2>
-<p>Biri klip linkini açınca site Google'dan o klibin adını ve boyutunu sorar ve oynatıcıyı gösterir. Video Google'dan gelir. Site çerez kullanmaz, ziyaretçi saymaz, klipler ve izleyenler hakkında bir şey saklamaz. Google videoyu doğrudan vermezse sayfa onun yerine Google Drive'ın kendi oynatıcısını gösterir ve bu oynatıcı Google çerezleri kullanabilir. Her web sitesinde olduğu gibi, sayfayı barındıran Cloudflare ve videoyu veren Google ziyaretçinin IP adresini alır. Onların kendi politikaları geçerlidir: <a href="https://www.cloudflare.com/privacypolicy/">Cloudflare</a>, <a href="https://policies.google.com/privacy">Google</a>.</p>
+<p>Biri klip linkini açınca site Google'dan o klibin adını ve boyutunu sorar ve oynatıcıyı gösterir. Video ve resmi Google'dan gelir. Site çerez kullanmaz, ziyaretçi saymaz, klipler ve izleyenler hakkında bir şey saklamaz. Google videoyu doğrudan vermezse sayfa onun yerine Google Drive'ın kendi oynatıcısını gösterir ve bu oynatıcı Google çerezleri kullanabilir. Her web sitesinde olduğu gibi, sayfayı barındıran Cloudflare ve videoyu veren Google ziyaretçinin IP adresini alır. Onların kendi politikaları geçerlidir: <a href="https://www.cloudflare.com/privacypolicy/">Cloudflare</a>, <a href="https://policies.google.com/privacy">Google</a>.</p>
 <h2>Güncellemeler</h2>
 <p>Kapatmadıysan Retrace, yeni sürüm olup olmadığını GitHub'a sorar. GitHub o sırada IP adresini alır.</p>
 <h2>Sorular</h2>

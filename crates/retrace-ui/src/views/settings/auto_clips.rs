@@ -72,8 +72,8 @@ pub(super) fn render_auto_clips_section(
         "auto-lol",
         tr("Save multi-kills", "Çoklu leşleri kaydet"),
         tr(
-            "Retrace asks the game for your kills during a match, over an interface that Riot made for this. Its memory is not read, and nothing is put into its folder.",
-            "Retrace maç sırasında leşlerini Riot'un bunun için sunduğu arayüzle oyuna sorar. Oyunun belleği okunmaz, klasörüne dosya konmaz.",
+            "Experimental. Retrace asks the game for your kills during a match, over an interface that Riot made for this. Its memory is not read, and nothing is put into its folder.",
+            "Deneysel. Retrace maç sırasında leşlerini Riot'un bunun için sunduğu arayüzle oyuna sorar. Oyunun belleği okunmaz, klasörüne dosya konmaz.",
         ),
         auto_clips.lol,
         cx,
