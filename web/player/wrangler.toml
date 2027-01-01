@@ -9,3 +9,5 @@ preview_urls = false
 [vars]
 # The code from Google Search Console that shows whose site this is.
 SITE_OWNER = "Dss5vONcq8Jl4BC2MhkxMlxURhgt00w3FqDti5-OSZY"
+# The code from the Riot Developer Portal, for the same.
+RIOT_OWNER = "9d795f60-1ce5-4fab-a652-dcea9b028c48"

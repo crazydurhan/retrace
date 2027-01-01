@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import worker, { describe } from "./worker.mjs";
 
 const A = "a".repeat(33);
-const ask = (path) => worker.fetch(new Request(`https://x.dev${path}`), { KEY: "k1", SITE_OWNER: "me" });
+const ask = (path) => worker.fetch(new Request(`https://x.dev${path}`), { KEY: "k1", SITE_OWNER: "me", RIOT_OWNER: "r1" });
 let clip = {
   name: "2026-12-28_12-38-27_Game<b>.mp4",
   size: "1000",
@@ -21,6 +21,7 @@ for (const path of ["/", "/tr", "/privacy", "/tr/privacy"]) {
   assert.match(await answer.text(), /google-site-verification" content="me"/);
 }
 assert.equal((await ask("/other")).status, 404);
+for (const path of ["/riot.txt", "//riot.txt"]) assert.equal(await (await ask(path)).text(), "r1");
 
 const page = await ask(`/${A}`);
 let text = await page.text();

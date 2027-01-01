@@ -143,6 +143,8 @@ export default {
       for (const page of text) if (page.path === path) return html(page.head + owner, page.body);
     if (path === "/icon.svg")
       return new Response(ICON, { headers: { "Content-Type": "image/svg+xml" } });
+    // Riot Games looks for this to see whose site it is, with one slash or two.
+    if (env.RIOT_OWNER && /^\/+riot\.txt$/.test(path)) return new Response(env.RIOT_OWNER);
     // Discord follows this to Google.
     const sent = /^\/d\/([^/]+)\.mp4$/.exec(path)?.[1];
     if (sent) return ID.test(sent) ? Response.redirect(source(sent), 302) : missing();
