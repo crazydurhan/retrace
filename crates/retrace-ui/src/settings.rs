@@ -219,13 +219,17 @@ impl HardwareInventory {
     /// Returns the refresh rate of the recorded monitor when it shows fewer than `fps` frames per
     /// second. A monitor may report one less than its nominal rate, such as 143 for 144.
     pub fn refresh_rate_below(&self, target: &CaptureTarget, fps: u32) -> Option<u32> {
+        let hz = self.recorded_monitor(target)?.refresh_hz;
+        (hz > 1 && hz + 1 < fps).then_some(hz)
+    }
+
+    /// Returns the chosen monitor, or the primary one while that is not connected.
+    pub(crate) fn recorded_monitor(&self, target: &CaptureTarget) -> Option<&MonitorInfo> {
         let chosen = match target {
             CaptureTarget::MonitorId(id) => self.monitors.iter().find(|m| m.id == *id),
             CaptureTarget::PrimaryMonitor => None,
         };
-        let monitor = chosen.or_else(|| self.monitors.iter().find(|m| m.is_primary))?;
-        let hz = monitor.refresh_hz;
-        (hz > 1 && hz + 1 < fps).then_some(hz)
+        chosen.or_else(|| self.monitors.iter().find(|m| m.is_primary))
     }
 
     /// Returns `true` if any enumerated GPU adapter matches `vendor`.

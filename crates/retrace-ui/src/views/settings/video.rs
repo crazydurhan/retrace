@@ -3,6 +3,7 @@
 use gpui_kit::{Context, IntoElement, ParentElement, Styled, div, px};
 use retrace_config::{NvencMultipass, NvencPreset, NvencTuning, VideoProfile};
 use retrace_core::{CaptureTarget, EncoderBackendKind, GpuVendor, RateControl, tr};
+use retrace_ui::encoder_speed::{TooSlow, too_slow};
 use retrace_ui::settings::SettingsEditorState;
 use retrace_ui::theme;
 
@@ -100,6 +101,20 @@ pub(super) fn render_video_section(
             )))
         });
 
+    let speed_note = too_slow(hw, &app.settings.draft).map(|TooSlow { fps, preset }| {
+        let text = match preset {
+            Some(preset) => tr!(
+                "Your graphics card encodes about {fps} frames per second with these settings, so clips may stutter. Choose a lower frame rate or resolution, or the preset {preset} in the Advanced view under Encoder.",
+                "Ekran kartın bu ayarlarla saniyede yaklaşık {fps} kare kodlayabilir, klipler takılabilir. Daha düşük bir kare hızı ya da çözünürlük seç veya Gelişmiş görünümde Kodlayıcı altından {preset} ön ayarını kullan.",
+            ),
+            None => tr!(
+                "Your graphics card encodes about {fps} frames per second with these settings, so clips may stutter. Choose a lower frame rate or resolution.",
+                "Ekran kartın bu ayarlarla saniyede yaklaşık {fps} kare kodlayabilir, klipler takılabilir. Daha düşük bir kare hızı ya da çözünürlük seç.",
+            ),
+        };
+        div().pb(px(theme::space_md())).child(note(text))
+    });
+
     let card = section(tr("Capture", "Yakalama"))
         .child(field_row(
             tr("Monitor", "Monitör"),
@@ -120,6 +135,7 @@ pub(super) fn render_video_section(
             option_group(fps_chips),
         ))
         .children(refresh_note)
+        .children(speed_note)
         .child(field_row(
             tr("Resolution", "Çözünürlük"),
             Some(tr(
