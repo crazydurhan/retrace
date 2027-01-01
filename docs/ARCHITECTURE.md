@@ -71,6 +71,18 @@ Joining clips encodes them again as one MP4, because they can differ in codec, s
 
 A name that the user gives a clip is the name of its file. The gallery changes its entry and the file in one step, so the clip stays the same one and keeps its marks.
 
+## Sharing by link
+
+The interface uploads a clip to the user's own Google Drive (`drive/`). The link opens a page of ours, a Cloudflare Worker (`web/player`), which tells Discord that there is a video and plays it in the browser. The Worker sends Discord on to the file in Drive and keeps nothing. Browsers fetch the video from the Drive API with a key that works only on that page (the secret `KEY` of the Worker). It is published by hand with `npx wrangler deploy`.
+
+The user signs in with their browser, which brings a code to a port on `127.0.0.1` (`login.rs`). Retrace asks only for `drive.file`, the access to files that it created. The token that keeps the connection is in `google-drive.bin`, encrypted by Windows for that user.
+
+What goes up is a copy of the marked part, as H.264 and below the size in the setting `sharing.max_mb`, because browsers and Discord do not play everything that Retrace records (`copy.rs`). A file that already fits is uploaded as it is. If the setting is lossless, the video is only copied into an MP4 that begins with its index, because browsers wait long for the recorded ones. The copy is deleted afterwards.
+
+A clip goes up in pieces. After a lost connection, Google says how much has arrived and the upload goes on from there. Then the clip is shared with anyone who has the link. Closing the window during an upload keeps it open until the upload is done, unless the user stops it.
+
+Google gives desktop apps a client secret. The build reads it from `RETRACE_GOOGLE_CLIENT_SECRET`, and without it there is no sharing by link in the interface.
+
 ## Installation
 
 A double click on the installer opens a window of Retrace in place of the pages of Inno Setup. A small card stands in for it until it is unpacked. The installer unpacks `retrace-ui.exe` to a temporary folder, runs it as `retrace-setup.exe --setup`, and waits. The window runs the same installer again without pages. That one installs the files and writes each step to a report file, from which the window draws the progress and any problem. Then the window opens the app and closes. The first time, the answers are written to the settings file before the installation, because the engine starts at its end. Starting with Windows and the desktop icon are tasks of the installer.

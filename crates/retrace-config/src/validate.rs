@@ -18,6 +18,8 @@ pub const SAVE_LAST_SECS_RANGE: RangeInclusive<u32> = 5..=600;
 pub const MAX_SAVE_LAST_HOTKEYS: usize = 8;
 /// Permitted space for recorded clips in GiB.
 pub const MAX_CLIPS_GB_RANGE: RangeInclusive<u32> = 1..=100_000;
+/// Permitted size limits of a shared copy in MB, besides `0` for none.
+pub const MAX_SHARED_MB_RANGE: std::ops::RangeInclusive<u32> = 5..=10_000;
 /// Permitted capture frame rate range in FPS.
 pub const FPS_RANGE: RangeInclusive<u32> = 15..=240;
 /// Permitted IDR keyframe interval in seconds.
@@ -144,6 +146,13 @@ fn validate_space_limits(cfg: &RetraceConfig, errors: &mut Vec<ConfigValidationE
                 format!("max_gb {gb} must be within 0..={most}"),
             ));
         }
+    }
+    let mb = cfg.sharing.max_mb;
+    if mb != 0 && !MAX_SHARED_MB_RANGE.contains(&mb) {
+        errors.push(ConfigValidationError::new(
+            "sharing.max_mb",
+            format!("max_mb {mb} must be 0 or within {MAX_SHARED_MB_RANGE:?}"),
+        ));
     }
 }
 

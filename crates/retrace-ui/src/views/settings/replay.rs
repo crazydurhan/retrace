@@ -1,8 +1,10 @@
 //! Length, memory, and the folder of the clips.
 
+use gpui_kit::component::Disableable;
 use gpui_kit::component::input::Input;
 use gpui_kit::{Context, IntoElement, ParentElement, Styled, div, px};
 use retrace_core::{ContainerFormat, tr};
+use retrace_ui::drive;
 use retrace_ui::state::format_span;
 use retrace_ui::theme;
 use retrace_ui::trouble::Remedy;
@@ -96,6 +98,9 @@ pub(super) fn render_replay_section(
     );
 
     out = out.child(match_section(app, cx));
+    if drive::is_available() {
+        out = out.child(drive_section(app, cx));
+    }
 
     if adv {
         let mem_chips = [256u32, 512, 1024, 2048, 4096]
@@ -149,6 +154,78 @@ pub(super) fn render_replay_section(
     }
 
     out
+}
+
+/// The user's own Google Drive, for sharing clips by link.
+fn drive_section(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoElement + use<> {
+    let button = if app.drive_connecting() {
+        key("drive-cancel-btn", tr("Cancel", "İptal"))
+            .on_click(cx.listener(|this, _, _, cx| this.cancel_drive(cx)))
+    } else if app.sharing.connected {
+        key("drive-disconnect-btn", tr("Disconnect", "Bağlantıyı kes"))
+            .disabled(app.sharing.is_active())
+            .on_click(cx.listener(|this, _, _, cx| this.disconnect_drive(cx)))
+    } else {
+        key("drive-connect-btn", tr("Connect", "Bağla"))
+            .on_click(cx.listener(|this, _, _, cx| this.connect_drive(None, cx)))
+    };
+    let explanation = if app.drive_connecting() {
+        tr("Continue in the browser.", "Tarayıcıda devam et.")
+    } else if app.sharing.connected {
+        tr(
+            "Connected. Clips that you share by link go to the Retrace folder of your own Drive. Disconnecting does not delete them.",
+            "Bağlı. Linkle paylaştığın klipler kendi Drive'ındaki Retrace klasörüne gider. Bağlantıyı kesmek onları silmez.",
+        )
+    } else {
+        tr(
+            "Uploads the clips you choose to your own Drive and copies their link. Retrace can only see files that it uploaded.",
+            "Seçtiğin klipleri kendi Drive'ına yükler ve linkini kopyalar. Retrace yalnızca kendi yüklediği dosyaları görebilir.",
+        )
+    };
+    let current = app.settings.draft.sharing.max_mb;
+    let choices = [0, 20, 50, 80, 200, 500];
+    // A value written into the config file by hand.
+    let other = (!choices.contains(&current)).then_some(current);
+    let sizes = choices.into_iter().chain(other).map(|mb| {
+        let label = match mb {
+            0 => tr("Lossless", "Kayıpsız").to_string(),
+            mb => format!("{mb} MB"),
+        };
+        option(
+            ("share-size-chip", mb as usize),
+            label,
+            current == mb,
+            change(cx, move |config| config.sharing.max_mb = mb),
+        )
+    });
+    let sizes = option_group(sizes.collect::<Vec<_>>());
+    let about_size = match current {
+        0 => tr(
+            "The video is uploaded as it was recorded. Large files take long, and Discord or some browsers may not play them.",
+            "Video kaydedildiği gibi yüklenir. Büyük dosyalar uzun sürer, Discord ya da bazı tarayıcılar oynatmayabilir.",
+        ),
+        1..=80 => tr(
+            "Before the upload, a copy is made that is at most this large. It plays inside Discord. Your clip stays as it is.",
+            "Yüklemeden önce en fazla bu boyutta bir kopya hazırlanır. Discord'un içinde oynar. Klibin olduğu gibi kalır.",
+        ),
+        _ => tr(
+            "Before the upload, a copy is made that is at most this large. Above about 80 MB, Discord may only show a link that opens in the browser.",
+            "Yüklemeden önce en fazla bu boyutta bir kopya hazırlanır. Yaklaşık 80 MB üstünde Discord yalnızca tarayıcıda açılan bir link gösterebilir.",
+        ),
+    };
+    section(tr("Sharing by link", "Linkle paylaşım"))
+        .child(field_row(
+            "Google Drive",
+            Some(explanation),
+            None,
+            div().flex().child(button),
+        ))
+        .child(field_row(
+            tr("Size of the upload", "Yükleme boyutu"),
+            Some(about_size),
+            app.settings.field_error("sharing.max_mb"),
+            sizes,
+        ))
 }
 
 /// Recording of whole games.

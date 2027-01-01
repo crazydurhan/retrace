@@ -18,6 +18,7 @@ use gpui_kit::{
     StatefulInteractiveElement, Styled, StyledImage, Window, canvas, div, img, px, relative,
 };
 use retrace_core::{decimal, tr};
+use retrace_ui::drive;
 use retrace_ui::layout;
 use retrace_ui::player::{Mark, PlayerStatus, SPEEDS, TimelineView, format_timestamp_ms};
 use retrace_ui::state::{
@@ -30,7 +31,7 @@ use crate::views::library::{clip_source, render_list};
 use crate::views::motion::{self, PlaybackMark};
 use crate::views::notices::{NoticeKind, dismiss_key, notice, problem_notice};
 use crate::views::scroll::scroll_area;
-use crate::views::trimming::render_trim_progress;
+use crate::views::trimming::{render_trim_progress, render_upload_progress};
 use crate::views::widgets::{
     KeyExt, Symbol, group_title, key, main_key, note, option, option_group, quiet_symbol_key,
     symbol_key, text_key,
@@ -194,6 +195,30 @@ pub fn render_notices(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> Vec<Any
             notices.push(problem_notice("clips-problem", problem, dismiss, cx));
         }
         None => {}
+    }
+    if app.sharing.ask.is_some() {
+        let text = tr(
+            "Connect your own Google Drive to share this clip by link. Google opens in your browser. Retrace can only see files that it uploaded, and anyone with the link can watch the clip.",
+            "Bu klibi linkle paylaşmak için kendi Google Drive'ını bağla. Tarayıcında Google açılır. Retrace yalnızca kendi yüklediği dosyaları görebilir. Linke sahip olan herkes klibi izleyebilir.",
+        );
+        notices.push(
+            notice("connect-drive", NoticeKind::Info, text)
+                .child(
+                    key(
+                        "connect-drive-btn",
+                        tr("Connect and upload", "Bağla ve yükle"),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let clip = this.sharing.ask.take();
+                        this.connect_drive(clip, cx);
+                    })),
+                )
+                .child(dismiss_key(
+                    "connect-drive-dismiss",
+                    |app| app.sharing.ask = None,
+                    cx,
+                )),
+        );
     }
     app.clips_notices
         .render(notices, app.page_settled(), theme::space_md())
@@ -1056,6 +1081,16 @@ fn render_actions(
                             "İşaretli kısmın 20 MB altı bir kopyasını yapar, yapıştırman yeter",
                         ))
                         .on_click(cx.listener(|this, _, _, cx| this.fit_for_discord(cx)))
+                }))
+                .children(render_upload_progress(app, cx))
+                .children((drive::is_available() && !app.sharing.is_active()).then(|| {
+                    key("drive-btn", tr("Share by link", "Linkle paylaş"))
+                        .off_when(!has_clip)
+                        .tooltip(tr(
+                            "Uploads a copy of the marked part to your Google Drive and copies a link that plays in Discord and in the browser. Anyone with the link can watch it.",
+                            "İşaretli kısmın bir kopyasını Google Drive'ına yükler, Discord'da ve tarayıcıda oynayan bir link kopyalar. Linke sahip olan herkes izleyebilir.",
+                        ))
+                        .on_click(cx.listener(|this, _, _, cx| this.share_selected_clip(cx)))
                 }))
                 .child(
                     key("copy-clip-btn", tr("Copy file", "Dosyayı kopyala"))

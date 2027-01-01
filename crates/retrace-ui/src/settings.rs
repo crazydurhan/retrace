@@ -630,6 +630,9 @@ impl SettingsEditorState {
                         "hotkeys.mark_moment",
                     ]);
                 }
+                if crate::drive::is_available() {
+                    fields.push("sharing.max_mb");
+                }
                 if adv {
                     fields.extend(["max_memory_mb", "filename_template"]);
                 }

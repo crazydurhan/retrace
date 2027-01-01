@@ -179,6 +179,6 @@ pub(super) fn render_updates_section(
 /// Installs a new version that has been downloaded.
 pub fn update_key(id: &'static str, app: &RetraceApp, cx: &mut Context<RetraceApp>) -> Button {
     key(id, tr("Restart and update", "Yeniden başlat ve güncelle"))
-        .disabled(app.trim_job.is_some())
+        .disabled(app.is_busy())
         .on_click(cx.listener(|this, _, _, cx| this.restart_and_update(cx)))
 }

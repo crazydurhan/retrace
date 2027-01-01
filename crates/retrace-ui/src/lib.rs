@@ -6,6 +6,7 @@
 //! display server or GPU.
 
 pub mod drag;
+pub mod drive;
 pub mod encoder_speed;
 pub mod installation;
 pub mod ipc_client;

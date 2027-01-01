@@ -99,8 +99,98 @@ pub fn render_trim_status(
     )
 }
 
+/// How far an upload is, with a key that stops it.
+pub fn render_upload_progress(
+    app: &RetraceApp,
+    cx: &mut Context<RetraceApp>,
+) -> Option<impl IntoElement + use<>> {
+    let (done, label) = match app.uploaded_percent() {
+        Some(done) => shown_upload(app, done),
+        None if app.drive_connecting() => (
+            0,
+            tr("Continue in the browser", "Tarayıcıda devam et").to_string(),
+        ),
+        None => return None,
+    };
+    Some(
+        div()
+            .flex()
+            .items_center()
+            .gap(px(theme::space_sm()))
+            .child(
+                progress_bar("upload-progress", done, Some(label))
+                    .w(px(230.0))
+                    .h(px(36.0)),
+            )
+            .child(
+                text_key("cancel-upload-btn", tr("Cancel", "İptal"))
+                    .on_click(cx.listener(|this, _, _, cx| this.cancel_drive(cx))),
+            ),
+    )
+}
+
+/// The step that an upload is at, with its part in percent.
+fn shown_upload(app: &RetraceApp, uploaded: u32) -> (u32, String) {
+    match app.copied_percent() {
+        Some(part) => {
+            let done = percent(part);
+            (part, tr!("Preparing {done}", "Hazırlanıyor {done}"))
+        }
+        None => {
+            let done = percent(uploaded);
+            (uploaded, tr!("Uploading {done}", "Yükleniyor {done}"))
+        }
+    }
+}
+
+/// Tells about the upload on every page but the player's.
+pub fn render_upload_status(
+    app: &RetraceApp,
+    cx: &mut Context<RetraceApp>,
+) -> Option<impl IntoElement + use<>> {
+    let on_player_page = app.state.active_tab == AppTab::Clips && !app.library.grid;
+    let done = app.uploaded_percent().filter(|_| !on_player_page)?;
+    Some(
+        div()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .mr(px(theme::space_lg()))
+            .child(div().text_sm().child(shown_upload(app, done).1))
+            .child(
+                text_key("nav-cancel-upload-btn", tr("Cancel", "İptal"))
+                    .on_click(cx.listener(|this, _, _, cx| this.cancel_drive(cx))),
+            ),
+    )
+}
+
 /// Covers the window that waits to close.
 pub fn render_closing(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl IntoElement + use<> {
+    // A clip that is being made comes first if both go on.
+    let uploading = app.uploaded_percent().filter(|_| app.trim_job.is_none());
+    let (title, explanation, discard) = if uploading.is_some() {
+        (
+            tr("Uploading your clip", "Klibin yükleniyor"),
+            tr(
+                "The window closes by itself when the clip is in your Google Drive. Its link is copied then.",
+                "Klip Google Drive'ına yüklenince pencere kendiliğinden kapanır ve linki kopyalanır.",
+            ),
+            tr("Stop and close", "Yüklemeyi bırak ve kapat"),
+        )
+    } else {
+        (
+            tr("Finishing your clip", "Klibin tamamlanıyor"),
+            tr(
+                "The window closes by itself when the clip is saved.",
+                "Klip kaydedilince pencere kendiliğinden kapanır.",
+            ),
+            tr("Discard and close", "Klibi bırak ve kapat"),
+        )
+    };
+    let done = uploading
+        .map(|done| shown_upload(app, done).0)
+        .or(app.trimmed_percent())
+        .unwrap_or(0);
     let panel = div()
         .flex()
         .flex_col()
@@ -113,15 +203,10 @@ pub fn render_closing(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl In
             div()
                 .flex()
                 .flex_col()
-                .child(heading(tr("Finishing your clip", "Klibin tamamlanıyor")))
-                .child(note(tr(
-                    "The window closes by itself when the clip is saved.",
-                    "Klip kaydedilince pencere kendiliğinden kapanır.",
-                ))),
+                .child(heading(title))
+                .child(note(explanation)),
         )
-        .child(
-            progress_bar("closing-progress", app.trimmed_percent().unwrap_or(0), None).h(px(8.0)),
-        )
+        .child(progress_bar("closing-progress", done, None).h(px(8.0)))
         .child(
             div()
                 .flex()
@@ -134,13 +219,12 @@ pub fn render_closing(app: &RetraceApp, cx: &mut Context<RetraceApp>) -> impl In
                     )
                     .on_click(cx.listener(|this, _, _, cx| this.keep_window_open(cx))),
                 )
-                .child(
-                    text_key(
-                        "discard-trim-btn",
-                        tr("Discard and close", "Klibi bırak ve kapat"),
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| this.cancel_trim(cx))),
-                ),
+                .child(text_key("discard-trim-btn", discard).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.cancel_trim(cx);
+                        this.cancel_drive(cx);
+                    },
+                ))),
         );
     div()
         .id("closing")

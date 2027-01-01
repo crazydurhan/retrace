@@ -44,6 +44,7 @@ The yellow strip is the recording held in memory, with the present at the right 
 - Play and trim clips in the app, from quarter to double speed. Trimming keeps the original quality, or re-encodes the video to start at the exact frame. It shows its progress, and closing the window does not lose it.
 - Choose which audio tracks to export, combined or separate.
 - Make a copy under 20 MB for Discord with one press. It is on the clipboard when it is ready.
+- Share a clip by link. Retrace uploads it to your own Google Drive, and the link plays inside Discord and in the browser. You choose how large the upload may be, or keep it lossless. Retrace can only see files that it uploaded.
 - Join several clips into one, even if they differ in size or format.
 - Drag clips into a chat, or copy and paste them.
 - Give a clip a name. Its file gets the same name.

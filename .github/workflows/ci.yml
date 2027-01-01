@@ -162,6 +162,9 @@ jobs:
         run: dev.cmd -Check -Installer < nul
 
       - name: Build release workspace (MSVC)
+        env:
+          # Without it, as in pull requests from forks, the build has no sharing by Google Drive.
+          RETRACE_GOOGLE_CLIENT_SECRET: ${{ secrets.RETRACE_GOOGLE_CLIENT_SECRET }}
         run: cargo build --release --workspace
 
       - name: Audit LGPL FFmpeg DLLs and package Inno Setup installer

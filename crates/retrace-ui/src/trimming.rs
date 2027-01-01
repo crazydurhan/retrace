@@ -111,7 +111,7 @@ impl RetraceApp {
         };
         let kind = match video {
             TrimVideo::Fit { .. } => JobKind::Discord,
-            TrimVideo::Copy | TrimVideo::Exact => JobKind::Trim,
+            TrimVideo::Copy | TrimVideo::CopyForWeb | TrimVideo::Exact => JobKind::Trim,
         };
         let data_dir = self.data_dir.clone();
         self.start_job(kind, vec![clip], cx, move |_, progress| {
@@ -239,7 +239,12 @@ impl RetraceApp {
                 }
             }
         }
-        if self.closing {
+        self.close_if_done(cx);
+    }
+
+    /// Closes the window if it only waited for what has just ended.
+    pub(crate) fn close_if_done(&mut self, cx: &mut Context<Self>) {
+        if self.closing && !self.is_busy() {
             self.close_window(cx);
         }
     }
@@ -263,9 +268,10 @@ impl RetraceApp {
         }
     }
 
-    /// Whether the window can close at once. If a clip is being trimmed, it closes after that.
+    /// Whether the window can close at once. If a clip is being trimmed or uploaded, it closes
+    /// after that.
     pub(crate) fn may_close(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.trim_job.is_some() {
+        if self.is_busy() {
             self.closing = true;
             cx.notify();
             return false;

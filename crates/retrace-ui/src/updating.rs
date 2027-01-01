@@ -179,8 +179,8 @@ impl RetraceApp {
 
     /// Installs the update that was downloaded. Retrace closes and comes back as it was.
     pub(crate) fn restart_and_update(&mut self, cx: &mut Context<Self>) {
-        // The window could not close in the middle of the trim.
-        if self.trim_job.is_some() {
+        // The window could not close in the middle of a trim or an upload.
+        if self.is_busy() {
             return;
         }
         let UpdateDownload::Ready(package) = &self.update_download else {

@@ -41,6 +41,7 @@ use retrace_ui::window_state::WindowState;
 use crate::clip_actions::{Trash, UNDO_TIME, Undo};
 use crate::renaming::Renaming;
 use crate::settings_actions::{ReplacedSettings, SettingsInputs};
+use crate::sharing::Sharing;
 use crate::trimming::TrimJob;
 use crate::updating::UpdateDownload;
 use crate::views::clips::{
@@ -54,7 +55,7 @@ use crate::views::motion::{self, Flight, Glide, PlaybackMark, Shift, Thumbnails}
 use crate::views::notices::NoticeBoard;
 use crate::views::settings::render_settings;
 use crate::views::setup::render_setup;
-use crate::views::trimming::{render_closing, render_trim_status};
+use crate::views::trimming::{render_closing, render_trim_status, render_upload_status};
 use crate::views::widgets::{mark, text_key};
 
 /// Interval used to drain incoming IPC messages onto the GPUI loop.
@@ -181,6 +182,7 @@ pub struct RetraceApp {
     /// Set while the clips folder cannot be reached and there are clips in it.
     pub(crate) folder_problem: Option<Problem>,
     pub(crate) trim_job: Option<TrimJob>,
+    pub(crate) sharing: Sharing,
     /// Deleted clips that can still come back.
     pub(crate) trash: Option<Trash>,
     /// Clips whose files are on their way to the Recycle Bin.
@@ -282,6 +284,7 @@ impl RetraceApp {
         );
 
         let view = LibraryView::load(&data_dir);
+        let sharing = Sharing::new(&data_dir);
         let sort_select = Browser::sort_select(view.sort, window, cx);
         let sort_sub = cx.subscribe(
             &sort_select,
@@ -412,6 +415,7 @@ impl RetraceApp {
             clips_notice: None,
             folder_problem: None,
             trim_job: None,
+            sharing,
             trash: None,
             deleting: Vec::new(),
             last_undoable: Cell::new((Undo::Settings, 0)),
@@ -564,7 +568,7 @@ impl RetraceApp {
                             changed = true;
                         }
                         // It shows how far it is.
-                        changed |= app.trim_job.is_some();
+                        changed |= app.is_busy();
 
                         if let Some(frame) = app.player.take_latest_frame() {
                             let old = app.player_frame.replace(frame);
@@ -1236,6 +1240,7 @@ impl RetraceApp {
             )
             .child(self.render_undo(cx))
             .children(render_trim_status(self, cx))
+            .children(render_upload_status(self, cx))
             .child(div().flex_shrink_0().child(status))
     }
 }

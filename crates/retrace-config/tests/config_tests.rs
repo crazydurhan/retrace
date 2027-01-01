@@ -846,6 +846,16 @@ fn save_last_hotkeys_roundtrip_and_reject_duplicates() {
 }
 
 #[test]
+fn a_shared_copy_has_a_sensible_size_or_no_limit() {
+    let mut cfg: RetraceConfig = toml::from_str("version = 1").unwrap();
+    assert_eq!(cfg.sharing.max_mb, 80);
+    for (mb, valid) in [(0, true), (1, false), (20, true), (10_001, false)] {
+        cfg.sharing.max_mb = mb;
+        assert_eq!(validate_config(&cfg).is_ok(), valid, "{mb} MB");
+    }
+}
+
+#[test]
 fn clip_space_limit_must_not_be_zero() {
     let mut cfg = RetraceConfig::default();
     assert_eq!(cfg.replay.max_clips_gb, None);

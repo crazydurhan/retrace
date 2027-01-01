@@ -11,6 +11,7 @@ mod clip_actions;
 mod installer;
 mod renaming;
 mod settings_actions;
+mod sharing;
 mod trimming;
 mod uninstaller;
 mod updating;

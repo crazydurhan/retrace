@@ -60,6 +60,8 @@ pub struct RetraceConfig {
     pub auto_clips: AutoClipsConfig,
     /// Recordings of whole games.
     pub match_recording: MatchRecordingConfig,
+    /// Clips that are uploaded to be shared by link.
+    pub sharing: SharingConfig,
 }
 
 impl Default for RetraceConfig {
@@ -77,6 +79,7 @@ impl Default for RetraceConfig {
             notifications: NotificationConfig::default(),
             auto_clips: AutoClipsConfig::default(),
             match_recording: MatchRecordingConfig::default(),
+            sharing: SharingConfig::default(),
         }
     }
 }
@@ -144,6 +147,21 @@ impl Default for MatchRecordingConfig {
             kill_marks: true,
             max_gb: 50,
         }
+    }
+}
+
+/// What is uploaded when a clip is shared by link.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SharingConfig {
+    /// Size limit of the uploaded copy in MB. `0` uploads the video as it was recorded.
+    pub max_mb: u32,
+}
+
+impl Default for SharingConfig {
+    fn default() -> Self {
+        // Discord plays videos of other sites up to about 100 MB, but not reliably near that.
+        Self { max_mb: 80 }
     }
 }
 

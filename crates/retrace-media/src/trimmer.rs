@@ -35,6 +35,9 @@ pub enum AudioExportMode {
 pub enum TrimVideo {
     /// Copies it from the keyframe before the start on.
     Copy,
+    /// Like [`Self::Copy`], but the MP4 begins with its whole index, so that browsers play it while
+    /// it loads.
+    CopyForWeb,
     /// Encodes it again, so that it starts at exactly the requested frame.
     Exact,
     /// Like [`Self::Exact`], but as H.264 and small enough that the file has at most `max_bytes`.
@@ -176,13 +179,14 @@ impl LosslessTrimmer {
 
         #[cfg(feature = "ffmpeg")]
         {
+            let for_web = !matches!(video, TrimVideo::Copy | TrimVideo::Exact);
             let write = |audio_mode, exact, fit: Option<&FitPlan>| {
                 write_trim(
-                    src, dest, start_us, end_us, audio_mode, exact, fit, progress,
+                    src, dest, start_us, end_us, audio_mode, exact, fit, for_web, progress,
                 )
             };
             let written = match video {
-                TrimVideo::Copy => write(audio_mode, false, None)?,
+                TrimVideo::Copy | TrimVideo::CopyForWeb => write(audio_mode, false, None)?,
                 TrimVideo::Exact => write(audio_mode, true, None)?,
                 TrimVideo::Fit { max_bytes } => {
                     let duration_ms = (end_us.0 - start_us.0) as u64 / 1_000;
@@ -395,6 +399,7 @@ fn write_trim(
     audio_mode: AudioExportMode,
     exact: bool,
     fit: Option<&FitPlan>,
+    for_web: bool,
     progress: &TrimProgress,
 ) -> Result<WrittenTrim, RetraceError> {
     use std::collections::{HashMap, HashSet};
@@ -602,7 +607,7 @@ fn write_trim(
         };
 
         // 3. Write output container header and capture post-header timebases.
-        if fit.is_some() {
+        if for_web {
             write_shareable_mp4_header(&mut octx)?;
         } else {
             write_header_for_container(&mut octx, out_container)?;

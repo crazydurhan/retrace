@@ -158,7 +158,9 @@ pub fn trim_and_register_clip(
     let dest = match request.video {
         _ if request.from_match => next_cut_path(&request.src, start_ms, discord),
         TrimVideo::Fit { .. } => next_discord_path(&request.src),
-        TrimVideo::Copy | TrimVideo::Exact => next_trimmed_path(&request.src),
+        TrimVideo::Copy | TrimVideo::CopyForWeb | TrimVideo::Exact => {
+            next_trimmed_path(&request.src)
+        }
     };
     let result = LosslessTrimmer::trim(
         &request.src,
