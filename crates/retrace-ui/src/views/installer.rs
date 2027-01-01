@@ -25,8 +25,9 @@ const SIDE_WIDTH_PX: f32 = 344.0;
 const MARK_PX: f32 = 250.0;
 const KEY_HEIGHT_PX: f32 = 44.0;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-/// Of FFmpeg and of the typeface.
-const LICENSES: [&str; 2] = [
+/// Of Retrace, FFmpeg, and the typeface.
+const LICENSES: [&str; 3] = [
+    include_str!("../../../../LICENSE-MIT"),
     include_str!("../../../../installer/LICENSES/FFMPEG-LGPL-2.1.txt"),
     include_str!("../../assets/fonts/OFL.txt"),
 ];

@@ -41,7 +41,7 @@ UninstallDisplayIcon={app}\{#UiExe}
 CloseApplications=yes
 RestartApplications=no
 ChangesEnvironment=no
-LicenseFile=LICENSES\FFMPEG-LGPL-2.1.txt
+LicenseFile=..\LICENSE-MIT
 ShowLanguageDialog=no
 
 [Languages]
@@ -91,7 +91,7 @@ Source: "{#StagingDir}\avutil-*.dll"; DestDir: "{app}"; Flags: ignoreversion; Ch
 Source: "{#StagingDir}\swresample-*.dll"; DestDir: "{app}"; Flags: ignoreversion; Check: IsWanted
 Source: "{#StagingDir}\swscale-*.dll"; DestDir: "{app}"; Flags: ignoreversion; Check: IsWanted
 
-; License notices (includes full GNU LGPL v2.1 text for FFmpeg)
+; Licenses of Retrace, FFmpeg (the full LGPL 2.1), the typeface, and the Rust packages
 Source: "{#StagingDir}\LICENSES\*"; DestDir: "{app}\LICENSES"; Flags: ignoreversion recursesubdirs createallsubdirs; Check: IsWanted
 
 [Icons]
@@ -591,6 +591,8 @@ begin
   DelTree(Folder + 'library.*', False, True, False);
   DelTree(Folder + 'window.*', False, True, False);
   DelTree(Folder + 'microphone-muted', False, True, False);
+  DelTree(Folder + 'google-drive.*', False, True, False);
+  DelTree(Folder + 'sharing', True, True, True);
   DelTree(Folder + 'logs', True, True, True);
   DelTree(Folder + 'thumbs', True, True, True);
   RemoveDir(Folder);

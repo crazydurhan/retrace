@@ -137,4 +137,4 @@ To build the installer, install Inno Setup 6 and run `installer/bundle-windows.p
 
 ## License
 
-Retrace is licensed under MIT or Apache-2.0, at your option. It dynamically links to FFmpeg libraries licensed under [LGPL-2.1 or later](installer/LICENSES/FFMPEG-LGPL-2.1.txt). The interface uses the Barlow typeface under the [SIL Open Font License](crates/retrace-ui/assets/fonts/OFL.txt).
+Retrace is licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option. It dynamically links to FFmpeg libraries licensed under [LGPL-2.1 or later](installer/LICENSES/FFMPEG-LGPL-2.1.txt). The interface uses the Barlow typeface under the [SIL Open Font License](crates/retrace-ui/assets/fonts/OFL.txt).
